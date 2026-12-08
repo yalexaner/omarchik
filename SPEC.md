@@ -29,8 +29,8 @@
 
 - Presented automatically on first launch when no Gateway URL or saved device token exists; always reachable via the toolbar gear button in the Chats list.
 - Connection controls:
-  - **Gateway URL:** `wss://...` endpoint (placeholder: `wss://example.tail0000.ts.net`), normalized to origin (`scheme://host[:port]`) and persisted in `UserDefaults`.
-  - **Bootstrap Token:** Secure entry field kept in memory only during initial pairing; cleared immediately once the Gateway issues a `deviceToken` (never persisted to disk).
+  - **Gateway URL:** `wss://...` endpoint (placeholder: `wss://example.tail0000.ts.net`), normalized to `scheme://host[:port][/path]` (trimming trailing slashes and query/fragment) and persisted in `UserDefaults`.
+  - **Gateway Token:** Secure entry field kept in memory only during initial pairing (sent as `auth.token`); cleared immediately once the Gateway issues a `deviceToken` (never persisted to disk).
   - **Connection Status:** Live indicator (`Disconnected`, `Connecting`, `Pairing Pending`, `Connected`, or explicit error message) with manual **Retry** when pairing approval is pending.
   - **Forget / Re-pair:** Deletes the Keychain `deviceToken` for the current Gateway origin (and optionally rotates the device Ed25519 keypair) and returns to unauthenticated state.
 - Diagnostics controls:
@@ -86,7 +86,7 @@ Verified against upstream `openclaw/openclaw@v2026.12.4` (`DeviceIdentity.swift`
   - `v2|<deviceId>|<clientId>|<clientMode>|<role>|<scopes>|<signedAtMs>|<token>|<nonce>`
   - `scopes`: comma-separated (`"operator.read,operator.write"`).
   - `signedAtMs`: integer milliseconds taken from `connect.challenge` `ts` (avoids client clock-skew rejections).
-  - `token`: exact active auth secret (`""` if none). **Invariant:** this MUST equal the exact token sent in `connect.params.auth` (`auth.token` / `auth.bootstrapToken` during pairing; `auth.deviceToken` on reconnects), or the Gateway rejects with `device signature invalid`.
+  - `token`: exact active auth secret (`""` if none). **Invariant:** send **exactly one** auth field per `connect` frame — `auth.token` during initial pairing with the Gateway shared token, or `auth.deviceToken` on paired reconnects — and embed that exact same value in the signed payload, or the Gateway rejects with `device signature invalid`.
 - **Client metadata (closed schema enums):**
   - `client.id`: `"openclaw-ios"`, `client.mode`: `"ui"`, `client.platform`: `"ios"`, `client.version`: app `MARKETING_VERSION`.
   - `role`: `"operator"`, `scopes`: `["operator.read", "operator.write"]`.
@@ -94,10 +94,10 @@ Verified against upstream `openclaw/openclaw@v2026.12.4` (`DeviceIdentity.swift`
   - `{ "id": deviceId, "publicKey": base64url(pub32), "signature": base64url(sig64), "signedAt": signedAtMs, "nonce": nonce }`.
 - **Handshake flow:**
   1. Open WebSocket and wait for `event: "connect.challenge"` (`nonce`, `ts`), with a **10 s** challenge timeout (30 s overall handshake timeout).
-  2. Select active auth secret: saved Keychain `deviceToken` scoped to the current Gateway origin, otherwise the in-memory bootstrap token.
+  2. Select active auth secret: saved Keychain `deviceToken` scoped to the current Gateway origin (sent as `auth.deviceToken`), otherwise the in-memory Gateway token (sent as `auth.token`).
   3. Sign the `v2` payload and send `req` `connect`.
-  4. If the Gateway responds with a pairing-pending state/error, transition UI to `Pairing Pending` (stopping automatic retries until the user runs `openclaw devices approve` on the server and taps **Retry**). Because the bootstrap token is never persisted to disk, force-quitting while approval is pending requires re-entering it.
-  5. On `hello-ok`, overwrite the origin-scoped Keychain `deviceToken` whenever `hello-ok.auth.deviceToken` is returned (supporting Gateway token rotation), clear the in-memory bootstrap token, and cache `hello-ok.policy` (`tickIntervalMs`, `maxPayload`, `maxBufferedBytes`, `attachments.maxBytes`, `attachments.maxImageBytes`).
+  4. If the Gateway responds with a pairing-pending state/error, transition UI to `Pairing Pending` (stopping automatic retries until the user runs `openclaw devices approve` on the server and taps **Retry**). Because the initial Gateway token is never persisted to disk, force-quitting while approval is pending requires re-entering it.
+  5. On `hello-ok`, overwrite the origin-scoped Keychain `deviceToken` whenever `hello-ok.auth.deviceToken` is returned (supporting Gateway token rotation), clear the in-memory Gateway token, and cache `hello-ok.policy` (`tickIntervalMs`, `maxPayload`, `maxBufferedBytes`, `attachments.maxBytes`, `attachments.maxImageBytes`).
 - **Keychain scoping & reinstall/re-signing behavior:**
   - Key `deviceToken` records by normalized Gateway origin (`scheme://host[:port]`) so switching URLs never sends a token to the wrong server.
   - Because iOS Keychain survives app deletion while `UserDefaults` does not, detect a fresh install via a `UserDefaults` install sentinel and purge stale Keychain credentials on first launch.
@@ -146,15 +146,15 @@ Verified against upstream `openclaw/openclaw@v2026.12.4` (`DeviceIdentity.swift`
 
 ## 4. Built-in diagnostics & log export
 
-Designed for fast agent-assisted debugging straight from the phone (modeled on `cue`'s file writer):
+Designed for fast agent-assisted debugging straight from the phone:
 
 - **Storage & retention:**
   - Two-file size-capped ring (`diagnostics.log` + `diagnostics-previous.log`, **1 MB each = 2 MB max**) under `Application Support/Diagnostics/` (never `Caches/`, which iOS evicts under storage pressure).
   - **7-day age pruning:** On launch and rotation, drop any rotated file older than 7 days and prune entries older than 7 days so overnight or weekend bugs survive while stale history stays bounded.
   - Single actor owns file append, rotation, pruning, and snapshot reads, fed by a synchronous lock-protected mailbox so `flush()` before export acts as a strict ordering fence.
-- **Strict redaction policy (safe to paste to any agent):**
-  - **Logged:** App launch/foreground/background, connection state transitions, handshake phase, RPC method + duration + error code, `event: "chat"` state/`seq`/byte counts, image downscale dimensions & byte budgets, paste/picker outcomes, and UI errors.
-  - **Never logged:** Bootstrap tokens, `deviceToken`, Ed25519 keys, raw base64 image data, chat message bodies, or raw personal Tailscale hostnames (log host-presence/scheme/error class or a short non-reversible host tag).
+- **Strict allowlist redaction policy (safe to paste to any agent):**
+  - **Allowed fields only:** App launch/foreground/background, connection state transitions, handshake phase, RPC method + duration + error domain/code, `event: "chat"` state/`seq`/byte counts, image downscale dimensions & byte budgets, paste/picker outcome codes, and short correlation tags (e.g., 8-hex-char HMAC/SHA-256 keyed with a per-install random salt stored in `Application Support`) for host and session grouping.
+  - **Excluded everywhere:** Raw `sessionKey` (may contain contact IDs), session titles and message previews, attachment `fileName`, raw `NSError` descriptions or server `errorMessage` text (which can include URLs or user content), Gateway hostnames/URLs, tokens, Ed25519 keys, raw base64 image data, and chat message bodies.
 - **Export format:**
   - Single plain-text file (`omarchik-diagnostics.txt`, overwritten on each export) starting with a metadata header (app version/build, iOS version, device model, export UTC timestamp), followed by retained generations oldest-first, handed to the iOS Share Sheet.
 

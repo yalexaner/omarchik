@@ -5,15 +5,17 @@ scheme := "Omarchik"
 # Picks an available iPhone simulator on the newest installed iOS runtime
 # (sorted by runtime, then device name). Evaluated lazily so Ubuntu CI (`just lint`)
 # and device archives (`just ipa`) never invoke `xcrun`.
-destination := `python3 -c 'import json, subprocess, sys
+destination := `python3 -c 'import json, re, subprocess, sys
 data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"]))
 iphones = []
 for runtime, devices in data.get("devices", {}).items():
-    if "iOS" not in runtime:
+    m = re.search(r"iOS-(\d+)-(\d+)(?:-(\d+))?$", runtime)
+    if not m:
         continue
+    version = tuple(int(p) for p in m.groups() if p is not None)
     for device in devices:
         if device.get("isAvailable") and device.get("name", "").startswith("iPhone"):
-            iphones.append((runtime, device["name"], device["udid"]))
+            iphones.append((version, device["name"], device["udid"]))
 if not iphones:
     sys.exit("No available iPhone simulator found")
 iphones.sort(reverse=True)
