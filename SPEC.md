@@ -7,9 +7,10 @@
 ### Goals (v1)
 
 - Replace the official OpenClaw iOS app for daily text + image chat with a fast, uncluttered native client.
-- Zero third-party Swift dependencies — use only Apple system frameworks (`SwiftUI`, `UIKit`, `PhotosUI`, `Foundation`/`URLSession`, `CryptoKit`, `Security`, `OSLog`).
+- Zero third-party Swift dependencies — use only Apple system frameworks (`SwiftUI`, `UIKit`, `PhotosUI`, `ImageIO`, `UniformTypeIdentifiers`, `Foundation`/`URLSession`, `CryptoKit`, `Security`, `OSLog`).
 - Target modern Apple platforms: built with Xcode 27 (`iOS 27` SDK) with deployment target **iOS 26.0+** (Liquid Glass baseline; runs natively on iOS 27+ iPhones and local iOS 26.5+ simulators without legacy compatibility shims).
 - Unsigned `.ipa` distribution (`CODE_SIGNING_ALLOWED=NO`) for external re-signing and sideloading.
+- Built-in diagnostics log collection with one-tap Share Sheet export so device issues can be handed straight to a debugging agent.
 - Keep a clean `ChatStore` boundary so a v1.1 read-only offline disk cache can be added without rewriting views or protocol code.
 
 ### Non-goals (v1)
@@ -17,7 +18,7 @@
 - No Talk / voice mode, microphone capture, or speech synthesis.
 - No device-node capabilities (camera capture, location, screen recording, canvas).
 - No rich collapsible tool-call or thinking-block widgets in v1 (render plainly as readable text blocks).
-- No offline send queue or local persistence in v1 (network-first; v1.1 adds read-only cache).
+- No offline send queue or local message persistence in v1 (network-first; v1.1 adds read-only cache).
 - No App Store submission or paid provisioning setup.
 
 ---
@@ -27,11 +28,14 @@
 ### 2.1 Connect / Settings sheet
 
 - Presented automatically on first launch when no Gateway URL or saved device token exists; always reachable via the toolbar gear button in the Chats list.
-- Fields & controls:
-  - **Gateway URL:** `wss://...` endpoint (placeholder: `wss://example.tail0000.ts.net`), persisted in `UserDefaults`.
-  - **Bootstrap Token:** Secure entry field used only during initial pairing; cleared from memory and never persisted once the Gateway issues a `deviceToken`.
-  - **Connection Status:** Live indicator (`Disconnected`, `Connecting`, `Pairing Pending`, `Connected`, or explicit error message).
-  - **Forget / Re-pair:** Deletes the Keychain `deviceToken` (and optionally rotates the device Ed25519 keypair) and returns to unauthenticated state.
+- Connection controls:
+  - **Gateway URL:** `wss://...` endpoint (placeholder: `wss://example.tail0000.ts.net`), normalized to origin (`scheme://host[:port]`) and persisted in `UserDefaults`.
+  - **Bootstrap Token:** Secure entry field kept in memory only during initial pairing; cleared immediately once the Gateway issues a `deviceToken` (never persisted to disk).
+  - **Connection Status:** Live indicator (`Disconnected`, `Connecting`, `Pairing Pending`, `Connected`, or explicit error message) with manual **Retry** when pairing approval is pending.
+  - **Forget / Re-pair:** Deletes the Keychain `deviceToken` for the current Gateway origin (and optionally rotates the device Ed25519 keypair) and returns to unauthenticated state.
+- Diagnostics controls:
+  - **Export Logs:** Flushes the diagnostics writer, assembles `omarchik-diagnostics.txt`, and opens the iOS Share Sheet.
+  - **Clear Logs:** Truncates retained diagnostics files so the user can start clean before reproducing an issue.
 
 ### 2.2 Chats list
 
@@ -42,11 +46,13 @@
 
 ### 2.3 Chat screen
 
-- Scrollable message list showing user messages (text + attached images) and assistant messages (text, thinking, and tool blocks rendered plainly).
+- Scrollable message list showing user messages (text + attached images) and assistant messages (text, thinking, and tool blocks rendered plainly), with pagination for loading older history.
 - Live streaming assistant bubble while a run is active, with a compact one-line status indicator (e.g., `waiting_for_model`).
 - Composer bar:
-  - **Photo picker button** (`PhotosPicker`) for attaching one or more images from Photos.
-  - **Multi-line input** built with a small `UIViewRepresentable` wrapper around `UITextView` (SwiftUI's `TextField` does not accept pasted images). Supports native iOS **Paste** for clipboard images (such as "Screenshot -> Copy & Delete -> Paste") and automatic multi-line height growth up to a capped maximum.
+  - **Photo picker button** (`PhotosPicker`) for attaching one or more images from Photos (`origin: "file"`).
+  - **Multi-line input** built with a small `UIViewRepresentable` wrapper around `UITextView` (`UI/PasteableTextView.swift`) supporting native iOS **clipboard image paste** (`origin: "paste"`, e.g. "Screenshot -> Copy & Delete -> Paste") and automatic multi-line height growth up to a capped maximum.
+    - Because a plain `UITextView` with `allowsEditingTextAttributes == false` disables Paste on image-only clipboards, `PasteableTextView` configures `pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: [UTType.image.identifier, UTType.plainText.identifier])` and implements `canPerformAction(_:withSender:)`, `paste(itemProviders:)`, and hardware keyboard ⌘V handling.
+    - Never inspect `UIPasteboard` outside an explicit user Paste action so iOS does not trigger spurious clipboard-access banners.
   - **Pending attachment strip:** Removable thumbnail preview chips above the text input before sending.
   - **Send / Stop button:** Sends the message + pending images when idle; switches to Stop (`chat.abort`) while an assistant run is active.
 
@@ -54,34 +60,58 @@
 
 ## 3. OpenClaw Gateway wire contract (`v2026.12.4`, protocol `4`)
 
-All networking lives in a standalone Swift client layer (~300–500 lines) tested against an injected fake socket transport.
+All networking lives in a standalone Swift client layer (~400–600 lines) tested against an injected fake socket transport and redacted golden fixtures captured from a real `v2026.12.4` Gateway.
 
 ### 3.1 Transport & framing
 
 - WebSocket over TLS (`URLSessionWebSocketTask`) speaking protocol version `4` (`minProtocol: 4`, `maxProtocol: 4`).
+- **Receive message size:** Set `task.maximumMessageSize` to `max(policy.maxPayload, 32 * 1024 * 1024)` (initial default **32 MiB** before the first `receive()`, raised again if `hello-ok.policy.maxPayload` is larger). Apple's default 1 MiB cap would break `chat.history` pages containing images.
+- Keep `receive()` re-armed after every delivered message until the socket closes or is cancelled.
+- Encode outgoing JSON with `JSONEncoder` using `.withoutEscapingSlashes` so base64 `/` characters do not expand to `\/`.
 - Three JSON frame types:
   - Request: `{ "type": "req", "id": "<uuid>", "method": "<rpc>", "params": { ... } }`
   - Response: `{ "type": "res", "id": "<uuid>", "ok": true|false, "payload": ..., "error": ... }`
   - Event: `{ "type": "event", "event": "<name>", "payload": ..., "seq": <int?> }`
 
-### 3.2 Handshake & Ed25519 device identity
+### 3.2 Handshake, Ed25519 identity & Keychain scoping
 
-- Generate a persistent Ed25519 signing key (`CryptoKit.Curve25519.Signing.PrivateKey`) stored in iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`). Derive `deviceId` from the public key per Gateway specification.
-- Client metadata uses the Gateway's closed schema enums:
-  - `client.id`: `"openclaw-ios"`
-  - `client.mode`: `"ui"`
-  - `platform`: `"ios"`
-  - `role`: `"operator"`
-  - `scopes`: `["operator.read", "operator.write"]`
-- Connection sequence:
-  1. Open WebSocket and wait for `event: "connect.challenge"` carrying `nonce` and `ts`.
-  2. Select the active auth secret: saved Keychain `deviceToken` if paired, otherwise the user-supplied bootstrap token.
-  3. Sign the canonical pipe-delimited payload (`v2|deviceId|clientId|clientMode|role|scopes|signedAtMs|token|nonce`, or `v3` appending `|platform|deviceFamily`). **Invariant:** the `token` embedded in the signed payload MUST match the exact token sent in `connect.params.auth` (`auth.token` during first pairing; `auth.deviceToken` on reconnects), or the Gateway rejects with `device signature invalid`.
-  4. Send `req` `connect`.
-  5. On first pairing, the Gateway holds or reports pending approval until `openclaw devices approve` is executed on the server.
-  6. On `hello-ok`, persist `auth.deviceToken` in Keychain and cache `policy` (`tickIntervalMs`, `maxPayload`, `policy.attachments.maxBytes`, `policy.attachments.maxImageBytes`).
+Verified against upstream `openclaw/openclaw@v2026.12.4` (`DeviceIdentity.swift`, `device-auth.ts`, `frames.ts`):
 
-### 3.3 v1 RPC surface
+- **Device keypair:** Generate a persistent Ed25519 signing key (`CryptoKit.Curve25519.Signing.PrivateKey`) stored in iOS Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+- **Exact encodings:**
+  - `deviceId`: 64-character lowercase hex `SHA-256` digest of the raw 32-byte Ed25519 public key (`publicKey.rawRepresentation`).
+  - `device.publicKey`: unpadded **base64url** (`+` -> `-`, `/` -> `_`, `=` stripped) of the raw 32-byte public key.
+  - `device.signature`: unpadded **base64url** of the raw 64-byte Ed25519 signature over the UTF-8 bytes of the canonical payload string.
+- **Canonical signing payload (`v2` compatibility format):**
+  - `v2|<deviceId>|<clientId>|<clientMode>|<role>|<scopes>|<signedAtMs>|<token>|<nonce>`
+  - `scopes`: comma-separated (`"operator.read,operator.write"`).
+  - `signedAtMs`: integer milliseconds taken from `connect.challenge` `ts` (avoids client clock-skew rejections).
+  - `token`: exact active auth secret (`""` if none). **Invariant:** this MUST equal the exact token sent in `connect.params.auth` (`auth.token` / `auth.bootstrapToken` during pairing; `auth.deviceToken` on reconnects), or the Gateway rejects with `device signature invalid`.
+- **Client metadata (closed schema enums):**
+  - `client.id`: `"openclaw-ios"`, `client.mode`: `"ui"`, `client.platform`: `"ios"`, `client.version`: app `MARKETING_VERSION`.
+  - `role`: `"operator"`, `scopes`: `["operator.read", "operator.write"]`.
+- **`device` object in `connect.params`:**
+  - `{ "id": deviceId, "publicKey": base64url(pub32), "signature": base64url(sig64), "signedAt": signedAtMs, "nonce": nonce }`.
+- **Handshake flow:**
+  1. Open WebSocket and wait for `event: "connect.challenge"` (`nonce`, `ts`), with a **10 s** challenge timeout (30 s overall handshake timeout).
+  2. Select active auth secret: saved Keychain `deviceToken` scoped to the current Gateway origin, otherwise the in-memory bootstrap token.
+  3. Sign the `v2` payload and send `req` `connect`.
+  4. If the Gateway responds with a pairing-pending state/error, transition UI to `Pairing Pending` (stopping automatic retries until the user runs `openclaw devices approve` on the server and taps **Retry**). Because the bootstrap token is never persisted to disk, force-quitting while approval is pending requires re-entering it.
+  5. On `hello-ok`, overwrite the origin-scoped Keychain `deviceToken` whenever `hello-ok.auth.deviceToken` is returned (supporting Gateway token rotation), clear the in-memory bootstrap token, and cache `hello-ok.policy` (`tickIntervalMs`, `maxPayload`, `maxBufferedBytes`, `attachments.maxBytes`, `attachments.maxImageBytes`).
+- **Keychain scoping & reinstall/re-signing behavior:**
+  - Key `deviceToken` records by normalized Gateway origin (`scheme://host[:port]`) so switching URLs never sends a token to the wrong server.
+  - Because iOS Keychain survives app deletion while `UserDefaults` does not, detect a fresh install via a `UserDefaults` install sentinel and purge stale Keychain credentials on first launch.
+  - Re-signing an unsigned `.ipa` under a different certificate/team changes the app's Keychain access group; stored keys and tokens will not carry over and the device will simply re-pair once.
+
+### 3.3 Connection lifecycle & recovery
+
+- **Foreground recovery:** Trigger an immediate health check / reconnect when SwiftUI `scenePhase` becomes `.active` (iOS suspends WebSockets in the background and they die silently).
+- **Keepalive & dead-link detection:** Send an outbound WebSocket ping every **15 s** (keeping NAT/cellular flows open) and treat the link as dead if no server tick/frame arrives within **2× `policy.tickIntervalMs`** (clamped to a sane floor of 30 s).
+- **Pending RPC continuations:** On any socket close or transport error, immediately fail every in-flight `CheckedContinuation` with a cancellation/disconnect error — never leave callers suspended indefinitely.
+- **State catch-up:** After reconnecting (or detecting a `seq` gap on an active stream), re-fetch `chat.history` for the currently open session so missed deltas are reconciled.
+- **Backoff termination:** Use bounded exponential backoff for transient network drops, but **stop reconnecting** on non-retryable auth/protocol errors (invalid signature, revoked token, unsupported protocol version) and surface the error in the Connect / Settings sheet.
+
+### 3.4 v1 RPC surface
 
 1. **`sessions.list`**:
    - Parameters: `excludeSubagents: true`, `excludeCron: true`, `excludeSystem: true`, `includeDerivedTitles: true`, `includeLastMessage: true`, `sortBy: "lastInteractionAt"`.
@@ -91,13 +121,18 @@ All networking lives in a standalone Swift client layer (~300–500 lines) teste
    - Parameters: `sessionKey`, optional `limit` / `cursor`.
    - Decoder preserves cursor metadata (`delta` vs `reset`) so v1.1 offline catch-up can plug in cleanly.
 4. **`chat.send`**:
-   - Parameters: `sessionKey`, `message`, `idempotencyKey` (UUID per send attempt), and optional `attachments`:
+   - Parameters: `sessionKey`, `message`, `idempotencyKey`, and optional `attachments`:
+     - **`idempotencyKey`:** Generate one UUID per logical outgoing user message and reuse that exact key on every retry of that message (never regenerate per attempt).
      - Each image attachment: `{ "type": "image", "mimeType": "image/jpeg", "fileName": "...", "origin": "paste" | "file", "content": "<base64>", "sizeBytes": <int>, "width": <int>, "height": <int> }`.
-   - On-device image pipeline downscales and JPEG-compresses images to stay under `min(policy.attachments.maxImageBytes ?? 5_000_000, floor((policy.maxPayload - 262_144) * 3 / 4))` so base64 framing never exceeds WebSocket frame limits.
+   - **Image pipeline & multi-image budget (`Media/`):**
+     - Decode and downscale via `ImageIO` (`CGImageSourceCreateThumbnailAtIndex` with `kCGImageSourceCreateThumbnailWithTransform: true`) so full multi-megapixel images are never loaded uncompressed into RAM, EXIF orientation is applied, and EXIF/GPS metadata is stripped when writing JPEG bytes.
+     - Per-attachment decoded ceiling: `min(policy.attachments.maxImageBytes ?? 5_000_000, policy.attachments.maxBytes ?? 5_000_000)`.
+     - Combined frame budget across all `N` attachments in one `chat.send`: `sum(ceil(sizeBytes / 3) * 4) <= max(0, (policy.maxPayload ?? 10_485_760) - 262_144 - messageUTF8Bytes)`. If a batch still cannot fit within the frame budget after minimum quality/dimension bounds, surface an explicit validation error before sending.
 5. **`chat.abort`**:
    - Parameters: `sessionKey`, optional `runId`, `userInitiated: true`.
+   - Capture `runId` from the `chat.send` response payload (when present) and/or the first matching `event: "chat"` frame for that `sessionKey`.
 
-### 3.4 Live streaming events
+### 3.5 Live streaming events
 
 - Subscribe to `event: "chat"` frames and filter strictly by `sessionKey`.
 - Handle all five states:
@@ -109,18 +144,36 @@ All networking lives in a standalone Swift client layer (~300–500 lines) teste
 
 ---
 
-## 4. Architecture & seams
+## 4. Built-in diagnostics & log export
 
-- **`Gateway/`**: Frame models, Ed25519 signer, Keychain credential store, `WebSocketTransport` protocol + `URLSessionWebSocketTransport`, `GatewayClient` actor managing handshake, heartbeat/ticks, request/response correlation, and event streams.
-- **`Store/`**: `ChatStore` protocol (`sessions`, `messages(for:)`, `send(...)`, `abort(...)`, `refresh()`). v1 ships an in-memory `LiveChatStore` backed by `GatewayClient`; v1.1 can wrap it with a persistent read-only cache without touching SwiftUI views.
-- **`Media/`**: Image downscaler, JPEG encoder, and size-budget calculator (pure value-type functions for deterministic unit tests).
-- **`UI/`**: SwiftUI views (`RootView`, `SettingsSheet`, `SessionListView`, `ChatView`) and the minimal UIKit `PasteableTextView` wrapper for clipboard image paste.
-- **`Support/`**: `Info.plist`, asset catalog, and OSLog categories.
+Designed for fast agent-assisted debugging straight from the phone (modeled on `cue`'s file writer):
+
+- **Storage & retention:**
+  - Two-file size-capped ring (`diagnostics.log` + `diagnostics-previous.log`, **1 MB each = 2 MB max**) under `Application Support/Diagnostics/` (never `Caches/`, which iOS evicts under storage pressure).
+  - **7-day age pruning:** On launch and rotation, drop any rotated file older than 7 days and prune entries older than 7 days so overnight or weekend bugs survive while stale history stays bounded.
+  - Single actor owns file append, rotation, pruning, and snapshot reads, fed by a synchronous lock-protected mailbox so `flush()` before export acts as a strict ordering fence.
+- **Strict redaction policy (safe to paste to any agent):**
+  - **Logged:** App launch/foreground/background, connection state transitions, handshake phase, RPC method + duration + error code, `event: "chat"` state/`seq`/byte counts, image downscale dimensions & byte budgets, paste/picker outcomes, and UI errors.
+  - **Never logged:** Bootstrap tokens, `deviceToken`, Ed25519 keys, raw base64 image data, chat message bodies, or raw personal Tailscale hostnames (log host-presence/scheme/error class or a short non-reversible host tag).
+- **Export format:**
+  - Single plain-text file (`omarchik-diagnostics.txt`, overwritten on each export) starting with a metadata header (app version/build, iOS version, device model, export UTC timestamp), followed by retained generations oldest-first, handed to the iOS Share Sheet.
 
 ---
 
-## 5. Security & secret hygiene
+## 5. Architecture & seams
+
+- **`App/`**: `OmarchikApp.swift` entry point, dependency wiring, `scenePhase` observation.
+- **`Gateway/`**: Frame models, Ed25519 signer, origin-scoped Keychain credential store, `WebSocketTransport` protocol + `URLSessionWebSocketTransport`, `GatewayClient` actor.
+- **`Store/`**: `@MainActor` `@Observable` `ChatStore` surface (`connectionState`, `sessions`, `createSession(...)`, `messages(for:)`, `loadOlderMessages(for:)`, `streamingState(for:)` with `phase`/`partialText`/`runId`, `send(message:attachments:to:)`, `abort(sessionKey:)`, `refreshSessions()`). v1 ships an in-memory `LiveChatStore` backed by `GatewayClient`; v1.1 can wrap it with a persistent read-only cache without touching SwiftUI views.
+- **`Media/`**: `ImageIO` thumbnail downscaler, EXIF-stripping JPEG encoder, and combined multi-image frame budget calculator (pure functions for deterministic unit tests).
+- **`Diagnostics/`**: `DiagnosticsSink`, actor-backed `DiagnosticsFileWriter` (2 MB ring + 7-day pruning), safe structured event formatter, and `DiagnosticsExport` assembler.
+- **`UI/`**: SwiftUI views (`RootView`, `SettingsSheet`, `SessionListView`, `ChatView`) and `PasteableTextView` (`UITextView` wrapper for clipboard image paste).
+- **`Support/`**: `Info.plist`, future `Assets.xcassets` (Phase 4), and `OSLog` categories.
+
+---
+
+## 6. Security & secret hygiene
 
 - Never commit real server hostnames (personal `*.ts.net` addresses), Gateway bootstrap tokens, device tokens, or private keys.
-- All credentials live exclusively in iOS Keychain (never in `UserDefaults` or OSLog messages).
-- `.gitleaks.toml` enforces automated secret and personal Tailscale hostname scanning in CI.
+- All credentials live exclusively in iOS Keychain (never in `UserDefaults`, diagnostics logs, or `OSLog`).
+- `.gitleaks.toml` enforces automated secret and `*.ts.net` Tailscale hostname scanning in CI.

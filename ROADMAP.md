@@ -2,40 +2,44 @@
 
 Each phase lands as small, reviewable Conventional Commits directly on `master` (per v1 workflow). Every phase must pass `just lint`, `just format-check`, `just build`, and `just test`.
 
-## Phase 0 — Project scaffold & CI (complete)
+## Phase 0 — Project scaffold & CI (local checks complete; GitHub CI pending first push)
 
-- [x] Initialize colocated `jj` + `git` repository with MIT license, tool configs, and secret scanning rules.
+- [x] Initialize colocated `jj` + `git` repository with MIT license, personal author config, tool configs, and secret scanning rules.
 - [x] Author `SPEC.md`, `ROADMAP.md`, and `AGENTS.md`.
 - [x] Hand-authored `Omarchik.xcodeproj` (iOS 26.0+ deployment target, Xcode 27 SDK, zero external packages, `Config/*.xcconfig`).
 - [x] Minimal compiling SwiftUI shell (`OmarchikApp`, `RootView`) and Apple `Testing` smoke test target (`OmarchikTests`).
-- [x] GitHub Actions workflows: `ci.yml` (gitleaks, SwiftLint, format check, simulator build & tests on `xcode-27`) and manual `build-ipa.yml` (unsigned `.ipa` artifact).
+- [x] Add GitHub Actions workflows: `ci.yml` (gitleaks, SwiftLint, format check, simulator build & tests on `xcode-27`) and manual `build-ipa.yml` (unsigned `.ipa` artifact).
+- [ ] Verify `ci.yml` and `build-ipa.yml` green on GitHub after first remote push.
 
-## Phase 1 — Standalone Gateway v4 client
+## Phase 1 — Standalone Gateway v4 client & live fixture check
 
-- [ ] Frame codec (`req` / `res` / `event`) and strict protocol v4 models (`connect`, `hello-ok`, `sessions.list`, `sessions.create`, `chat.history`, `chat.send`, `chat.abort`, `event: "chat"`).
-- [ ] Ed25519 identity manager (`CryptoKit`) + Keychain storage (`Security`) with in-memory fake store for unit tests.
-- [ ] `WebSocketTransport` protocol + `URLSessionWebSocketTransport` implementation.
-- [ ] `GatewayClient` actor: challenge-response handshake, exact-token signing invariant, reconnect backoff, tick handling, RPC request/response matching, and `AsyncStream` event broadcast.
-- [ ] Unit tests against a fake socket covering handshake signing, reconnect with `deviceToken`, `replace: true` streaming deltas, session filtering, and error/abort transitions.
+- [ ] Upgrade self-hosted OpenClaw Gateway to `v2026.12.4` and capture one redacted live exchange (`connect.challenge`/`hello-ok`, `sessions.list`, `chat.history`, and `event: "chat"`) as golden unit-test fixtures so the codec is verified against real frames early.
+- [ ] Frame codec (`req` / `res` / `event`, `.withoutEscapingSlashes`) and strict protocol v4 models (`connect`, `hello-ok`, `sessions.list`, `sessions.create`, `chat.history`, `chat.send`, `chat.abort`, `event: "chat"`).
+- [ ] Ed25519 identity manager (`CryptoKit`, SHA-256 hex `deviceId`, unpadded base64url public key/signature) + origin-scoped Keychain storage (`Security`) with reinstall cleanup and an in-memory fake store for unit tests.
+- [ ] `WebSocketTransport` protocol + `URLSessionWebSocketTransport` (32 MiB+ `maximumMessageSize`, 15 s keepalive ping).
+- [ ] `GatewayClient` actor: challenge-response handshake, exact-token signing invariant, challenge/tick timeouts, pending continuation failure on disconnect, `deviceToken` rotation, backoff stopping on auth errors, `scenePhase` reconnect hook, and `AsyncStream` event broadcast.
+- [ ] Unit tests against a fake socket and golden fixtures covering handshake payload + public-key signature verification, `deviceToken` reconnect/rotation, disconnect continuation failure, `replace: true` streaming deltas, `seq` gaps, and error/abort transitions.
 
-## Phase 2 — Connect sheet & Chats list
+## Phase 2 — Diagnostics, Connect sheet & Chats list
 
-- [ ] `ChatStore` protocol and in-memory `LiveChatStore`.
-- [ ] Connect / Settings sheet (Gateway URL, one-time bootstrap token, live connection state, Forget / Re-pair).
+- [ ] `Diagnostics/` module: `DiagnosticsFileWriter` (2 MB size-capped 2-file ring in `Application Support/Diagnostics/` + 7-day pruning), metadata-only redaction, and `DiagnosticsExport` plain-text assembler with unit tests.
+- [ ] `@MainActor` `@Observable` `ChatStore` surface (`connectionState`, `sessions`, `createSession`, `messages`, `loadOlderMessages`, `streamingState`, `send`, `abort`, `refreshSessions`) and in-memory `LiveChatStore`.
+- [ ] Connect / Settings sheet (Gateway URL, in-memory bootstrap token, live connection & `Pairing Pending` state, Forget / Re-pair, Export Logs via Share Sheet, Clear Logs).
 - [ ] Chats list screen (`sessions.list` filtered for human chats, pull-to-refresh, `+` new chat flow, empty/error states).
 
 ## Phase 3 — Chat screen, streaming & image attachments
 
-- [ ] Chat transcript view rendering user text/images and assistant text/thinking/tool blocks plainly.
-- [ ] Live streaming bubble with one-line status indicator and Stop (`chat.abort`) action.
-- [ ] On-device image downscaling + JPEG budget encoder (`Media/`) with unit tests verifying `maxImageBytes` and `maxPayload` bounds.
-- [ ] Composer bar with `PhotosPicker`, pending thumbnail chips, and `UITextView` wrapper supporting native iOS **clipboard image paste** (`origin: "paste"` vs `origin: "file"`).
+- [ ] Chat transcript view rendering user text/images and assistant text/thinking/tool blocks plainly, with older-history pagination and reconnect history catch-up.
+- [ ] Live streaming bubble with one-line status indicator, `runId` tracking, and Stop (`chat.abort`) action.
+- [ ] On-device `ImageIO` thumbnail downscaling + EXIF-stripping JPEG encoder + combined multi-image frame budget calculator (`Media/`) with unit tests verifying `maxImageBytes`, `maxBytes`, and `maxPayload` bounds.
+- [ ] Composer bar with `PhotosPicker`, pending thumbnail chips, stable per-message `idempotencyKey` reuse across retries, and `UI/PasteableTextView` supporting native iOS **clipboard image paste** (`UTType.image`, `paste(itemProviders:)`, ⌘V, no premature clipboard reads).
 
-## Phase 4 — Live Gateway verification & unsigned IPA
+## Phase 4 — Live device verification & unsigned IPA
 
-- [ ] End-to-end pairing and chat test against upgraded self-hosted OpenClaw `v2026.12.4` Gateway (verify one live `chat.history` payload, streaming reply, pasted screenshot, and abort).
-- [ ] App icon asset and Launch Screen polish.
-- [ ] Verify unsigned Release `.ipa` build (`just ipa` and GitHub Actions `build-ipa.yml`) installs cleanly via re-signing service on iOS 27+ iPhone.
+- [ ] End-to-end pairing, chat, streaming, pasted screenshot, abort, background/foreground reconnect, and diagnostics export test on an iOS 27+ iPhone against the upgraded OpenClaw `v2026.12.4` Gateway.
+- [ ] Confirm SwiftUI scene-lifecycle compliance on iOS 27 SDK (`UIApplicationSceneManifest` / Apple TN3187) on-device.
+- [ ] Add `Assets.xcassets` (`ASSETCATALOG_COMPILER_APPICON_NAME`), app icon asset, and Launch Screen polish.
+- [ ] Verify unsigned Release `.ipa` build (`just ipa` and GitHub Actions `build-ipa.yml`) installs cleanly via re-signing service.
 
 ## Phase 5 — v1.1 follow-ups (deferred)
 
