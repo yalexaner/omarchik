@@ -5,6 +5,9 @@ DerivedData/
 xcuserdata/
 *.xcscmblueprint
 *.xccheckout
+*.xcodeproj/project.xcworkspace/
+*.xcresult/
+*.moved-aside
 
 # macOS
 .DS_Store

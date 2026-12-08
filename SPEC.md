@@ -8,7 +8,7 @@
 
 - Replace the official OpenClaw iOS app for daily text + image chat with a fast, uncluttered native client.
 - Zero third-party Swift dependencies — use only Apple system frameworks (`SwiftUI`, `UIKit`, `PhotosUI`, `ImageIO`, `UniformTypeIdentifiers`, `Foundation`/`URLSession`, `CryptoKit`, `Security`, `OSLog`).
-- Target modern Apple platforms: built with Xcode 27 (`iOS 27` SDK) with deployment target **iOS 26.0+** (Liquid Glass baseline; runs natively on iOS 27+ iPhones and local iOS 26.5+ simulators without legacy compatibility shims).
+- Target modern Apple platforms: deployment target **iOS 26.0+** (Liquid Glass baseline), build SDK **Xcode 27 / iOS 27 SDK** (no legacy compatibility shims), and simulator testing on **iOS 26.5+** locally and the newest available **iOS 26.0+** simulator on GitHub's `xcode-27` runner (targeting iOS 27+ iPhones on device).
 - Unsigned `.ipa` distribution (`CODE_SIGNING_ALLOWED=NO`) for external re-signing and sideloading.
 - Built-in diagnostics log collection with one-tap Share Sheet export so device issues can be handed straight to a debugging agent.
 - Keep a clean `ChatStore` boundary so a v1.1 read-only offline disk cache can be added without rewriting views or protocol code.
@@ -72,6 +72,7 @@ All networking lives in a standalone Swift client layer (~400–600 lines) teste
   - Request: `{ "type": "req", "id": "<uuid>", "method": "<rpc>", "params": { ... } }`
   - Response: `{ "type": "res", "id": "<uuid>", "ok": true|false, "payload": ..., "error": ... }`
   - Event: `{ "type": "event", "event": "<name>", "payload": ..., "seq": <int?> }`
+  - These examples show the v1 subset; decoders must ignore unknown or optional upstream fields.
 
 ### 3.2 Handshake, Ed25519 identity & Keychain scoping
 
@@ -101,7 +102,7 @@ Verified against upstream `openclaw/openclaw@v2026.12.4` (`DeviceIdentity.swift`
 - **Keychain scoping & reinstall/re-signing behavior:**
   - Key `deviceToken` records by normalized Gateway origin (`scheme://host[:port]`) so switching URLs never sends a token to the wrong server.
   - Because iOS Keychain survives app deletion while `UserDefaults` does not, detect a fresh install via a `UserDefaults` install sentinel and purge stale Keychain credentials on first launch.
-  - Re-signing an unsigned `.ipa` under a different certificate/team changes the app's Keychain access group; stored keys and tokens will not carry over and the device will simply re-pair once.
+  - Re-signing an unsigned `.ipa` under a different signing team / application-identifier prefix changes the app's Keychain access group; stored keys and tokens will not carry over and the device will simply re-pair once.
 
 ### 3.3 Connection lifecycle & recovery
 
@@ -175,5 +176,5 @@ Designed for fast agent-assisted debugging straight from the phone:
 ## 6. Security & secret hygiene
 
 - Never commit real server hostnames (personal `*.ts.net` addresses), Gateway bootstrap tokens, device tokens, or private keys.
-- All credentials live exclusively in iOS Keychain (never in `UserDefaults`, diagnostics logs, or `OSLog`).
+- All persisted credentials live exclusively in iOS Keychain (the initial Gateway token stays in memory only; never in `UserDefaults`, diagnostics logs, or `OSLog`).
 - `.gitleaks.toml` enforces automated secret and `*.ts.net` Tailscale hostname scanning in CI.

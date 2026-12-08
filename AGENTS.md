@@ -12,8 +12,8 @@
 
 - **Swift 6 strict concurrency:** `SWIFT_DEFAULT_ACTOR_ISOLATION = nonisolated` is set explicitly in `Config/Shared.xcconfig`. Keep all cross-actor types `Sendable`-clean; isolate UI state and `ChatStore` to `@MainActor` and networking/diagnostics I/O to dedicated actors.
 - **Testing framework:** Use Swift Testing (`import Testing`, `@Test`, `#expect`) in `OmarchikTests`. Test protocol framing, Ed25519 payload construction + public-key signature verification, multi-image frame budgeting, diagnostics rotation/pruning/redaction, and store state transitions against fakes without hitting a real network.
-- **Lint & format:** Never commit code that fails `just lint` (`swiftlint lint --strict`) or `just format-check` (`swift format lint --recursive --strict Omarchik OmarchikTests`). Avoid force unwraps (`!`) and implicitly unwrapped optionals.
-- **Simulator note:** Back-to-back `xcodebuild test` runs can occasionally hit `FBSOpenApplicationServiceErrorDomain Code=1` (busy simulator). Run `xcrun simctl shutdown all` and re-run; always judge test results by exit code, not `-quiet` output length.
+- **Lint & format:** Never commit code that fails `just lint` (`swiftlint lint --strict`) or `just format-check` (Xcode's bundled `swift format lint --recursive --strict Omarchik OmarchikTests`). Avoid force unwraps (`!`) and implicitly unwrapped optionals.
+- **Simulator note:** `justfile` auto-selects an available iOS 26.0+ iPhone simulator; override explicitly with `just destination='platform=iOS Simulator,id=<UDID>' build` (or inspect destinations with `just destinations`). Back-to-back `xcodebuild test` runs can occasionally hit `FBSOpenApplicationServiceErrorDomain Code=1` (busy simulator). Run `xcrun simctl shutdown all` (note: this shuts down every running simulator on the host) and re-run; always judge test results by exit code, not `-quiet` output length.
 
 ## Version control & secret hygiene
 
@@ -24,10 +24,12 @@
 ## Local commands
 
 ```bash
-just build         # Unsigned iOS Simulator build
-just test          # Run OmarchikTests in an iOS Simulator
-just ipa           # Build unsigned Release build/Omarchik.ipa
-just lint          # SwiftLint (--strict)
-just format        # Apply swift-format in place
-just format-check  # Verify swift-format compliance
+just build                                                # Unsigned iOS Simulator build
+just test                                                 # Run OmarchikTests in an iOS Simulator
+just destination='platform=iOS Simulator,id=<UDID>' build # Explicit simulator override
+just ipa                                                  # Build unsigned Release build/Omarchik.ipa
+just lint                                                 # SwiftLint (--strict)
+just format                                               # Apply Xcode's bundled swift format in place
+just format-check                                         # Verify Xcode's bundled swift format compliance
+just clean                                                # Remove local DerivedData and build directories
 ```

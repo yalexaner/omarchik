@@ -2,14 +2,14 @@
 
 Each phase lands as small, reviewable Conventional Commits directly on `master` (per v1 workflow). Every phase must pass `just lint`, `just format-check`, `just build`, and `just test`.
 
-## Phase 0 — Project scaffold & CI (local checks complete; GitHub CI pending first push)
+## Phase 0 — Project scaffold & CI (scaffold & manual IPA verified; CI hardening pending push)
 
 - [x] Initialize colocated `jj` + `git` repository with MIT license, personal author config, tool configs, and secret scanning rules.
 - [x] Author `SPEC.md`, `ROADMAP.md`, and `AGENTS.md`.
 - [x] Hand-authored `Omarchik.xcodeproj` (iOS 26.0+ deployment target, Xcode 27 SDK, zero external packages, `Config/*.xcconfig`).
 - [x] Minimal compiling SwiftUI shell (`OmarchikApp`, `RootView`) and Apple `Testing` smoke test target (`OmarchikTests`).
-- [x] Add GitHub Actions workflows: `ci.yml` (gitleaks, SwiftLint, format check, simulator build & tests on `xcode-27`) and manual `build-ipa.yml` (unsigned `.ipa` artifact).
-- [ ] Verify `ci.yml` and `build-ipa.yml` green on GitHub after first remote push.
+- [x] Add GitHub Actions workflows: `ci.yml` (`gitleaks` on `ubuntu-latest`; SwiftLint, format check, simulator build & tests on `xcode-27`) and manual `build-ipa.yml` (`workflow_dispatch`, unsigned `.ipa` artifact).
+- [ ] Verify `ci.yml` and `build-ipa.yml` green on GitHub after CI hardening push.
 
 ## Phase 1 — Standalone Gateway v4 client & live fixture check
 
@@ -37,9 +37,9 @@ Each phase lands as small, reviewable Conventional Commits directly on `master` 
 ## Phase 4 — Live device verification & unsigned IPA
 
 - [ ] End-to-end pairing, chat, streaming, pasted screenshot, abort, background/foreground reconnect, and diagnostics export test on an iOS 27+ iPhone against the upgraded OpenClaw `v2026.12.4` Gateway.
-- [ ] Confirm SwiftUI scene-lifecycle compliance on iOS 27 SDK (`UIApplicationSceneManifest` / Apple TN3187) on-device.
+- [ ] Confirm SwiftUI scene-lifecycle compliance on iOS 27 SDK on-device (`INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES` is configured in Phase 0; on-device launch verification per Apple TN3187 stays in Phase 4).
 - [ ] Add `Assets.xcassets` (`ASSETCATALOG_COMPILER_APPICON_NAME`), app icon asset, and Launch Screen polish.
-- [ ] Verify unsigned Release `.ipa` build (`just ipa` and GitHub Actions `build-ipa.yml`) installs cleanly via re-signing service.
+- [ ] Verify unsigned Release `.ipa` build (`just ipa` and GitHub Actions `build-ipa.yml`) installs and launches cleanly on-device via external re-signing service.
 
 ## Phase 5 — v1.1 follow-ups (deferred)
 
