@@ -1,0 +1,29 @@
+name: Build IPA
+on:
+  workflow_dispatch:
+
+jobs:
+  ipa:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Print Xcode version
+        run: xcodebuild -version
+
+      - name: Install just
+        run: brew install just
+
+      - name: Build IPA
+        run: just ipa
+
+      - name: Short commit sha
+        id: vars
+        run: echo "sha_short=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: omarchik-ipa-${{ steps.vars.outputs.sha_short }}
+          path: build/Omarchik.ipa
+          retention-days: 1
