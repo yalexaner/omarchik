@@ -1,7 +1,10 @@
+set lazy
+
 scheme := "Omarchik"
 
-# Resolves the newest available iPhone simulator automatically so local iOS 26.x
-# runtimes and GitHub Actions xcode-27 runners both work without hardcoding one device name.
+# Picks an available iPhone simulator on the newest installed iOS runtime
+# (sorted by runtime, then device name). Evaluated lazily so Ubuntu CI (`just lint`)
+# and device archives (`just ipa`) never invoke `xcrun`.
 destination := `python3 -c 'import json, subprocess, sys
 data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "--json"]))
 iphones = []
@@ -26,8 +29,8 @@ test:
     xcodebuild test -scheme {{scheme}} -destination '{{destination}}' -quiet CODE_SIGNING_ALLOWED=NO
 
 ipa:
+    rm -rf build/Omarchik.xcarchive build/Payload build/Omarchik.ipa
     xcodebuild archive -scheme {{scheme}} -configuration Release -destination 'generic/platform=iOS' -archivePath build/Omarchik.xcarchive -quiet CODE_SIGNING_ALLOWED=NO
-    rm -rf build/Payload build/Omarchik.ipa
     cp -R "build/Omarchik.xcarchive/Products/Applications" build/Payload
     cd build && zip -qry Omarchik.ipa Payload
 

@@ -18,7 +18,7 @@ regexes = ['''REDACTED_TEST_TOKEN''']
 [[rules]]
 id = "tailscale-private-host"
 description = "Personal Tailscale magicDNS hostname committed to the public repository"
-regex = '''(?i)\b[a-z0-9-]+\.tail[0-9a-f]{4,}\.ts\.net\b'''
+regex = '''(?i)\b[a-z0-9-]+\.[a-z0-9-]+\.ts\.net\b'''
 tags = ["tailscale", "hostname"]
 
 [[rules.allowlists]]
