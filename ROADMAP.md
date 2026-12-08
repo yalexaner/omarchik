@@ -2,13 +2,13 @@
 
 Each phase lands as small, reviewable Conventional Commits directly on `master` (per v1 workflow). Every phase must pass `just lint`, `just format-check`, `just build`, and `just test`.
 
-## Phase 0 — Project scaffold & CI (current)
+## Phase 0 — Project scaffold & CI (complete)
 
 - [x] Initialize colocated `jj` + `git` repository with MIT license, tool configs, and secret scanning rules.
 - [x] Author `SPEC.md`, `ROADMAP.md`, and `AGENTS.md`.
-- [ ] Hand-authored `Omarchik.xcodeproj` (iOS 26.0+ deployment target, Xcode 27 SDK, zero external packages, `Config/*.xcconfig`).
-- [ ] Minimal compiling SwiftUI shell (`OmarchikApp`, `RootView`) and Apple `Testing` smoke test target (`OmarchikTests`).
-- [ ] GitHub Actions workflows: `ci.yml` (gitleaks, SwiftLint, format check, simulator build & tests on `xcode-27`) and manual `build-ipa.yml` (unsigned `.ipa` artifact).
+- [x] Hand-authored `Omarchik.xcodeproj` (iOS 26.0+ deployment target, Xcode 27 SDK, zero external packages, `Config/*.xcconfig`).
+- [x] Minimal compiling SwiftUI shell (`OmarchikApp`, `RootView`) and Apple `Testing` smoke test target (`OmarchikTests`).
+- [x] GitHub Actions workflows: `ci.yml` (gitleaks, SwiftLint, format check, simulator build & tests on `xcode-27`) and manual `build-ipa.yml` (unsigned `.ipa` artifact).
 
 ## Phase 1 — Standalone Gateway v4 client
 
