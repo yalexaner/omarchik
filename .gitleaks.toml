@@ -1,0 +1,36 @@
+title = "omarchik — secret scanning"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "gateway-url-query-token"
+description = "WebSocket or HTTP URL carrying an auth token in a query parameter"
+regex = '''(?i)\b(?:wss?|https?)://[^\s'"<>()\[\]{}]+[?&](?:access[_-]?token|auth[_-]?token|api[_-]?key|device[_-]?token|token|auth|secret|key|sig|signature)=([A-Za-z0-9._~+/=-]{8,})'''
+secretGroup = 1
+tags = ["gateway", "url", "token"]
+
+[[rules.allowlists]]
+description = "documented fixture placeholder"
+regexTarget = "match"
+regexes = ['''REDACTED_TEST_TOKEN''']
+
+[[rules]]
+id = "tailscale-private-host"
+description = "Personal Tailscale magicDNS hostname committed to the public repository"
+regex = '''(?i)\b[a-z0-9-]+\.tail[0-9a-f]{4,}\.ts\.net\b'''
+tags = ["tailscale", "hostname"]
+
+[[rules.allowlists]]
+description = "documented placeholder tailnet host"
+regexTarget = "match"
+regexes = ['''example\.tail0000\.ts\.net''']
+
+[[allowlists]]
+description = "documented fixture placeholder"
+regexTarget = "line"
+regexes = ['''REDACTED_TEST_TOKEN''']
+
+[[allowlists]]
+description = "the scanner configuration itself only contains patterns"
+paths = ['''^\.gitleaks\.toml$''']

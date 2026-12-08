@@ -1,0 +1,21 @@
+# SwiftLint configuration for Omarchik.
+# Close to defaults; force_try is already a default rule, so it is not opted in.
+
+included:
+  - Omarchik
+  - OmarchikTests
+
+excluded:
+  - build
+  - DerivedData
+
+opt_in_rules:
+  - force_unwrapping
+  - implicitly_unwrapped_optional
+
+line_length: 120
+
+# SwiftUI views and protocol codecs can legitimately run long.
+type_body_length:
+  warning: 400
+  error: 600
