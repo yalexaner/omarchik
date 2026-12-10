@@ -60,7 +60,7 @@
 
 ## 3. OpenClaw Gateway wire contract (`v2026.12.4`, protocol `4`)
 
-All networking lives in a standalone Swift client layer (~400–600 lines) tested against an injected fake socket transport and redacted golden fixtures captured from a real `v2026.12.4` Gateway.
+The Swift Gateway client accepts an injected WebSocket transport for tests. The checked-in fixtures are redacted frames captured from an isolated running `v2026.12.4` Gateway.
 
 ### 3.1 Transport & framing
 
@@ -83,8 +83,8 @@ Verified against upstream `openclaw/openclaw@v2026.12.4` (`DeviceIdentity.swift`
   - `deviceId`: 64-character lowercase hex `SHA-256` digest of the raw 32-byte Ed25519 public key (`publicKey.rawRepresentation`).
   - `device.publicKey`: unpadded **base64url** (`+` -> `-`, `/` -> `_`, `=` stripped) of the raw 32-byte public key.
   - `device.signature`: unpadded **base64url** of the raw 64-byte Ed25519 signature over the UTF-8 bytes of the canonical payload string.
-- **Canonical signing payload (`v2` compatibility format):**
-  - `v2|<deviceId>|<clientId>|<clientMode>|<role>|<scopes>|<signedAtMs>|<token>|<nonce>`
+- **Canonical signing payload (`v3`):**
+  - `v3|<deviceId>|<clientId>|<clientMode>|<role>|<scopes>|<signedAtMs>|<token>|<nonce>|ios|`
   - `scopes`: comma-separated (`"operator.read,operator.write"`).
   - `signedAtMs`: integer milliseconds taken from `connect.challenge` `ts` (avoids client clock-skew rejections).
   - `token`: exact active auth secret (`""` if none). **Invariant:** send **exactly one** auth field per `connect` frame — `auth.token` during initial pairing with the Gateway shared token, or `auth.deviceToken` on paired reconnects — and embed that exact same value in the signed payload, or the Gateway rejects with `device signature invalid`.
@@ -95,8 +95,8 @@ Verified against upstream `openclaw/openclaw@v2026.12.4` (`DeviceIdentity.swift`
   - `{ "id": deviceId, "publicKey": base64url(pub32), "signature": base64url(sig64), "signedAt": signedAtMs, "nonce": nonce }`.
 - **Handshake flow:**
   1. Open WebSocket and wait for `event: "connect.challenge"` (`nonce`, `ts`), with a **10 s** challenge timeout (30 s overall handshake timeout).
-  2. Select active auth secret: saved Keychain `deviceToken` scoped to the current Gateway origin (sent as `auth.deviceToken`), otherwise the in-memory Gateway token (sent as `auth.token`).
-  3. Sign the `v2` payload and send `req` `connect`.
+  2. Use the in-memory Gateway token when the user explicitly supplies one (`auth.token`). Otherwise use the saved Keychain token for the current origin (`auth.deviceToken`).
+  3. Sign the `v3` payload and send `req` `connect`.
   4. If the Gateway responds with a pairing-pending state/error, transition UI to `Pairing Pending` (stopping automatic retries until the user runs `openclaw devices approve` on the server and taps **Retry**). Because the initial Gateway token is never persisted to disk, force-quitting while approval is pending requires re-entering it.
   5. On `hello-ok`, overwrite the origin-scoped Keychain `deviceToken` whenever `hello-ok.auth.deviceToken` is returned (supporting Gateway token rotation), clear the in-memory Gateway token, and cache `hello-ok.policy` (`tickIntervalMs`, `maxPayload`, `maxBufferedBytes`, `attachments.maxBytes`, `attachments.maxImageBytes`).
 - **Keychain scoping & reinstall/re-signing behavior:**
@@ -117,9 +117,10 @@ Verified against upstream `openclaw/openclaw@v2026.12.4` (`DeviceIdentity.swift`
 1. **`sessions.list`**:
    - Parameters: `excludeSubagents: true`, `excludeCron: true`, `excludeSystem: true`, `includeDerivedTitles: true`, `includeLastMessage: true`, `sortBy: "lastInteractionAt"`.
 2. **`sessions.create`**:
-   - Creates a new chat session (empty or seeded with an initial message + attachments).
+   - Creates an empty chat session with an idempotency key held across retries. The composer sends the first message separately.
 3. **`chat.history`**:
-   - Parameters: `sessionKey`, optional `limit` / `cursor`.
+   - Parameters include `sessionKey`, `limit`, and `offset` for older pages. On reconnect, the tail response restores the current run and its buffered text.
+   - Image history uses the Gateway’s authenticated same-origin thumbnail endpoint with the scoped device token.
    - Decoder preserves cursor metadata (`delta` vs `reset`) so v1.1 offline catch-up can plug in cleanly.
 4. **`chat.send`**:
    - Parameters: `sessionKey`, `message`, `idempotencyKey`, and optional `attachments`:
@@ -131,7 +132,7 @@ Verified against upstream `openclaw/openclaw@v2026.12.4` (`DeviceIdentity.swift`
      - Combined frame budget across all `N` attachments in one `chat.send`: `sum(ceil(sizeBytes / 3) * 4) <= max(0, (policy.maxPayload ?? 10_485_760) - 262_144 - messageUTF8Bytes)`. If a batch still cannot fit within the frame budget after minimum quality/dimension bounds, surface an explicit validation error before sending.
 5. **`chat.abort`**:
    - Parameters: `sessionKey`, optional `runId`, `userInitiated: true`.
-   - Capture `runId` from the `chat.send` response payload (when present) and/or the first matching `event: "chat"` frame for that `sessionKey`.
+   - Use the `chat.send` run ID or a matching chat event. When history identifies a recovered run as session-abortable, use `sessions.abort` for that session.
 
 ### 3.5 Live streaming events
 
@@ -165,11 +166,11 @@ Designed for fast agent-assisted debugging straight from the phone:
 
 - **`App/`**: `OmarchikApp.swift` entry point, dependency wiring, `scenePhase` observation.
 - **`Gateway/`**: Frame models, Ed25519 signer, origin-scoped Keychain credential store, `WebSocketTransport` protocol + `URLSessionWebSocketTransport`, `GatewayClient` actor.
-- **`Store/`**: `@MainActor` `@Observable` `ChatStore` surface (`connectionState`, `sessions`, `createSession(...)`, `messages(for:)`, `loadOlderMessages(for:)`, `streamingState(for:)` with `phase`/`partialText`/`runId`, `send(message:attachments:to:)`, `abort(sessionKey:)`, `refreshSessions()`). v1 ships an in-memory `LiveChatStore` backed by `GatewayClient`; v1.1 can wrap it with a persistent read-only cache without touching SwiftUI views.
+- **`Store/`**: `@MainActor` `@Observable` `ChatStore` surface (`connectionState`, `sessions`, `createSession(...)`, `chat(_:)` for transcript and run state, `loadOlderMessages(_:)`, `send(text:images:id:to:)`, `abort(session:)`, `refreshSessions()`). v1 ships an in-memory `ChatStore` backed by `GatewayClient`; v1.1 can wrap it with a persistent read-only cache without touching SwiftUI views.
 - **`Media/`**: `ImageIO` thumbnail downscaler, EXIF-stripping JPEG encoder, and combined multi-image frame budget calculator (pure functions for deterministic unit tests).
 - **`Diagnostics/`**: `DiagnosticsSink`, actor-backed `DiagnosticsFileWriter` (2 MB ring + 7-day pruning), safe structured event formatter, and `DiagnosticsExport` assembler.
 - **`UI/`**: SwiftUI views (`RootView`, `SettingsSheet`, `SessionListView`, `ChatView`) and `PasteableTextView` (`UITextView` wrapper for clipboard image paste).
-- **`Support/`**: `Info.plist`, future `Assets.xcassets` (Phase 4), and `OSLog` categories.
+- **`Support/`**: `Info.plist`, `Assets.xcassets` for the icon and launch background, and `OSLog` categories.
 
 ---
 
