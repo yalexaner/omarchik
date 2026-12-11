@@ -43,6 +43,13 @@ jobs:
           unzip -tq build/Omarchik.ipa
           unzip -p build/Omarchik.ipa Payload/Omarchik.app/Info.plist > "$RUNNER_TEMP/omarchik-ipa-info.plist"
           plutil -extract UIApplicationSceneManifest xml1 -expect dictionary -o - "$RUNNER_TEMP/omarchik-ipa-info.plist" >/dev/null
+          plutil -extract UILaunchScreen xml1 -expect dictionary -o - "$RUNNER_TEMP/omarchik-ipa-info.plist" >/dev/null
+          bundle_id=$(plutil -extract CFBundleIdentifier raw -expect string "$RUNNER_TEMP/omarchik-ipa-info.plist")
+          test "$bundle_id" = "dev.yachmenev.omarchik"
+          if codesign -d build/Payload/Omarchik.app >/dev/null 2>&1; then
+            echo "Expected an unsigned Omarchik.app"
+            exit 1
+          fi
 
       - name: Short commit sha
         id: vars
