@@ -1,38 +1,31 @@
 # Omarchik
 
-Independent, minimal, zero-dependency native SwiftUI iOS chat client for a self-hosted [OpenClaw](https://github.com/openclaw/openclaw) Gateway.
+Omarchik is an independent native SwiftUI client for daily text and image chats with your self-hosted [OpenClaw](https://github.com/openclaw/openclaw) Gateway. It supports chat history, streaming replies, stopping a run, attaching photos, and pasting screenshots from the iOS clipboard.
 
-Omarchik (*омарчик* — "little lobster") is designed as a focused daily chat replacement for the official OpenClaw iOS app. Planned v1 features include direct Gateway WebSocket protocol v4 support, a chat session list, streaming replies, a photo picker, and clipboard image paste — with no voice/Talk mode, no camera/location node bloat, and no third-party Swift packages.
+## v1 status
 
-## Status
+v1 has passed the iOS simulator suite and an integration run against an isolated OpenClaw 2026.12.4 Gateway. The unsigned IPA has been built and checked locally. Installation and launch on a physical iPhone are pending. See [the roadmap](ROADMAP.md) and [the v1 specification](SPEC.md).
 
-Phase 0 scaffold only: the repository currently ships a minimal SwiftUI shell (`OmarchikApp`, `RootView`), Apple `Testing` smoke tests, unsigned Release `.ipa` packaging, and CI workflows. Gateway networking, chats, streaming, and image attachments are planned roadmap goals for Phases 1–4. See [SPEC.md](SPEC.md) for the v1 design and Gateway wire contract, and [ROADMAP.md](ROADMAP.md) for the delivery phases.
+## Install and connect
 
-## Requirements
+1. Build the unsigned IPA with `just ipa` or download the artifact from the manual **Build IPA** GitHub workflow.
+2. Re-sign the IPA and install it on your iPhone. The app supports iOS 26 and later. The release acceptance check targets iOS 27.
+3. In Omarchik, enter your Gateway’s trusted `wss://` URL and Gateway token, then tap **Connect**.
+4. If the app shows **Pairing Pending**, run `openclaw devices list` and `openclaw devices approve <request-id>` on the Gateway host. Return to Omarchik and tap **Retry**.
+5. Open an existing chat or tap **New Chat**. Use **Add Photos** to attach images, or copy a screenshot and choose **Paste** in the message field.
 
-### Local build & verification (Phase 0+)
+Omarchik stores the paired device token in iOS Keychain. Use **Settings → Forget / Re-pair** to replace it. **Settings → Export Logs** opens the share sheet with a diagnostics report that contains only operational metadata.
 
-- macOS with Xcode 27+ (iOS 27 SDK; deployment target iOS 26.0+) and an installed iOS 26.0+ Simulator runtime
-- `python3` (used by `justfile` to pick an available iOS 26.0+ iPhone simulator)
-- [`just`](https://github.com/casey/just) (tested with `1.59.0`; requires `set lazy` support)
-- [`swiftlint`](https://github.com/realm/SwiftLint) (`0.65.1` in CI)
-- Xcode's bundled `swift format` (used by `just format` and `just format-check`)
+## Development
 
-### Runtime (Phase 1+)
-
-- Self-hosted OpenClaw Gateway (`v2026.12.4` / WebSocket protocol `4`) reachable over HTTPS/WSS (e.g., Tailscale)
-
-## Commands
+Use macOS with Xcode 27+, `just`, `swiftlint`, Python 3, and an iOS 26+ simulator runtime. The device IPA build requires no simulator. The app uses Apple system frameworks.
 
 ```bash
-just build         # Build for an available iOS 26.0+ Simulator (unsigned)
-just test          # Run unit tests in an iOS 26.0+ Simulator
-just ipa           # Build an unsigned Release .ipa into build/Omarchik.ipa
-just lint          # Run SwiftLint (--strict)
-just format-check  # Check Xcode swift-format compliance
-just clean         # Remove local DerivedData and build artifacts
+just lint          # Run SwiftLint
+just format-check  # Check Swift formatting
+just build         # Build the simulator app
+just test          # Run the simulator tests
+just ipa           # Write build/Omarchik.ipa
 ```
 
-## License
-
-[MIT](LICENSE)
+[MIT License](LICENSE)
