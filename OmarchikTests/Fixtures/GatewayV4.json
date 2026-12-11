@@ -1,0 +1,169 @@
+{
+  "challenge": {
+    "type": "event",
+    "event": "connect.challenge",
+    "payload": {
+      "nonce": "REDACTED_FIXTURE_NONCE",
+      "ts": 1796898798868
+    }
+  },
+  "hello": {
+    "type": "res",
+    "id": "connect",
+    "ok": true,
+    "payload": {
+      "type": "hello-ok",
+      "protocol": 4,
+      "policy": {
+        "maxPayload": 26214400,
+        "maxBufferedBytes": 52428800,
+        "tickIntervalMs": 30000,
+        "attachments": {
+          "maxBytes": 19464192,
+          "maxImageBytes": 6291456
+        },
+        "allowedSessionVisibilities": [
+          "shared",
+          "read-only",
+          "suggest",
+          "draft"
+        ],
+        "hasMultipleSessionSharingIdentities": false
+      },
+      "server": {
+        "version": "2026.12.4"
+      },
+      "auth": {
+        "deviceToken": "REDACTED_TEST_TOKEN"
+      }
+    }
+  },
+  "sessions": {
+    "type": "res",
+    "id": "sessions.list",
+    "ok": true,
+    "payload": {
+      "sessions": [
+        {
+          "updatedAt": 1796898711445,
+          "archived": false,
+          "lastInteractionAt": 1796898709745,
+          "key": "agent:main:dashboard:fixture",
+          "derivedTitle": "Fixture chat"
+        }
+      ]
+    }
+  },
+  "history": {
+    "type": "res",
+    "id": "chat.history",
+    "ok": true,
+    "payload": {
+      "hasMore": false,
+      "offset": 0,
+      "totalMessages": 2,
+      "deltaCursor": "fixture-cursor",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Synthetic fixture message",
+          "timestamp": 1796898795856,
+          "__openclaw": {
+            "id": "fixture-message-1",
+            "idempotencyKey": "fixture-run:user",
+            "media": [
+              {
+                "url": "media://inbound/fixture.jpg",
+                "height": 64,
+                "width": 64,
+                "kind": "image",
+                "contentType": "image/jpeg",
+                "sizeBytes": 2659
+              }
+            ]
+          }
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Fixture streamed reply."
+            }
+          ],
+          "timestamp": 1796898796281,
+          "stopReason": "stop",
+          "__openclaw": {
+            "id": "fixture-message-2",
+            "idempotencyKey": "fixture-run"
+          }
+        }
+      ]
+    }
+  },
+  "status": {
+    "type": "event",
+    "event": "chat",
+    "seq": 27,
+    "payload": {
+      "state": "status",
+      "seq": 4,
+      "phase": "starting_model",
+      "sessionKey": "agent:main:dashboard:fixture",
+      "runId": "fixture-run"
+    }
+  },
+  "delta": {
+    "type": "event",
+    "event": "chat",
+    "seq": 35,
+    "payload": {
+      "state": "delta",
+      "seq": 8,
+      "deltaText": "",
+      "replace": true,
+      "sessionKey": "agent:main:dashboard:fixture",
+      "runId": "fixture-run",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": ""
+          }
+        ],
+        "timestamp": 1796898798389,
+        "__openclaw": {
+          "id": "fixture-message-2",
+          "idempotencyKey": "fixture-run"
+        }
+      }
+    }
+  },
+  "final": {
+    "type": "event",
+    "event": "chat",
+    "seq": 39,
+    "payload": {
+      "state": "final",
+      "seq": 11,
+      "stopReason": "stop",
+      "sessionKey": "agent:main:dashboard:fixture",
+      "runId": "fixture-run",
+      "message": {
+        "role": "assistant",
+        "content": [
+          {
+            "type": "text",
+            "text": "Fixture streamed reply."
+          }
+        ],
+        "timestamp": 1796898798408,
+        "__openclaw": {
+          "id": "fixture-message-2",
+          "idempotencyKey": "fixture-run"
+        }
+      }
+    }
+  }
+}
