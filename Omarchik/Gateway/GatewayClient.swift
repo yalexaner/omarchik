@@ -2,6 +2,8 @@ import Foundation
 
 enum GatewayUpdate: Sendable {
     case connection(ConnectionState, GatewayPolicy)
+    case probing(Bool)
+    case foregroundAlive
     case chat(ChatEvent)
 }
 
@@ -18,7 +20,7 @@ actor GatewayClient {
         let timeout: Task<Void, Never>
     }
 
-    private struct Link {
+    struct Link {
         let id = UUID()
         let connectID = UUID().uuidString
         let socket: any WebSocketTransport
@@ -32,26 +34,45 @@ actor GatewayClient {
     private let makeSocket: SocketFactory
     private let diagnostics: any DiagnosticsSink
     private let version: String
+    let probeFreshnessWindow: Duration
+    let probeTimeout: Duration
+    let challengeTimeout: Duration
+    let handshakeTimeout: Duration
+    let connectingAge: @Sendable (ContinuousClock.Instant) -> Duration
 
     private var subscribers: [UUID: AsyncStream<GatewayObservation>.Continuation] = [:]
     private var pending: [String: Pending] = [:]
-    private var link: Link?
+    var link: Link?
     private var runner: Task<Void, Never>?
-    private var generation = UUID()
-    private var endpoint: GatewayEndpoint?
+    var generation = UUID()
+    var endpoint: GatewayEndpoint?
     private var bootstrapToken: String?
-    private var state: ConnectionState = .disconnected
+    var state: ConnectionState = .disconnected
     private var policy = GatewayPolicy.fallback
+    var sleepingBackoff = false
+    var activeProbe: ActiveProbe?
+    var probePingTask: Task<Void, Never>?
+    var probeTimeoutTask: Task<Void, Never>?
 
     init(
         credentials: any CredentialStore = KeychainCredentials(),
         diagnostics: any DiagnosticsSink = SilentDiagnostics(),
         version: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0",
-        makeSocket: @escaping SocketFactory = { URLSessionWebSocketTransport(url: $0) }
+        probeFreshnessWindow: Duration = .seconds(2),
+        probeTimeout: Duration = .milliseconds(2_500),
+        challengeTimeout: Duration = .seconds(10),
+        handshakeTimeout: Duration = .seconds(30),
+        makeSocket: @escaping SocketFactory = { URLSessionWebSocketTransport(url: $0) },
+        connectingAge: @escaping @Sendable (ContinuousClock.Instant) -> Duration = { $0.duration(to: .now) }
     ) {
         self.credentials = credentials
         self.diagnostics = diagnostics
         self.version = version
+        self.probeFreshnessWindow = probeFreshnessWindow
+        self.probeTimeout = probeTimeout
+        self.challengeTimeout = challengeTimeout
+        self.handshakeTimeout = handshakeTimeout
+        self.connectingAge = connectingAge
         self.makeSocket = makeSocket
     }
 
@@ -80,24 +101,6 @@ actor GatewayClient {
 
     func retry() { restart() }
 
-    func foreground(reconnect: Bool = false) {
-        guard endpoint != nil else { return }
-        switch state {
-        case .connected:
-            if reconnect || link.map({ $0.lastFrame.duration(to: .now) >= tickDeadline }) == true {
-                restart()
-            }
-        case .connecting:
-            if reconnect || link.map({ $0.opened.duration(to: .now) >= .seconds(10) }) != false {
-                restart()
-            }
-        case .disconnected:
-            restart()
-        case .pairingPending, .failed:
-            break
-        }
-    }
-
     func forget(_ endpoint: GatewayEndpoint) throws {
         try credentials.prepareInstall()
         try credentials.remove(DeviceIdentity.tokenAccount(origin: endpoint.origin))
@@ -124,6 +127,7 @@ actor GatewayClient {
         _ method: GatewayMethod, _ params: Parameters
     ) async throws -> Result {
         guard let link, link.ready else { throw GatewayError.disconnected }
+        if activeProbe != nil, Self.isMutating(method) { throw GatewayError.disconnected }
         let id = UUID().uuidString
         let encoded = try GatewayRequest.encode(id: id, method: method, params: params)
         guard encoded.count <= policy.maxPayload else { throw GatewayError.frameTooLarge }
@@ -139,7 +143,7 @@ actor GatewayClient {
                         } catch {}
                     }
                     pending[id] = Pending(continuation: continuation, timeout: timeout)
-                    Task { await self.send(encoded, request: id, on: link) }
+                    Task { await self.send(encoded, request: id, mutating: Self.isMutating(method), on: link) }
                 }
             } onCancel: {
                 Task { await self.failRequest(id, with: CancellationError()) }
@@ -154,12 +158,12 @@ actor GatewayClient {
         }
     }
 
-    private var tickDeadline: Duration {
+    var tickDeadline: Duration {
         let interval = Duration.milliseconds(policy.tickIntervalMs)
         return max(.seconds(30), interval + interval)
     }
 
-    private func restart() {
+    func restart() {
         stop()
         guard let endpoint else { return }
         transition(.connecting)
@@ -169,6 +173,8 @@ actor GatewayClient {
 
     func stop() {
         generation = UUID()
+        sleepingBackoff = false
+        clearProbe()
         runner?.cancel()
         runner = nil
         endLink()
@@ -201,9 +207,12 @@ actor GatewayClient {
                     return
                 }
                 transition(.connecting)
+                sleepingBackoff = true
+                defer { if self.generation == generation { sleepingBackoff = false } }
                 do {
                     try await Task.sleep(for: .milliseconds(backoff * 1_000 + Int.random(in: 0...250)))
                 } catch { return }
+                if self.generation == generation { sleepingBackoff = false }
                 backoff = min(backoff * 2, 30)
             }
         }
@@ -250,10 +259,10 @@ actor GatewayClient {
 
     private func watch(_ id: UUID) async throws {
         while let link, link.id == id {
-            let age = link.opened.duration(to: .now)
+            let age = connectingAge(link.opened)
             if link.ready {
                 if link.lastFrame.duration(to: .now) >= tickDeadline { throw GatewayError.timedOut }
-            } else if age >= .seconds(30) || (!link.challenged && age >= .seconds(10)) {
+            } else if age >= handshakeTimeout || (!link.challenged && age >= challengeTimeout) {
                 throw GatewayError.timedOut
             }
             try await Task.sleep(for: .seconds(1))
@@ -266,6 +275,9 @@ actor GatewayClient {
             let data = try await running.socket.receive()
             guard link?.id == running.id else { return }
             link?.lastFrame = .now
+            if link?.ready == true {
+                completeProbeOnInboundFrame(linkID: running.id)
+            }
             let header = try decoder.decode(FrameHeader.self, from: data)
             if link?.ready == true {
                 try handleFrame(data, header: header, decoder: decoder)
@@ -330,17 +342,17 @@ actor GatewayClient {
         if header.event == "shutdown" { throw GatewayError.disconnected }
     }
 
-    private func send(_ data: Data, request: String, on link: Link) async {
+    private func send(_ data: Data, request: String, mutating: Bool, on link: Link) async {
         guard self.link?.id == link.id, pending[request] != nil else { return }
-        do {
-            try await link.socket.send(data)
-        } catch {
+        if mutating, activeProbe != nil { return failRequest(request, with: GatewayError.disconnected) }
+        do { try await link.socket.send(data) } catch {
             failRequest(request, with: GatewayError.disconnected)
             link.socket.close()
         }
     }
 
     private func endLink() {
+        clearProbe()
         link?.socket.close()
         link = nil
         failPendingRequests()
@@ -368,7 +380,7 @@ actor GatewayClient {
         emit(.connection(next, policy))
     }
 
-    private func emit(_ update: GatewayUpdate) {
+    func emit(_ update: GatewayUpdate) {
         let observation = GatewayObservation(endpoint: endpoint, update: update)
         for subscriber in subscribers.values { subscriber.yield(observation) }
     }
