@@ -276,6 +276,7 @@ final class ChatStore {
         } else if chats[key]?.matchesCompletedRun(runID) == true {
             chats[key]?.recordCompletedAlias(confirmedID, for: runID)
         }
+        chats[key]?.recordSuccessorAlias(confirmedID, for: runID)
     }
 
     private func clearUnstartedRun(_ runID: String, in key: String) {
@@ -300,6 +301,7 @@ final class ChatStore {
             return false
         }
         if chats[key]?.matchesCompletedRun(runID) == true { return nil }
+        chats[key]?.recordSuccessorRun(runID)
         chats[key]?.run = StreamingReply(id: runID, logicalID: runID)
         return true
     }
