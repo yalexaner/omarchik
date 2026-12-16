@@ -32,7 +32,8 @@ extension ChatStore {
     private func refreshActiveSessionsOnReconnect() {
         scheduleRefresh(selectedKey, includeSessions: true)
         for key in chats.keys where key != selectedKey {
-            if chats[key]?.run != nil || chats[key]?.finishedReply != nil {
+            let hasPending = chats[key]?.finishedReplies.isEmpty == false
+            if chats[key]?.run != nil || hasPending {
                 scheduleRefresh(key, includeSessions: false, reconcileRun: true)
             }
         }
@@ -104,10 +105,10 @@ extension ChatStore {
             chat.abortError = nil
             chat.abortErrorRunID = nil
             chat.markCompleted(id: stream.id, logicalID: stream.logicalID)
-            chat.finishedReply = stream
             if event.state == .error {
                 chat.error = event.errorMessage ?? "The assistant couldn’t finish this reply."
             }
+            chat.recordFinishedReply(stream)
         } else {
             chat.run = stream
         }
@@ -122,7 +123,7 @@ extension ChatStore {
         var chat = chat(key)
         let ticket = UUID()
         let runAtRequest = chat.run
-        let finishedAtRequest = chat.finishedReply?.id
+        let finishedIDsAtRequest = Set(chat.finishedReplies.flatMap { [$0.reply.id, $0.reply.logicalID] })
         chat.historyRequest = ticket
         chat.loading = true
         chats[key] = chat
@@ -133,7 +134,7 @@ extension ChatStore {
                 current.historyRequest == ticket, !Task.isCancelled
             else { return }
             current.historyError = nil
-            current.applyHistory(history, finishedAtRequest: finishedAtRequest)
+            current.applyHistory(history, finishedIDsAtRequest: finishedIDsAtRequest)
             let scheduleFollowUp = reconcileHistory(
                 &current, activeRun: history.inFlightRun, runAtRequest: runAtRequest,
                 reconcileRun: reconcileRun, requestEpoch: requestEpoch

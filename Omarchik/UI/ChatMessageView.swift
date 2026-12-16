@@ -18,7 +18,7 @@ struct MessageRow: View {
                     Text(text).textSelection(.enabled)
                 case .thinking(let text):
                     Text(text).font(.callout.italic()).foregroundStyle(.secondary).textSelection(.enabled)
-                case .tool(let name):
+                case .tool(_, _, let name, _):
                     Label(name, systemImage: "wrench").font(.callout).foregroundStyle(.secondary)
                 case .image(let bytes):
                     Thumbnail(data: bytes, pixels: 512)

@@ -29,7 +29,7 @@ struct ChatView: View {
                             .disabled(chat.loading)
                             .frame(maxWidth: .infinity)
                     }
-                    if chat.messages.isEmpty && chat.run == nil && chat.finishedReply == nil {
+                    if chat.messages.isEmpty && chat.run == nil && chat.finishedReplies.isEmpty {
                         emptyTranscript(chat)
                     }
                     ForEach(TranscriptRow.rows(from: chat.messages)) { row in
@@ -41,7 +41,7 @@ struct ChatView: View {
                             return try await store.image(source, sessionKey: session.key, messageID: id)
                         }
                     }
-                    if let completed = chat.finishedReply { replyRow(completed) }
+                    ForEach(chat.finishedReplies, id: \.reply.id) { pending in replyRow(pending.reply) }
                     if let run = chat.run { replyRow(run) }
                     Color.clear.frame(height: 1).id(tail)
                 }
@@ -57,7 +57,7 @@ struct ChatView: View {
             }
             .onChange(of: chat.messages.last?.id) { _, _ in scrollToTail(proxy) }
             .onChange(of: chat.run) { _, _ in scrollToTail(proxy) }
-            .onChange(of: chat.finishedReply) { _, _ in scrollToTail(proxy) }
+            .onChange(of: chat.finishedReplies) { _, _ in scrollToTail(proxy) }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if shouldShowComposer {

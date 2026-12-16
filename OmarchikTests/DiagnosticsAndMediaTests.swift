@@ -107,7 +107,7 @@ struct DiagnosticsAndMediaTests {
         #expect(stream.activityBlocks == [.thinking("plan A")])
         stream.apply(second, linkEpoch: 1)
         #expect(stream.text == "Hello world")
-        #expect(stream.activityBlocks == [.tool("search")])
+        #expect(stream.activityBlocks == [.tool(kind: .call, callID: nil, name: "search", detail: nil)])
     }
 
     @Test func statusOnlyEventsStayDistinctFromEmptyReplacementDeltas() throws {
@@ -120,6 +120,43 @@ struct DiagnosticsAndMediaTests {
         replaceStream.apply(try event(#"{"state":"delta","deltaText":"","replace":true,"seq":2}"#))
         #expect(replaceStream.hasDelta == true)
         #expect(replaceStream.text.isEmpty)
+    }
+
+    @Test func reconcileRunNeverShrinksOrReplacesWithUnrelatedSnapshot() throws {
+        var chat = Chat()
+        chat.run = StreamingReply(id: "r1")
+        chat.run?.text = "Hello world from stream"
+
+        let shorter = try JSONDecoder().decode(
+            ChatHistory.ActiveRun.self,
+            from: Data(#"{"runId":"r1","text":"Hello world","sessionAbortable":true}"#.utf8)
+        )
+        chat.reconcileRun(shorter)
+        #expect(chat.run?.text == "Hello world from stream")
+        #expect(chat.run?.sessionAbortable == true)
+
+        let unrelatedLonger = try JSONDecoder().decode(
+            ChatHistory.ActiveRun.self,
+            from: Data(#"{"runId":"r1","text":"Completely different much longer text","sessionAbortable":false}"#.utf8)
+        )
+        chat.reconcileRun(unrelatedLonger)
+        #expect(chat.run?.text == "Hello world from stream")
+        #expect(chat.run?.sessionAbortable == false)
+
+        let prefixExtended = try JSONDecoder().decode(
+            ChatHistory.ActiveRun.self,
+            from: Data(#"{"runId":"r1","text":"Hello world from stream extended","sessionAbortable":true}"#.utf8)
+        )
+        chat.reconcileRun(prefixExtended)
+        #expect(chat.run?.text == "Hello world from stream extended")
+
+        let suffixExtended = try JSONDecoder().decode(
+            ChatHistory.ActiveRun.self,
+            from: Data(
+                #"{"runId":"r1","text":"Prefix: Hello world from stream extended","sessionAbortable":true}"#.utf8)
+        )
+        chat.reconcileRun(suffixExtended)
+        #expect(chat.run?.text == "Prefix: Hello world from stream extended")
     }
 
     private func event(_ json: String) throws -> ChatEvent {

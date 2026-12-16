@@ -21,12 +21,20 @@ struct RefreshTask {
     let task: Task<Void, Never>
 }
 
+struct PendingReply: Equatable {
+    var reply: StreamingReply
+    var anchorMessageID: String?
+    var refreshedAfterTerminal = false
+}
+
 struct Chat {
+    static let maxCompletedRunIDs = 32
+    static let maxFinishedReplies = 8
+
     var messages: [ChatMessage] = []
     var run: StreamingReply?
-    var finishedReply: StreamingReply?
-    var lastCompletedRun: String?
-    var lastCompletedLogicalID: String?
+    var finishedReplies: [PendingReply] = []
+    var completedRunIDs: [String] = []
     var nextOffset: Int?
     var historyRequest: UUID?
     var loading = false
@@ -48,27 +56,57 @@ struct Chat {
     var reconnectFollowUpLinkEpoch: Int?
 
     func matchesCompletedRun(_ id: String) -> Bool {
-        lastCompletedRun == id || lastCompletedLogicalID == id
+        completedRunIDs.contains(id)
     }
 
     mutating func markCompleted(id: String, logicalID: String? = nil) {
-        lastCompletedRun = id
-        lastCompletedLogicalID = logicalID ?? id
+        appendCompletedID(id)
+        if let logicalID, logicalID != id {
+            appendCompletedID(logicalID)
+        }
     }
 
-    mutating func recordCompletedAlias(_ alias: String) {
-        if lastCompletedRun == nil {
-            lastCompletedRun = alias
-        } else if lastCompletedLogicalID == nil || lastCompletedLogicalID == lastCompletedRun {
-            lastCompletedLogicalID = alias
+    mutating func recordCompletedAlias(_ alias: String, for runID: String) {
+        appendCompletedID(alias)
+        for index in finishedReplies.indices {
+            let reply = finishedReplies[index].reply
+            if reply.id == runID || reply.logicalID == runID {
+                finishedReplies[index].reply.id = alias
+            }
+        }
+        reconcileFinishedReplies()
+    }
+
+    mutating func recordFinishedReply(_ stream: StreamingReply) {
+        if stream.endState == .error, stream.finalMessage == nil, stream.text.isEmpty {
+            return
+        }
+        finishedReplies.append(PendingReply(reply: stream, anchorMessageID: messages.last?.id))
+        reconcileFinishedReplies()
+        if finishedReplies.count > Self.maxFinishedReplies {
+            finishedReplies.removeFirst(finishedReplies.count - Self.maxFinishedReplies)
         }
     }
 
     mutating func reconcileRun(_ active: ChatHistory.ActiveRun?) {
-        if let active, !matchesCompletedRun(active.runId) {
-            var stream = run ?? StreamingReply(id: active.runId)
-            if stream.id != active.runId { stream = StreamingReply(id: active.runId) }
-            stream.text = active.text
+        if let active {
+            if matchesCompletedRun(active.runId) {
+                if let current = run, current.id == active.runId || current.logicalID == active.runId {
+                    run = nil
+                }
+                return
+            }
+            var stream: StreamingReply
+            if let existing = run, existing.id == active.runId || existing.logicalID == active.runId {
+                stream = existing
+            } else {
+                stream = StreamingReply(id: active.runId)
+            }
+            let extendsExisting =
+                stream.text.isEmpty
+                || (active.text.count > stream.text.count
+                    && (active.text.hasPrefix(stream.text) || active.text.hasSuffix(stream.text)))
+            if extendsExisting { stream.text = active.text }
             stream.sessionAbortable = active.sessionAbortable == true
             run = stream
         } else if let current = run {
@@ -77,7 +115,7 @@ struct Chat {
         }
     }
 
-    mutating func applyHistory(_ history: ChatHistory, finishedAtRequest: String?) {
+    mutating func applyHistory(_ history: ChatHistory, finishedIDsAtRequest: Set<String> = []) {
         let incoming = Self.visible(history.messages ?? [])
         let overlap = incoming.first?.id.flatMap { first in messages.firstIndex { $0.id == first } }
         if let index = overlap, history.windowReset != true {
@@ -87,13 +125,66 @@ struct Chat {
             messages = incoming
             nextOffset = Self.olderOffset(history)
         }
-        if let completed = finishedReply, completed.id == finishedAtRequest {
-            let committed = incoming.contains { message in
-                guard message.role != "user" else { return false }
-                if message.idempotencyKey == completed.id { return true }
-                return completed.finalMessage?.id.map { $0 == message.id } ?? false
+        reconcileFinishedReplies(
+            inFlightRunID: history.inFlightRun?.runId,
+            markRefreshedIDs: finishedIDsAtRequest,
+            authoritativeAbsence: true
+        )
+    }
+
+    mutating func reconcileFinishedReplies(
+        inFlightRunID: String? = nil,
+        markRefreshedIDs: Set<String> = [],
+        authoritativeAbsence: Bool = false
+    ) {
+        if !markRefreshedIDs.isEmpty {
+            for index in finishedReplies.indices {
+                let reply = finishedReplies[index].reply
+                if markRefreshedIDs.contains(reply.id) || markRefreshedIDs.contains(reply.logicalID) {
+                    finishedReplies[index].refreshedAfterTerminal = true
+                }
             }
-            if committed { finishedReply = nil }
+        }
+        let currentMessages = messages
+        finishedReplies.removeAll { pending in
+            if Self.isCommitted(pending, in: currentMessages) { return true }
+            let reply = pending.reply
+            let isEmptyAborted = reply.endState == .aborted && reply.finalMessage == nil && reply.text.isEmpty
+            let coveredByRefresh =
+                markRefreshedIDs.contains(reply.id) || markRefreshedIDs.contains(reply.logicalID)
+            if authoritativeAbsence, isEmptyAborted, pending.refreshedAfterTerminal, coveredByRefresh {
+                return inFlightRunID != reply.id && inFlightRunID != reply.logicalID
+            }
+            return false
+        }
+    }
+
+    private static func isCommitted(_ pending: PendingReply, in messages: [ChatMessage]) -> Bool {
+        let reply = pending.reply
+        let candidates = Set([reply.id, reply.logicalID].filter { !$0.isEmpty })
+        return messages.contains { message in
+            guard message.commitsPending(reply) else { return false }
+            if let msgRunID = message.runId, !msgRunID.isEmpty {
+                return candidates.contains(msgRunID)
+            }
+            if let key = message.idempotencyKey, candidates.contains(key) {
+                return true
+            }
+            if let finalID = reply.finalMessage?.id, !finalID.isEmpty, message.id == finalID {
+                return true
+            }
+            return false
+        }
+    }
+
+    private mutating func appendCompletedID(_ id: String) {
+        guard !id.isEmpty else { return }
+        if let existing = completedRunIDs.firstIndex(of: id) {
+            completedRunIDs.remove(at: existing)
+        }
+        completedRunIDs.append(id)
+        if completedRunIDs.count > Self.maxCompletedRunIDs {
+            completedRunIDs.removeFirst(completedRunIDs.count - Self.maxCompletedRunIDs)
         }
     }
 
@@ -104,7 +195,7 @@ struct Chat {
     }
 
     static func visible(_ messages: [ChatMessage]) -> [ChatMessage] {
-        messages.filter { $0.role != "system" && $0.content.contains { $0 != .unknown && $0 != .text("") } }
+        messages.filter(\.isVisibleInTranscript)
     }
 }
 
