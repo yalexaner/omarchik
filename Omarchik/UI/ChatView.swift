@@ -66,6 +66,13 @@ struct ChatView: View {
         }
         .navigationTitle(session.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if store.connectionBannerState != .hidden {
+                ToolbarItem(placement: .topBarTrailing) {
+                    ConnectionStatusPill(state: store.connectionBannerState)
+                }
+            }
+        }
         .task(id: session.key) { await store.open(session.key) }
         .onChange(of: session.key) { _, _ in draftGeneration += 1 }
         .onDisappear { store.close(session.key) }
@@ -127,23 +134,29 @@ struct ChatView: View {
                 }
                 .scrollIndicators(.hidden)
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                PhotosPicker(
-                    selection: $selection, maxSelectionCount: max(1, maximumDraftImages - images.count),
-                    matching: .images
-                ) {
-                    Image(systemName: "photo").frame(width: 26, height: 28)
+            GlassEffectContainer(spacing: 8) {
+                HStack(alignment: .bottom, spacing: 8) {
+                    PhotosPicker(
+                        selection: $selection, maxSelectionCount: max(1, maximumDraftImages - images.count),
+                        matching: .images
+                    ) {
+                        Image(systemName: "photo")
+                            .font(.body.weight(.medium))
+                            .frame(width: 44, height: 44)
+                            .contentShape(.circle)
+                    }
+                    .accessibilityLabel("Add Photos")
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .circle)
+                    .disabled(importing || chat.sending || images.count >= maximumDraftImages)
+                    messageField(chat)
+                    actionButton(chat)
                 }
-                .accessibilityLabel("Add Photos")
-                .buttonStyle(.bordered)
-                .disabled(importing || chat.sending || images.count >= maximumDraftImages)
-                messageField(chat)
-                actionButton(chat)
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.bar)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
     }
 
     private func messageField(_ chat: Chat) -> some View {
@@ -162,12 +175,14 @@ struct ChatView: View {
                 addImages(data, origin: .paste, overflowed: overflowed, failedCount: failedCount, sending: sending)
             }
         )
-        .background(.quaternary, in: .rect(cornerRadius: 18))
+        .padding(.horizontal, 4)
+        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
         .overlay(alignment: .topLeading) {
             if text.isEmpty {
                 Text("Message")
                     .foregroundStyle(.secondary)
-                    .padding([.leading, .top], 10)
+                    .padding(.leading, 14)
+                    .padding(.top, 10)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
@@ -176,31 +191,38 @@ struct ChatView: View {
     }
 
     @ViewBuilder private func composerNotice(_ chat: Chat) -> some View {
-        if let error = sendError ?? chat.error ?? (chat.messages.isEmpty ? nil : chat.historyError) {
-            Text(error).font(.footnote).foregroundStyle(.red).padding(.horizontal, 4)
-        } else {
-            switch store.connectionBannerState {
-            case .hidden:
-                EmptyView()
-            case .reconnecting:
-                Text("Reconnecting…").font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 4)
-            case .offline(let label):
-                Text(label).font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 4)
-            }
+        let fallback = chat.messages.isEmpty ? nil : chat.historyError
+        if let error = sendError ?? chat.error ?? chat.activeAbortError ?? fallback {
+            Text(error)
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .glassEffect(.regular, in: .capsule)
         }
     }
 
-    private var shouldShowComposer: Bool {
-        store.connectionState == .connected || store.reconnectGraceActive || !text.isEmpty || !images.isEmpty
+    private var composerState: ChatComposerPresentation {
+        ChatComposerPresentation(
+            connectionState: store.connectionState,
+            isProbing: store.isProbing,
+            reconnectGraceActive: store.reconnectGraceActive,
+            text: text,
+            imageCount: images.count
+        )
     }
+
+    private var shouldShowComposer: Bool { composerState.shouldShowComposer }
 
     private var offlineFooter: some View {
         Text("Offline · Read-only")
             .font(.footnote)
             .foregroundStyle(.secondary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .glassEffect(.regular, in: .capsule)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 12)
-            .background(.bar)
+            .padding(.vertical, 10)
     }
 
     private func attachmentChip(_ image: DraftImage, sending: Bool) -> some View {
@@ -224,21 +246,45 @@ struct ChatView: View {
 
     @ViewBuilder private func actionButton(_ chat: Chat) -> some View {
         if chat.run != nil {
-            Button("Stop", systemImage: "stop.fill") { Task { await store.abort(session: session.key) } }
-                .disabled(chat.stopping || store.connectionState != .connected || store.isProbing)
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderedProminent)
+            let stopEnabled = composerState.canStop(stopping: chat.stopping)
+            Button {
+                Task { await store.abort(session: session.key) }
+            } label: {
+                Image(systemName: "stop.fill")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 44, height: 44)
+                    .contentShape(.circle)
+            }
+            .accessibilityLabel("Stop")
+            .buttonStyle(.plain)
+            .glassEffect(.regular.tint(.red).interactive(), in: .circle)
+            .disabled(!stopEnabled)
         } else {
-            Button("Send", systemImage: "arrow.up") { Task { await send() } }
-                .disabled(!canSend || chat.sending || importing || pendingPastes > 0)
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderedProminent)
+            let enabled = composerState.canSend(
+                sending: chat.sending, importing: importing, pendingPastes: pendingPastes
+            )
+            Button {
+                Task { await send() }
+            } label: {
+                Image(systemName: "arrow.up")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(enabled ? .white : .secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(.circle)
+            }
+            .accessibilityLabel("Send")
+            .buttonStyle(.plain)
+            .glassEffect(
+                enabled ? .regular.tint(.accentColor).interactive() : .regular.interactive(),
+                in: .circle
+            )
+            .disabled(!enabled)
         }
     }
 
     private var canSend: Bool {
-        store.connectionState == .connected && !store.isProbing
-            && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty)
+        composerState.canSend(sending: false, importing: false, pendingPastes: 0)
     }
 
     private func updateText(_ value: String, sending: Bool) {
@@ -306,5 +352,28 @@ struct ChatView: View {
 
     private func scrollToTail(_ proxy: ScrollViewProxy) {
         if followTail { proxy.scrollTo(tail, anchor: .bottom) }
+    }
+}
+
+struct ChatComposerPresentation: Equatable, Sendable {
+    let connectionState: ConnectionState
+    var isProbing = false
+    var reconnectGraceActive = false
+    var text = ""
+    var imageCount = 0
+
+    var shouldShowComposer: Bool {
+        connectionState == .connected || reconnectGraceActive || !text.isEmpty || imageCount > 0
+    }
+
+    func canSend(sending: Bool = false, importing: Bool = false, pendingPastes: Int = 0) -> Bool {
+        guard connectionState == .connected, !isProbing, !sending, !importing, pendingPastes == 0 else {
+            return false
+        }
+        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || imageCount > 0
+    }
+
+    func canStop(stopping: Bool = false) -> Bool {
+        connectionState == .connected && !isProbing && !stopping
     }
 }

@@ -23,6 +23,11 @@ struct RootView: View {
                         Button("Settings", systemImage: "gearshape") { settings = true }
                             .labelStyle(.iconOnly)
                     }
+                    if showsToolbarStatusPill {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            ConnectionStatusPill(state: store.connectionBannerState)
+                        }
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("New Chat", systemImage: "plus") { createChat() }
                             .labelStyle(.iconOnly)
@@ -49,15 +54,6 @@ struct RootView: View {
             if !store.sessions.isEmpty {
                 if let error = store.creationError ?? store.sessionsError {
                     Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
-                } else {
-                    switch store.connectionBannerState {
-                    case .hidden:
-                        EmptyView()
-                    case .reconnecting:
-                        Text("Reconnecting…").foregroundStyle(.secondary)
-                    case .offline(let label):
-                        Text(label).foregroundStyle(.secondary)
-                    }
                 }
                 ForEach(store.sessions) { session in
                     NavigationLink(value: session.key) { SessionRow(session: session) }
@@ -116,6 +112,10 @@ struct RootView: View {
                 Button("Refresh") { Task { await store.refreshSessions() } }
             }
         }
+    }
+
+    private var showsToolbarStatusPill: Bool {
+        store.connectionBannerState != .hidden && !(store.sessions.isEmpty && store.connectionState == .connecting)
     }
 
     private func createChat() {
