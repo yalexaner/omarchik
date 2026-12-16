@@ -1,0 +1,91 @@
+{
+  "messages": [
+    {
+      "role": "user",
+      "id": "u-1",
+      "timestamp": 1700000000000,
+      "__openclaw": {
+        "id": "u-1",
+        "idempotencyKey": "run-multi-1:user"
+      },
+      "content": [
+        { "type": "text", "text": "Check the weather and summarize." }
+      ]
+    },
+    {
+      "role": "assistant",
+      "id": "a-step-1",
+      "timestamp": 1700000002000,
+      "stopReason": "toolUse",
+      "__openclaw": {
+        "id": "a-step-1",
+        "runId": "run-multi-1",
+        "recordTimestampMs": 1700000005000
+      },
+      "content": [
+        { "type": "thinking", "thinking": "I should call the weather tool." },
+        { "type": "text", "text": "Checking now..." },
+        {
+          "type": "toolCall",
+          "id": "call-1",
+          "name": "weather",
+          "arguments": { "city": "Fixtureville" }
+        }
+      ]
+    },
+    {
+      "role": "custom",
+      "id": "c-hidden",
+      "customType": "openclaw.nested-tool.v1",
+      "display": false,
+      "__openclaw": {
+        "id": "c-hidden",
+        "runId": "run-multi-1"
+      },
+      "content": []
+    },
+    {
+      "role": "custom",
+      "id": "c-nested",
+      "customType": "openclaw.nested-tool.v1",
+      "display": true,
+      "__openclaw": {
+        "id": "c-nested",
+        "runId": "run-multi-1"
+      },
+      "toolCall": {
+        "toolCallId": "call-nested-1",
+        "name": "geocode",
+        "input": { "q": "Fixtureville" }
+      }
+    },
+    {
+      "role": "toolResult",
+      "id": "tr-1",
+      "toolName": "weather",
+      "toolCallId": "call-1",
+      "__openclaw": {
+        "id": "tr-1",
+        "runId": "run-multi-1"
+      },
+      "content": [
+        { "type": "text", "text": "Sunny, 21C" }
+      ]
+    },
+    {
+      "role": "assistant",
+      "id": "a-final",
+      "timestamp": 1700000010000,
+      "stopReason": "stop",
+      "__openclaw": {
+        "id": "a-final",
+        "runId": "run-multi-1",
+        "recordTimestampMs": 1700000032000
+      },
+      "content": [
+        { "type": "thinking", "thinking": "   " },
+        { "type": "text", "text": "It is sunny and 21C in Fixtureville." }
+      ]
+    }
+  ]
+}

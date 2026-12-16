@@ -201,6 +201,7 @@ final class ChatStore {
             let page = Chat.visible(history.messages ?? [])
             let loadedIDs = Set(current.messages.compactMap(\.id))
             current.messages.insert(contentsOf: page.filter { $0.id.map { !loadedIDs.contains($0) } ?? true }, at: 0)
+            current.reconcileFinishedReplies()
             current.nextOffset =
                 history.hasMore == true
                 ? history.nextOffset ?? (offset + (history.messages ?? []).count) : nil
@@ -258,7 +259,7 @@ final class ChatStore {
         if let run = chats[key]?.run, run.id == runID || run.logicalID == runID {
             chats[key]?.run?.id = confirmedID
         } else if chats[key]?.matchesCompletedRun(runID) == true {
-            chats[key]?.recordCompletedAlias(confirmedID)
+            chats[key]?.recordCompletedAlias(confirmedID, for: runID)
         }
     }
 

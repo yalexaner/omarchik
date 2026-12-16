@@ -30,7 +30,7 @@ struct ChatStoreCoalesceAndAbortTests {
             await pullTask.value
 
             #expect(harness.store.chat("s1").messages.map(\.id) == ["m1"])
-            #expect(harness.store.chat("s1").finishedReply == nil)
+            #expect(harness.store.chat("s1").finishedReplies.isEmpty)
         }
     }
 
@@ -86,7 +86,7 @@ struct ChatStoreCoalesceAndAbortTests {
             harness.emitChat(session: "s1", runId: "S1", seq: 1, state: "final", messageJSON: msg1)
             let term1 = try await harness.nextRequest(method: "chat.history")
             harness.replyHistory(id: term1.id, messages: "[\(msg1)]")
-            try await harness.waitUntil { harness.store.chat("s1").finishedReply == nil }
+            try await harness.waitUntil { harness.store.chat("s1").finishedReplies.isEmpty }
 
             harness.store.chats["s-sync"] = Chat(run: StreamingReply(id: "r-sync"))
             harness.emitChat(session: "s1", runId: draft1.uuidString, seq: 2, state: "delta", deltaText: "late")

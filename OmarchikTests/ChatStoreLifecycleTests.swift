@@ -60,7 +60,7 @@ struct ChatStoreLifecycleTests {
             try await harness.waitUntil {
                 harness.store.chat("s1").messages.map(\.id) == ["m1"]
                     && harness.store.chat("s1").run?.id == "r-next"
-                    && harness.store.chat("s1").finishedReply == nil
+                    && harness.store.chat("s1").finishedReplies.isEmpty
                     && !harness.store.chat("s1").loading
             }
         }
