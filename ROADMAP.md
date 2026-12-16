@@ -47,8 +47,19 @@ The implementation checkboxes indicate code present in the checkout. Physical iP
 - [x] Build and verify the unsigned Release IPA locally.
 - [ ] Re-sign the release IPA and verify installation and launch on the iPhone.
 
-## Phase 5 — v1.1 follow-ups (deferred)
+## Phase 5 — v1.1 runtime fixes, offline cache & chat UX
 
-- [ ] Read-only offline cache behind `ChatStore` using `chat.history` cursor catch-up (`delta` vs `reset`).
-- [ ] Collapsible thinking and tool-call message blocks.
-- [ ] Markdown code-block copy and full-screen image viewer.
+- [x] Fix `seq`-gap `chat.history` thrash and coalesce per-session refreshes (`RefreshIntent`, bounded reconnect follow-up, `chat.send` `logicalID` aliasing).
+- [x] Add foreground liveness probe (`<2 s` freshness skip, `2.5 s` non-blocking ping probe, `isProbing` mutating RPC gating) and `3 s` reconnect grace UI.
+- [x] Decode `__openclaw.runId`, `recordTimestampMs`, `stopReason`, and defensive `openclaw.nested-tool.v1` metadata; reconcile replies with authoritative terminal predicates and bounded `completedRunIDs` / `finishedReplies`.
+- [x] Read-only offline cache (`OfflineChatCache`, `schemaVersion = 2`, strict incognito exclusion/purge) behind `ChatStore` using `chat.history` delta cursor catch-up (`delta` vs `windowReset`).
+- [x] Multi-step turn grouping (`ChatTurn`) with live one-line thinking/tool activity and collapsed `"Worked for Xs ›"` completed-turn disclosure with vertical guide rail.
+- [x] Native zero-dependency block + inline Markdown (`ChatMarkdownView`) with copyable fenced code blocks and full-screen pinch-zoom image viewer (`FullScreenChatImage`).
+- [x] Reading-column transcript layout, Liquid Glass capsule composer (`GlassEffectContainer`), and subtle top-bar connection status pill (`ConnectionStatusPill`).
+- [ ] Physical iPhone acceptance pass for v1.1 (multi-step `openclaw.nested-tool.v1` layout, live streaming activity blocks, and iOS 27 Liquid Glass visual tuning).
+
+## Phase 6 — v1.2 follow-ups (deferred)
+
+- [ ] Home-first launch into `agent:main:main` with secondary Chats sheet.
+- [ ] Compaction boundary dividers in the transcript.
+- [ ] Inline exec approval UI (`operator.approvals`).

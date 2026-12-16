@@ -1,24 +1,23 @@
-# Omarchik — v1 Specification
+# Omarchik — Specification (v1.1)
 
 **Omarchik** is an independent, minimal, zero-dependency native SwiftUI iOS chat client for a self-hosted [OpenClaw](https://github.com/openclaw/openclaw) Gateway.
 
 ## 1. Product goals & scope
 
-### Goals (v1)
+### Goals
 
 - Replace the official OpenClaw iOS app for daily text + image chat with a fast, uncluttered native client.
 - Zero third-party Swift dependencies — use only Apple system frameworks (`SwiftUI`, `UIKit`, `PhotosUI`, `ImageIO`, `UniformTypeIdentifiers`, `Foundation`/`URLSession`, `CryptoKit`, `Security`, `OSLog`).
 - Target modern Apple platforms: deployment target **iOS 26.0+** (Liquid Glass baseline), build SDK **Xcode 27 / iOS 27 SDK** (no legacy compatibility shims), and simulator testing on **iOS 26.5+** locally and the newest available **iOS 26.0+** simulator on GitHub's `xcode-27` runner (targeting iOS 27+ iPhones on device).
 - Unsigned `.ipa` distribution (`CODE_SIGNING_ALLOWED=NO`) for external re-signing and sideloading.
 - Built-in diagnostics log collection with one-tap Share Sheet export so device issues can be handed straight to a debugging agent.
-- Keep a clean `ChatStore` boundary so a v1.1 read-only offline disk cache can be added without rewriting views or protocol code.
+- Read-only offline disk cache (`OfflineChatCache`) behind `ChatStore` using `chat.history` delta cursor catch-up, with strict incognito exclusion.
 
-### Non-goals (v1)
+### Non-goals (v1.1)
 
 - No Talk / voice mode, microphone capture, or speech synthesis.
 - No device-node capabilities (camera capture, location, screen recording, canvas).
-- No rich collapsible tool-call or thinking-block widgets in v1 (render plainly as readable text blocks).
-- No offline send queue or local message persistence in v1 (network-first; v1.1 adds read-only cache).
+- No offline send queue (offline cache is strictly read-only; non-empty drafts stay mounted until reconnected).
 - No App Store submission or paid provisioning setup.
 
 ---
@@ -46,15 +45,15 @@
 
 ### 2.3 Chat screen
 
-- Scrollable message list showing user messages (text + attached images) and assistant messages (text, thinking, and tool blocks rendered plainly), with pagination for loading older history.
-- Live streaming assistant bubble while a run is active, with a compact one-line status indicator (e.g., `waiting_for_model`).
-- Composer bar:
-  - **Photo picker button** (`PhotosPicker`) for attaching one or more images from Photos (`origin: "file"`).
-  - **Multi-line input** built with a small `UIViewRepresentable` wrapper around `UITextView` (`UI/PasteableTextView.swift`) supporting native iOS **clipboard image paste** (`origin: "paste"`, e.g. "Screenshot -> Copy & Delete -> Paste") and automatic multi-line height growth up to a capped maximum.
-    - Because a plain `UITextView` with `allowsEditingTextAttributes == false` disables Paste on image-only clipboards, `PasteableTextView` configures `pasteConfiguration = UIPasteConfiguration(acceptableTypeIdentifiers: [UTType.image.identifier, UTType.plainText.identifier])` and implements `canPerformAction(_:withSender:)`, `paste(itemProviders:)`, and hardware keyboard ⌘V handling.
-    - Never inspect `UIPasteboard` outside an explicit user Paste action so iOS does not trigger spurious clipboard-access banners.
-  - **Pending attachment strip:** Removable thumbnail preview chips above the text input before sending.
-  - **Send / Stop button:** Sends the message + pending images when idle; switches to Stop (`chat.abort`) while an assistant run is active.
+- Scrollable reading-column transcript built from grouped `ChatTimelineItem` entries (`ChatTurn`):
+  - **User messages:** Compact right-aligned tinted bubbles (no `"You"` label) with text and tappable image thumbnails.
+  - **Assistant turns:** Full-width reading column (`16 pt` horizontal padding, no `"Assistant"` label or card background). Contiguous same-`runId` rows (thinking, intermediate narration, tool calls/results, and nested tool activity) fold into one turn.
+  - **Live streaming & completed-turn disclosure:** While a run is active, a compact tappable one-liner (`ProgressView` + phase/activity snapshot) expands to show live thinking/tool activity beside a `2 pt` guide rail, with streaming Markdown prose below. Once completed, intermediate work collapses behind a quiet `"Worked for Xs ›"` (computed from `finalMessage.recordTimestampMs - user.timestamp`, or step-count fallback at pagination boundaries) disclosure above the final reply.
+  - **Native Markdown & full-screen image viewer:** Zero-dependency block + inline Markdown (`ChatMarkdownView`: headings, lists, blockquotes, horizontal rules, inline formatting/links, and copyable fenced code blocks with 2 s reset) and a dark `.fullScreenCover` pinch-zoom image viewer (`FullScreenChatImage`, 1×–5× zoom, immediate preview upgrading to `.original` online with `"Showing preview"` fallback).
+- **Subtle status pill:** Compact Liquid Glass toolbar pill (`ConnectionStatusPill`) shown only when reconnecting or offline without shifting layout.
+- **Liquid Glass composer bar:**
+  - Transparent `.safeAreaInset(edge: .bottom)` `GlassEffectContainer` holding a circular **Photo picker button** (`PhotosPicker`, `origin: "file"`), clear-background **multi-line input** (`UI/PasteableTextView.swift`, supporting native iOS clipboard image paste `origin: "paste"`, ⌘V, and no premature `UIPasteboard` reads), removable pending attachment chips, and a circular **Send / Stop button** gated on `connectionState == .connected && !isProbing`.
+  - Stays mounted during the 3 s reconnect grace window or whenever a draft is non-empty; collapses to a quiet `"Offline · Read-only"` footer only when offline past grace with an empty draft.
 
 ---
 
@@ -106,22 +105,23 @@ Verified against upstream `openclaw/openclaw@v2026.12.4` (`DeviceIdentity.swift`
 
 ### 3.3 Connection lifecycle & recovery
 
-- **Foreground recovery:** Trigger an immediate health check / reconnect when SwiftUI `scenePhase` becomes `.active` (iOS suspends WebSockets in the background and they die silently).
+- **Foreground liveness probe & grace UI:** When SwiftUI `scenePhase` becomes `.active`, avoid tearing down healthy sockets unconditionally: skip probing and emit `.foregroundAlive` if an inbound server frame arrived within `<2 s`, immediately restart if `lastFrame` age is `>= tickDeadline`, and otherwise send a single coalesced liveness ping with a `2.5 s` timeout guarded by `(generation, link.id, nonce)` using independent unstructured actor tasks (never hanging on an uncooperative `sendPing`). Any fresh inbound frame supersedes probe failure and delivers `.foregroundAlive`; pong never mutates `lastFrame` (preserving the server-frame watchdog). Mutating RPCs (`chat.send`, `chat.abort`, `sessions.abort`, `sessions.create`) are gated while probing. Transient `.connected -> .connecting` drops activate a `3 s` reconnect grace window in the UI.
 - **Keepalive & dead-link detection:** Send an outbound WebSocket ping every **15 s** (keeping NAT/cellular flows open) and treat the link as dead if no server tick/frame arrives within **2× `policy.tickIntervalMs`** (clamped to a sane floor of 30 s).
 - **Pending RPC continuations:** On any socket close or transport error, immediately fail every in-flight `CheckedContinuation` with a cancellation/disconnect error — never leave callers suspended indefinitely.
-- **State catch-up:** After reconnecting (or detecting a `seq` gap on an active stream), re-fetch `chat.history` for the currently open session so missed deltas are reconciled.
+- **State catch-up & run reconciliation:** Non-chat/tool events legitimately advance `seq`, so clients must **not** treat non-contiguous `seq` jumps as gaps or refetch `chat.history` per jump. Instead, apply strict per-run monotonic deduplication (`event.seq <= stream.sequence`), coalesce per-session `chat.history` refreshes (at most one in-flight + one trailing OR-merged intent), reconcile completed replies using authoritative terminal predicates (`role == "assistant"`, `stopReason != "toolUse"`, primary `__openclaw.runId` match with explicit mismatch vetoing legacy fallback), and catch up on reconnect or foreground epoch via `chat.history` delta cursors (falling back to a full replacing `.tail` on `windowReset` or schema upgrade).
+- **Read-only offline cache:** `OfflineChatCache` persists non-incognito sessions, transcripts (`schemaVersion = 2`, `.completeFileProtection`, 32 MiB oldest-mtime LRU trim, cursor clearing on trim), and image thumbnails scoped by origin + full URL digest; incognito sessions (by key pattern or `incognito: true` flag) are strictly excluded and purged on flag.
 - **Backoff termination:** Use bounded exponential backoff for transient network drops, but **stop reconnecting** on non-retryable auth/protocol errors (invalid signature, revoked token, unsupported protocol version) and surface the error in the Connect / Settings sheet.
 
-### 3.4 v1 RPC surface
+### 3.4 RPC surface
 
 1. **`sessions.list`**:
    - Parameters: `excludeSubagents: true`, `excludeCron: true`, `excludeSystem: true`, `includeDerivedTitles: true`, `includeLastMessage: true`, `sortBy: "lastInteractionAt"`.
 2. **`sessions.create`**:
    - Creates an empty chat session with an idempotency key held across retries. The composer sends the first message separately.
 3. **`chat.history`**:
-   - Parameters include `sessionKey`, `limit`, and `offset` for older pages. On reconnect, the tail response restores the current run and its buffered text.
-   - Image history uses the Gateway’s authenticated same-origin thumbnail endpoint with the scoped device token.
-   - Decoder preserves cursor metadata (`delta` vs `reset`) so v1.1 offline catch-up can plug in cleanly.
+   - Supports four page modes (`HistoryPage`): `.tail` (`sessionKey`, `offset: 0`, `limit: 40`), `.older(cursor)` (`sessionKey`, `cursor`, `limit: 40`), `.offset(offset)` (`sessionKey`, `offset`, `limit: 40`), and `.delta(cursor)` (`sessionKey`, `cursor`).
+   - On reconnect or foreground catch-up, prefers `.delta(cursor)` when a valid cursor is present and falls back to a full replacing `.tail` on `windowReset` (invalidating cursors immediately before fallback) or cache schema upgrade. Tail responses also restore the current run and its buffered text.
+   - Image history fetches authenticated same-origin media using the scoped device token in two variants: `.thumbnail` (`8 MiB` ceiling, cached in `OfflineChatCache` for non-incognito sessions) for inline bubbles and `.original` (`32 MiB` ceiling, fetched on demand with preview fallback) for the full-screen image viewer.
 4. **`chat.send`**:
    - Parameters: `sessionKey`, `message`, `idempotencyKey`, and optional `attachments`:
      - **`idempotencyKey`:** Generate one UUID per logical outgoing user message and reuse that exact key on every retry of that message (never regenerate per attempt).
@@ -166,10 +166,10 @@ Designed for fast agent-assisted debugging straight from the phone:
 
 - **`App/`**: `OmarchikApp.swift` entry point, dependency wiring, `scenePhase` observation.
 - **`Gateway/`**: Frame models, Ed25519 signer, origin-scoped Keychain credential store, `WebSocketTransport` protocol + `URLSessionWebSocketTransport`, `GatewayClient` actor.
-- **`Store/`**: `@MainActor` `@Observable` `ChatStore` surface (`connectionState`, `sessions`, `createSession(...)`, `chat(_:)` for transcript and run state, `loadOlderMessages(_:)`, `send(text:images:id:to:)`, `abort(session:)`, `refreshSessions()`). v1 ships an in-memory `ChatStore` backed by `GatewayClient`; v1.1 can wrap it with a persistent read-only cache without touching SwiftUI views.
+- **`Store/`**: `@MainActor` `@Observable` `ChatStore` (`ChatStoreSync`, `ChatHistoryStore`, `ChatTranscript`, `ChatTurn`/`ChatTurnBuilder`) backed by `GatewayClient` and the actor-isolated read-only `OfflineChatCache`.
 - **`Media/`**: `ImageIO` thumbnail downscaler, EXIF-stripping JPEG encoder, and combined multi-image frame budget calculator (pure functions for deterministic unit tests).
 - **`Diagnostics/`**: `DiagnosticsSink`, actor-backed `DiagnosticsFileWriter` (2 MB ring + 7-day pruning), safe structured event formatter, and `DiagnosticsExport` assembler.
-- **`UI/`**: SwiftUI views (`RootView`, `SettingsSheet`, `SessionListView`, `ChatView`) and `PasteableTextView` (`UITextView` wrapper for clipboard image paste).
+- **`UI/`**: SwiftUI views (`RootView`, `SettingsSheet`, `ChatView`, `ChatMessageView`, `ChatTurnWorkView`, `ChatMarkdownView`/`ChatMarkdownParser`, `FullScreenChatImage`, `ConnectionStatusPill`) and `PasteableTextView` (`UITextView` wrapper for clipboard image paste).
 - **`Support/`**: `Info.plist`, `Assets.xcassets` for the icon and launch background, and `OSLog` categories.
 
 ---
