@@ -1,5 +1,11 @@
 import Foundation
 
+enum ConnectionBannerState: Equatable, Sendable {
+    case hidden
+    case reconnecting
+    case offline(String)
+}
+
 struct RefreshIntent: Equatable, Sendable {
     var reconcileRun = false
     var includeSessions = false

@@ -59,7 +59,13 @@ struct ChatView: View {
             .onChange(of: chat.run) { _, _ in scrollToTail(proxy) }
             .onChange(of: chat.finishedReply) { _, _ in scrollToTail(proxy) }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { composer(chat) }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if shouldShowComposer {
+                composer(chat)
+            } else {
+                offlineFooter
+            }
+        }
         .navigationTitle(session.name)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: session.key) { await store.open(session.key) }
@@ -168,9 +174,29 @@ struct ChatView: View {
     @ViewBuilder private func composerNotice(_ chat: Chat) -> some View {
         if let error = sendError ?? chat.error ?? (chat.messages.isEmpty ? nil : chat.historyError) {
             Text(error).font(.footnote).foregroundStyle(.red).padding(.horizontal, 4)
-        } else if store.connectionState != .connected {
-            Text(store.connectionState.label).font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 4)
+        } else {
+            switch store.connectionBannerState {
+            case .hidden:
+                EmptyView()
+            case .reconnecting:
+                Text("Reconnecting…").font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 4)
+            case .offline(let label):
+                Text(label).font(.footnote).foregroundStyle(.secondary).padding(.horizontal, 4)
+            }
         }
+    }
+
+    private var shouldShowComposer: Bool {
+        store.connectionState == .connected || store.reconnectGraceActive || !text.isEmpty || !images.isEmpty
+    }
+
+    private var offlineFooter: some View {
+        Text("Offline · Read-only")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(.bar)
     }
 
     private func attachmentChip(_ image: DraftImage, sending: Bool) -> some View {
@@ -195,7 +221,7 @@ struct ChatView: View {
     @ViewBuilder private func actionButton(_ chat: Chat) -> some View {
         if chat.run != nil {
             Button("Stop", systemImage: "stop.fill") { Task { await store.abort(session: session.key) } }
-                .disabled(chat.stopping || store.connectionState != .connected)
+                .disabled(chat.stopping || store.connectionState != .connected || store.isProbing)
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderedProminent)
         } else {
@@ -207,7 +233,7 @@ struct ChatView: View {
     }
 
     private var canSend: Bool {
-        store.connectionState == .connected
+        store.connectionState == .connected && !store.isProbing
             && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty)
     }
 
@@ -294,106 +320,5 @@ private struct TranscriptRow: Identifiable {
             let stable = message.id.flatMap { seenIDs.insert($0).inserted ? RowIdentity.message($0) : nil }
             return Self(id: stable ?? .position(index), message: message)
         }
-    }
-}
-
-private struct MessageRow: View {
-    let role: String
-    let blocks: [ChatBlock]
-    var isConnected = true
-    var loadImage: ((String) async throws -> Data)?
-
-    var body: some View {
-        let isUser = role == "user"
-        VStack(alignment: .leading, spacing: 7) {
-            Text(isUser ? "You" : role == "assistant" ? "Assistant" : "Tool")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .text(let text):
-                    Text(text).textSelection(.enabled)
-                case .thinking(let text):
-                    Text(text).font(.callout.italic()).foregroundStyle(.secondary).textSelection(.enabled)
-                case .tool(let name):
-                    Label(name, systemImage: "wrench").font(.callout).foregroundStyle(.secondary)
-                case .image(let bytes):
-                    Thumbnail(data: bytes, pixels: 512)
-                        .scaledToFit()
-                        .frame(maxWidth: 250, maxHeight: 220)
-                        .clipShape(.rect(cornerRadius: 10))
-                case .remoteImage(let source):
-                    HistoricalImage(source: source, isConnected: isConnected, fetch: loadImage)
-                case .unavailableImage:
-                    Label("Image attachment", systemImage: "photo").foregroundStyle(.secondary)
-                case .unknown:
-                    EmptyView()
-                }
-            }
-        }
-        .padding(12)
-        .background(
-            isUser ? AnyShapeStyle(.tint.opacity(0.10)) : AnyShapeStyle(.quaternary), in: .rect(cornerRadius: 16)
-        )
-        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
-    }
-}
-
-private struct HistoricalImage: View {
-    private struct LoadKey: Equatable { let source: String, isConnected: Bool, attempt: Int }
-
-    let source: String
-    let isConnected: Bool
-    let fetch: ((String) async throws -> Data)?
-    @State private var bytes: Data?
-    @State private var loadedSource: String?
-    @State private var failed = false
-    @State private var attempt = 0
-
-    var body: some View {
-        Group {
-            if let bytes {
-                Thumbnail(data: bytes, pixels: 512)
-                    .scaledToFit()
-                    .frame(maxWidth: 250, maxHeight: 220)
-                    .clipShape(.rect(cornerRadius: 10))
-            } else if failed, isConnected, fetch != nil {
-                Button("Retry image", systemImage: "arrow.clockwise") { attempt += 1 }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-            } else {
-                Label("Image attachment", systemImage: "photo").foregroundStyle(.secondary)
-            }
-        }
-        .task(id: LoadKey(source: source, isConnected: isConnected, attempt: attempt)) {
-            if loadedSource != source {
-                (bytes, loadedSource, failed) = (nil, nil, false)
-            }
-            guard bytes == nil, isConnected, let fetch else { return }
-            failed = false
-            do {
-                bytes = try await fetch(source)
-                loadedSource = source
-            } catch {
-                if !Task.isCancelled { failed = true }
-            }
-        }
-    }
-}
-
-private struct Thumbnail: View {
-    let data: Data
-    let pixels: Int
-    @State private var preview: CGImage?
-
-    var body: some View {
-        Group {
-            if let preview {
-                Image(decorative: preview, scale: 1).resizable().accessibilityLabel("Attached image")
-            } else {
-                Image(systemName: "photo").foregroundStyle(.secondary)
-            }
-        }
-        .task(id: data) { preview = ImageAttachments.thumbnail(data, pixels: pixels) }
     }
 }

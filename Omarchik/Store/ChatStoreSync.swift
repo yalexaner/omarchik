@@ -4,18 +4,37 @@ extension ChatStore {
     func handle(_ update: GatewayUpdate) {
         switch update {
         case .connection(let state, let policy):
+            let previous = connectionState
             setConnectionState(state, policy: policy)
+            if state != .connected { setProbing(false) }
             if state == .connected {
+                hasConnectedThisSession = true
+                endReconnectGrace()
+                servedForegroundEpoch = activatedForegroundEpoch
                 linkEpoch += 1
-                scheduleRefresh(selectedKey, includeSessions: true)
-                for key in chats.keys where key != selectedKey {
-                    if chats[key]?.run != nil || chats[key]?.finishedReply != nil {
-                        scheduleRefresh(key, includeSessions: false, reconcileRun: true)
-                    }
-                }
+                refreshActiveSessionsOnReconnect()
+            } else if state == .connecting, previous == .connected, hasConnectedThisSession {
+                startReconnectGrace()
+            } else if state != .connecting {
+                endReconnectGrace()
             }
+        case .probing(let active):
+            setProbing(active)
+        case .foregroundAlive:
+            guard connectionState == .connected, activatedForegroundEpoch > servedForegroundEpoch else { return }
+            servedForegroundEpoch = activatedForegroundEpoch
+            refreshActiveSessionsOnReconnect()
         case .chat(let event):
             apply(event)
+        }
+    }
+
+    private func refreshActiveSessionsOnReconnect() {
+        scheduleRefresh(selectedKey, includeSessions: true)
+        for key in chats.keys where key != selectedKey {
+            if chats[key]?.run != nil || chats[key]?.finishedReply != nil {
+                scheduleRefresh(key, includeSessions: false, reconcileRun: true)
+            }
         }
     }
 

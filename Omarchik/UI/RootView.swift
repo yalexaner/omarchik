@@ -26,7 +26,7 @@ struct RootView: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("New Chat", systemImage: "plus") { createChat() }
                             .labelStyle(.iconOnly)
-                            .disabled(store.connectionState != .connected || store.creatingSession)
+                            .disabled(store.connectionState != .connected || store.isProbing || store.creatingSession)
                     }
                 }
                 .navigationDestination(for: String.self) { key in
@@ -49,8 +49,15 @@ struct RootView: View {
             if !store.sessions.isEmpty {
                 if let error = store.creationError ?? store.sessionsError {
                     Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
-                } else if store.connectionState != .connected {
-                    Text(store.connectionState.label).foregroundStyle(.secondary)
+                } else {
+                    switch store.connectionBannerState {
+                    case .hidden:
+                        EmptyView()
+                    case .reconnecting:
+                        Text("Reconnecting…").foregroundStyle(.secondary)
+                    case .offline(let label):
+                        Text(label).foregroundStyle(.secondary)
+                    }
                 }
                 ForEach(store.sessions) { session in
                     NavigationLink(value: session.key) { SessionRow(session: session) }

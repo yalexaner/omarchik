@@ -15,14 +15,27 @@ final class ChatStore {
     private(set) var creationError: String?
     private(set) var nextSessionsOffset: Int?
     private(set) var needsSetup = false
+    private(set) var isProbing = false
+    private(set) var reconnectGraceActive = false
+
+    var connectionBannerState: ConnectionBannerState {
+        if connectionState == .connected { return .hidden }
+        if connectionState == .connecting, reconnectGraceActive { return .reconnecting }
+        return .offline(connectionState.label)
+    }
 
     @ObservationIgnored let gateway: GatewayClient
     @ObservationIgnored let diagnostics: any DiagnosticsSink
     @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored let reconnectGraceDuration: Duration
     @ObservationIgnored var connectionVersion = UUID()
     @ObservationIgnored private var listVersion = UUID()
     @ObservationIgnored private var creationID = UUID()
-    @ObservationIgnored private var wasBackgrounded = false
+    @ObservationIgnored var hasConnectedThisSession = false
+    @ObservationIgnored var graceTask: Task<Void, Never>?
+    @ObservationIgnored var backgroundEpoch = 0
+    @ObservationIgnored var activatedForegroundEpoch = 0
+    @ObservationIgnored var servedForegroundEpoch = 0
     @ObservationIgnored var linkEpoch = 0
     @ObservationIgnored var refreshTasks: [String: RefreshTask] = [:]
     @ObservationIgnored var pendingRefreshIntents: [String: RefreshIntent] = [:]
@@ -30,10 +43,16 @@ final class ChatStore {
     var chats: [String: Chat] = [:]
     private let endpointKey = "gateway.url"
 
-    init(gateway: GatewayClient, diagnostics: any DiagnosticsSink, defaults: UserDefaults = .standard) {
+    init(
+        gateway: GatewayClient,
+        diagnostics: any DiagnosticsSink,
+        defaults: UserDefaults = .standard,
+        reconnectGraceDuration: Duration = .seconds(3)
+    ) {
         self.gateway = gateway
         self.diagnostics = diagnostics
         self.defaults = defaults
+        self.reconnectGraceDuration = reconnectGraceDuration
         endpoint = defaults.string(forKey: endpointKey).flatMap { try? GatewayEndpoint($0) }
     }
 
@@ -86,14 +105,13 @@ final class ChatStore {
     }
 
     func foreground() async {
+        activatedForegroundEpoch = backgroundEpoch
         diagnostics.record(.lifecycle(.foreground))
-        let reconnect = wasBackgrounded
-        wasBackgrounded = false
-        await gateway.foreground(reconnect: reconnect)
+        await gateway.foreground()
     }
 
     func background() {
-        wasBackgrounded = true
+        backgroundEpoch += 1
         diagnostics.record(.lifecycle(.background))
     }
 
@@ -129,7 +147,7 @@ final class ChatStore {
     }
 
     func createSession() async -> ChatSession? {
-        guard connectionState == .connected, !creatingSession else { return nil }
+        guard connectionState == .connected, !isProbing, !creatingSession else { return nil }
         let version = connectionVersion
         creatingSession = true
         creationError = nil
@@ -196,7 +214,7 @@ final class ChatStore {
     }
 
     func send(text: String, images: [DraftImage], id: UUID, to key: String) async throws {
-        guard connectionState == .connected else { throw GatewayError.disconnected }
+        guard connectionState == .connected, !isProbing else { throw GatewayError.disconnected }
         var chat = chat(key)
         guard chat.run == nil, !chat.sending else { throw GatewayError.rejected }
         let version = connectionVersion
@@ -212,7 +230,9 @@ final class ChatStore {
             try ImageAttachments.encode(images, message: text, policy: policy, diagnostics: diagnostics)
         }.value
         try Task.checkCancellation()
-        guard connectionVersion == version, connectionState == .connected else { throw GatewayError.disconnected }
+        guard connectionVersion == version, connectionState == .connected, !isProbing else {
+            throw GatewayError.disconnected
+        }
 
         let runID = id.uuidString
         if let createdRun = try beginRun(runID, in: key) {
@@ -273,7 +293,9 @@ final class ChatStore {
     }
 
     func abort(session key: String) async {
-        guard let run = chats[key]?.run, chats[key]?.stopping == false else { return }
+        guard connectionState == .connected, !isProbing,
+            let run = chats[key]?.run, chats[key]?.stopping == false
+        else { return }
         let version = connectionVersion
         chats[key]?.stopping = true
         defer { if connectionVersion == version { chats[key]?.stopping = false } }
@@ -299,6 +321,12 @@ final class ChatStore {
         for entry in refreshTasks.values { entry.task.cancel() }
         refreshTasks.removeAll()
         pendingRefreshIntents.removeAll()
+        endReconnectGrace()
+        hasConnectedThisSession = false
+        isProbing = false
+        backgroundEpoch = 0
+        activatedForegroundEpoch = 0
+        servedForegroundEpoch = 0
         selectedKey = nil
         sessions = []
         chats = [:]
@@ -312,5 +340,32 @@ final class ChatStore {
     func setConnectionState(_ state: ConnectionState, policy: GatewayPolicy) {
         connectionState = state
         self.policy = policy
+    }
+
+    func setProbing(_ active: Bool) {
+        isProbing = active
+    }
+
+    func startReconnectGrace() {
+        graceTask?.cancel()
+        reconnectGraceActive = true
+        let version = connectionVersion
+        let duration = reconnectGraceDuration
+        graceTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: duration)
+            } catch {
+                return
+            }
+            guard let self, self.connectionVersion == version else { return }
+            self.reconnectGraceActive = false
+            self.graceTask = nil
+        }
+    }
+
+    func endReconnectGrace() {
+        graceTask?.cancel()
+        graceTask = nil
+        reconnectGraceActive = false
     }
 }
