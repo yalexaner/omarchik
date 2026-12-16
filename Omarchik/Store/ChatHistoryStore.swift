@@ -279,6 +279,9 @@ extension ChatStore {
                     current.markCompleted(id: preservedFallback.id, logicalID: preservedFallback.logicalID)
                 }
                 current.recordFinishedReply(preservedFallback)
+                if let successorID = current.run?.id, !successorID.isEmpty {
+                    current.recordSuccessorRun(successorID)
+                }
             }
         }
         return scheduleFollowUp

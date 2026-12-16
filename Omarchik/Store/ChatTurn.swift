@@ -1,0 +1,217 @@
+import Foundation
+
+enum ChatTimelineItem: Identifiable, Equatable, Sendable {
+    case user(id: String, message: ChatMessage)
+    case assistantTurn(AssistantTurn)
+    case standalone(id: String, message: ChatMessage)
+
+    var id: String {
+        switch self {
+        case .user(let id, _), .standalone(let id, _): id
+        case .assistantTurn(let turn): turn.id
+        }
+    }
+}
+
+enum TurnStep: Identifiable, Equatable, Sendable {
+    case thinking(id: String, text: String)
+    case narration(id: String, text: String)
+    case tool(id: String, kind: ToolBlockKind, callID: String?, name: String, detail: String?)
+    case image(id: String, messageID: String?, block: ChatBlock)
+
+    var id: String {
+        switch self {
+        case .thinking(let id, _), .narration(let id, _),
+            .tool(let id, _, _, _, _), .image(let id, _, _):
+            id
+        }
+    }
+}
+
+struct LiveTurnState: Equatable, Sendable {
+    let runId: String
+    let phase: String
+    let text: String
+    let activityBlocks: [ChatBlock]
+    let endState: ChatEvent.State?
+
+    var isActive: Bool { endState == nil }
+}
+
+struct AssistantTurn: Identifiable, Equatable, Sendable {
+    let id: String
+    let runId: String?
+    let workSteps: [TurnStep]
+    let finalMessage: ChatMessage?
+    let liveState: LiveTurnState?
+    let summaryLabel: String?
+    var finalRemoteImageMessageIDs: [String: String?] = [:]
+
+    func messageID(forRemoteImage source: String) -> String? {
+        if let mapped = finalRemoteImageMessageIDs[source] { return mapped }
+        return finalMessage?.id
+    }
+}
+
+enum ChatTimelineBuilder {
+    static let maxDurationMilliseconds: Double = 365 * 86_400 * 1_000
+
+    static func build(
+        messages: [ChatMessage],
+        activeRun: StreamingReply? = nil,
+        finishedReplies: [PendingReply] = []
+    ) -> [ChatTimelineItem] {
+        let visible = Chat.visible(messages)
+        var state = ChatTimelineBuildState()
+        for message in visible {
+            state.ingest(message)
+        }
+        state.flushOpenGroup()
+
+        let unreconciled = finishedReplies.filter { pending in
+            !isCommitted(pending, in: visible)
+        }
+        for (index, pending) in unreconciled.enumerated() {
+            var laterRunIDs: Set<String> = []
+            for later in unreconciled.dropFirst(index + 1) {
+                laterRunIDs.insert(later.reply.id)
+                laterRunIDs.insert(later.reply.logicalID)
+            }
+            if let activeRun {
+                laterRunIDs.insert(activeRun.id)
+                laterRunIDs.insert(activeRun.logicalID)
+            }
+            state.mergePending(pending, laterRunIDs: laterRunIDs)
+        }
+        if let activeRun {
+            state.mergeActiveRun(activeRun)
+        }
+        return state.materialize()
+    }
+
+    static func formatDuration(milliseconds: Double) -> String? {
+        guard milliseconds.isFinite, milliseconds >= 0, milliseconds <= maxDurationMilliseconds else { return nil }
+        let totalSeconds = Int((milliseconds / 1_000).rounded())
+        if totalSeconds < 60 { return "\(totalSeconds)s" }
+        let minutes = totalSeconds / 60
+        let seconds = totalSeconds % 60
+        return seconds == 0 ? "\(minutes)m" : "\(minutes)m \(seconds)s"
+    }
+
+    static func unmatchedLiveActivity(from blocks: [ChatBlock], excluding steps: [TurnStep]) -> [ChatBlock] {
+        var seenToolIDs: Set<String> = []
+        var seenThinking: Set<String> = []
+        for step in steps {
+            switch step {
+            case .tool(_, let kind, let callID?, _, _) where !callID.isEmpty:
+                seenToolIDs.insert("\(kind.rawValue):\(callID)")
+            case .thinking(_, let text):
+                seenThinking.insert(text)
+            default: break
+            }
+        }
+        return blocks.filter { block in
+            switch block {
+            case .tool(let kind, let callID?, _, _) where !callID.isEmpty:
+                return seenToolIDs.insert("\(kind.rawValue):\(callID)").inserted
+            case .thinking(let text):
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return !trimmed.isEmpty && seenThinking.insert(trimmed).inserted
+            default:
+                return true
+            }
+        }
+    }
+
+    static func unmatchedOverlayBlocks(from blocks: [ChatBlock], excluding steps: [TurnStep]) -> [ChatBlock] {
+        var seenToolIDs: Set<String> = []
+        for step in steps {
+            if case .tool(_, let kind, let callID?, _, _) = step, !callID.isEmpty {
+                seenToolIDs.insert("\(kind.rawValue):\(callID)")
+            }
+        }
+        return blocks.filter { block in
+            if case .tool(let kind, let callID?, _, _) = block, !callID.isEmpty {
+                return seenToolIDs.insert("\(kind.rawValue):\(callID)").inserted
+            }
+            return true
+        }
+    }
+
+    struct ResolvedFinal {
+        let finalIndex: Int?
+        let rawFinal: ChatMessage?
+        let remoteImageMessageIDs: [String: String?]
+    }
+
+    static func resolveFinal(
+        rows: [ChatMessage], historyFinal: Int?, overlayFinal: ChatMessage?
+    ) -> ResolvedFinal {
+        if let overlay = overlayFinal, let idx = historyFinal {
+            let row = rows[idx]
+            let historyImages = row.visibleImageBlocks
+            let missingImages = !overlay.visibleImageBlocks.allSatisfy { historyImages.contains($0) }
+            let needsMerge =
+                (!row.hasVisibleProse && row.hasVisibleProseOrImage) || (row.hasVisibleProse && missingImages)
+            if needsMerge {
+                let merged = mergeOverlayFinal(overlay, into: row)
+                return ResolvedFinal(
+                    finalIndex: idx, rawFinal: merged.message, remoteImageMessageIDs: merged.remoteImageMessageIDs
+                )
+            }
+        }
+        if let overlay = overlayFinal {
+            return ResolvedFinal(finalIndex: nil, rawFinal: overlay, remoteImageMessageIDs: [:])
+        }
+        return ResolvedFinal(
+            finalIndex: historyFinal, rawFinal: historyFinal.map { rows[$0] }, remoteImageMessageIDs: [:])
+    }
+
+    static func mergeOverlayFinal(
+        _ overlay: ChatMessage, into historyRow: ChatMessage
+    ) -> (message: ChatMessage, remoteImageMessageIDs: [String: String?]) {
+        var merged = historyRow.content
+        var remoteImageMessageIDs: [String: String?] = [:]
+        let keepOverlayProse = !historyRow.hasVisibleProse
+        for block in overlay.content {
+            switch block {
+            case .thinking, .tool, .unknown:
+                continue
+            case .text:
+                if keepOverlayProse { merged.append(block) }
+            case .image, .unavailableImage:
+                if !merged.contains(block) { merged.append(block) }
+            case .remoteImage(let source):
+                if !merged.contains(block) {
+                    merged.append(block)
+                    remoteImageMessageIDs.updateValue(overlay.id, forKey: source)
+                }
+            }
+        }
+        let message = ChatMessage(
+            role: historyRow.role, id: historyRow.id, content: merged,
+            timestamp: historyRow.timestamp ?? overlay.timestamp,
+            idempotencyKey: historyRow.idempotencyKey ?? overlay.idempotencyKey,
+            runId: historyRow.runId ?? overlay.runId,
+            recordTimestampMs: historyRow.recordTimestampMs ?? overlay.recordTimestampMs,
+            stopReason: historyRow.stopReason ?? overlay.stopReason,
+            customType: historyRow.customType ?? overlay.customType,
+            display: historyRow.display ?? overlay.display
+        )
+        return (message, remoteImageMessageIDs)
+    }
+
+    private static func isCommitted(_ pending: PendingReply, in messages: [ChatMessage]) -> Bool {
+        let reply = pending.reply
+        let candidates = Set([reply.id, reply.logicalID].filter { !$0.isEmpty })
+        return messages.contains { message in
+            guard message.commitsPending(reply) else { return false }
+            if let msgRunID = message.runId, !msgRunID.isEmpty {
+                return candidates.contains(msgRunID)
+            }
+            if let key = message.idempotencyKey, candidates.contains(key) { return true }
+            if let finalID = reply.finalMessage?.id, !finalID.isEmpty, message.id == finalID { return true }
+            return false
+        }
+    }
+}

@@ -25,6 +25,7 @@ struct PendingReply: Equatable {
     var reply: StreamingReply
     var anchorMessageID: String?
     var refreshedAfterTerminal = false
+    var successorRunIDs: [String] = []
 }
 
 struct Chat {
@@ -79,6 +80,21 @@ struct Chat {
             }
         }
         reconcileFinishedReplies()
+    }
+
+    mutating func recordSuccessorRun(_ runID: String) {
+        for index in finishedReplies.indices where !finishedReplies[index].successorRunIDs.contains(runID) {
+            finishedReplies[index].successorRunIDs.append(runID)
+        }
+    }
+
+    mutating func recordSuccessorAlias(_ confirmedID: String, for runID: String) {
+        for index in finishedReplies.indices {
+            let successors = finishedReplies[index].successorRunIDs
+            if successors.contains(runID), !successors.contains(confirmedID) {
+                finishedReplies[index].successorRunIDs.append(confirmedID)
+            }
+        }
     }
 
     mutating func recordFinishedReply(_ stream: StreamingReply) {
