@@ -16,15 +16,18 @@ final class ChatStore {
     private(set) var nextSessionsOffset: Int?
     private(set) var needsSetup = false
 
-    @ObservationIgnored private let gateway: GatewayClient
-    @ObservationIgnored private let diagnostics: any DiagnosticsSink
+    @ObservationIgnored let gateway: GatewayClient
+    @ObservationIgnored let diagnostics: any DiagnosticsSink
     @ObservationIgnored private let defaults: UserDefaults
-    @ObservationIgnored private var connectionVersion = UUID()
+    @ObservationIgnored var connectionVersion = UUID()
     @ObservationIgnored private var listVersion = UUID()
     @ObservationIgnored private var creationID = UUID()
     @ObservationIgnored private var wasBackgrounded = false
-    @ObservationIgnored private var refreshTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
-    private var chats: [String: Chat] = [:]
+    @ObservationIgnored var linkEpoch = 0
+    @ObservationIgnored var refreshTasks: [String: RefreshTask] = [:]
+    @ObservationIgnored var pendingRefreshIntents: [String: RefreshIntent] = [:]
+    @ObservationIgnored var scheduledSessionsRefreshCount = 0
+    var chats: [String: Chat] = [:]
     private let endpointKey = "gateway.url"
 
     init(gateway: GatewayClient, diagnostics: any DiagnosticsSink, defaults: UserDefaults = .standard) {
@@ -153,7 +156,7 @@ final class ChatStore {
         guard selectedKey != key else { return }
         selectedKey = key
         diagnostics.record(.session(key))
-        await refreshHistory(key)
+        await coalescedRefresh(key)
     }
 
     func close(_ key: String) {
@@ -162,7 +165,7 @@ final class ChatStore {
 
     func chat(_ key: String) -> Chat { chats[key] ?? Chat() }
 
-    func refreshChat(_ key: String) async { await refreshHistory(key) }
+    func refreshChat(_ key: String) async { await coalescedRefresh(key) }
 
     func loadOlderMessages(_ key: String) async {
         guard connectionState == .connected, var chat = chats[key], !chat.loading,
@@ -217,12 +220,12 @@ final class ChatStore {
                 let response = try await gateway.send(
                     OutgoingMessage(id: id, text: text, attachments: attachments), to: key)
                 guard connectionVersion == version else { return }
-                if chats[key]?.run?.id == runID, let confirmedID = response.runId {
-                    chats[key]?.run?.id = confirmedID
+                if let confirmedID = response.runId {
+                    confirmSendRunID(confirmedID, for: runID, in: key)
                 }
             } catch {
                 if connectionVersion == version, createdRun {
-                    if let run = chats[key]?.run, run.id == runID, run.sequence < 0 { chats[key]?.run = nil }
+                    clearUnstartedRun(runID, in: key)
                 }
                 throw error
             }
@@ -231,20 +234,37 @@ final class ChatStore {
         finishSend(key, version: version, refresh: true)
     }
 
+    private func confirmSendRunID(_ confirmedID: String, for runID: String, in key: String) {
+        if let run = chats[key]?.run, run.id == runID || run.logicalID == runID {
+            chats[key]?.run?.id = confirmedID
+        } else if chats[key]?.matchesCompletedRun(runID) == true {
+            chats[key]?.recordCompletedAlias(confirmedID)
+        }
+    }
+
+    private func clearUnstartedRun(_ runID: String, in key: String) {
+        if let run = chats[key]?.run, run.id == runID || run.logicalID == runID, run.sequence < 0 {
+            chats[key]?.run = nil
+        }
+    }
+
     private func finishSend(_ key: String, version: UUID, refresh: Bool) {
         guard connectionVersion == version else { return }
-        let needsRecovery = chats[key]?.run?.needsSnapshot == true
+        let needsReconcile =
+            (chats[key]?.deferredReconcile == true) || (chats[key]?.sawConflictingEventDuringSend == true)
+        chats[key]?.deferredReconcile = false
+        chats[key]?.sawConflictingEventDuringSend = false
         chats[key]?.sending = false
-        if refresh || needsRecovery { scheduleRefresh(key, reconcileRun: needsRecovery) }
+        if refresh || needsReconcile { scheduleRefresh(key, reconcileRun: needsReconcile) }
     }
 
     private func beginRun(_ runID: String, in key: String) throws -> Bool? {
         if let existing = chats[key]?.run {
-            guard existing.id == runID else { throw GatewayError.rejected }
+            guard existing.id == runID || existing.logicalID == runID else { throw GatewayError.rejected }
             return false
         }
-        if chats[key]?.lastCompletedRun == runID { return nil }
-        chats[key]?.run = StreamingReply(id: runID)
+        if chats[key]?.matchesCompletedRun(runID) == true { return nil }
+        chats[key]?.run = StreamingReply(id: runID, logicalID: runID)
         return true
     }
 
@@ -260,9 +280,15 @@ final class ChatStore {
         do {
             let result = try await gateway.abort(session: key, runID: run.id, sessionScoped: run.sessionAbortable)
             guard connectionVersion == version else { return }
-            if !result.aborted { await refreshHistory(key) }
+            chats[key]?.abortError = nil
+            chats[key]?.abortErrorRunID = nil
+            if !result.aborted { scheduleRefresh(key, reconcileRun: true) }
         } catch {
-            if connectionVersion == version { chats[key]?.error = error.localizedDescription }
+            let matchesRun = chats[key]?.run.map { $0.id == run.id || $0.logicalID == run.id } == true
+            if connectionVersion == version, matchesRun {
+                chats[key]?.abortError = error.localizedDescription
+                chats[key]?.abortErrorRunID = run.id
+            }
         }
     }
 
@@ -272,6 +298,7 @@ final class ChatStore {
         creationID = UUID()
         for entry in refreshTasks.values { entry.task.cancel() }
         refreshTasks.removeAll()
+        pendingRefreshIntents.removeAll()
         selectedKey = nil
         sessions = []
         chats = [:]
@@ -282,93 +309,8 @@ final class ChatStore {
         nextSessionsOffset = nil
     }
 
-    private func handle(_ update: GatewayUpdate) {
-        switch update {
-        case .connection(let state, let policy):
-            connectionState = state
-            self.policy = policy
-            if state == .connected {
-                scheduleRefresh(selectedKey, includeSessions: true)
-            }
-        case .sequenceGap:
-            scheduleRefresh(selectedKey)
-        case .chat(let event):
-            apply(event)
-        }
-    }
-
-    private func scheduleRefresh(_ key: String?, includeSessions: Bool = false, reconcileRun: Bool = true) {
-        if let key {
-            refreshTasks[key]?.task.cancel()
-            let id = UUID()
-            let task = Task { [weak self] in
-                await self?.refreshHistory(key, reconcileRun: reconcileRun)
-                self?.finishRefreshTask(key, id: id)
-            }
-            refreshTasks[key] = (id: id, task: task)
-        }
-        if includeSessions { Task { [weak self] in await self?.refreshSessions() } }
-    }
-
-    private func finishRefreshTask(_ key: String, id: UUID) {
-        if refreshTasks[key]?.id == id { refreshTasks.removeValue(forKey: key) }
-    }
-
-    private func apply(_ event: ChatEvent) {
-        let key = event.sessionKey
-        guard selectedKey == key || chats[key]?.run != nil else { return }
-        var chat = chat(key)
-        if chat.lastCompletedRun == event.runId { return }
-        if let run = chat.run, run.id != event.runId { return }
-        var stream = chat.run ?? StreamingReply(id: event.runId)
-        if event.seq <= stream.sequence { return }
-        let missing = stream.sequence >= 0 && event.seq - stream.sequence > 1
-        stream.apply(event, missingDeltas: missing)
-        if stream.isTerminal {
-            chat.run = nil
-            chat.lastCompletedRun = event.runId
-            chat.finishedReply = stream
-            if event.state == .error {
-                chat.error = event.errorMessage ?? "The assistant couldn’t finish this reply."
-            }
-        } else {
-            chat.run = stream
-        }
-        chats[key] = chat
-        if stream.isTerminal || missing { scheduleRefresh(key, includeSessions: stream.isTerminal) }
-    }
-
-    private func refreshHistory(_ key: String, reconcileRun: Bool = true) async {
-        guard connectionState == .connected else { return }
-        var chat = chat(key)
-        let ticket = UUID()
-        let runAtRequest = chat.run
-        let finishedAtRequest = chat.finishedReply?.id
-        chat.historyRequest = ticket
-        chat.loading = true
-        chats[key] = chat
-        defer { finishHistory(key, ticket: ticket) }
-        do {
-            let history = try await gateway.history(for: key)
-            guard var current = chats[key], current.historyRequest == ticket, !Task.isCancelled else { return }
-            current.historyError = nil
-            current.applyHistory(history, finishedAtRequest: finishedAtRequest)
-            if reconcileRun, !current.sending {
-                let sameRun = current.run?.id == history.inFlightRun?.runId
-                let emptyStatus = runAtRequest == nil && current.run?.hasDelta == false
-                if current.run == runAtRequest || (sameRun && (current.run?.needsSnapshot == true || emptyStatus)) {
-                    current.reconcileRun(history.inFlightRun)
-                }
-            }
-            chats[key] = current
-        } catch {
-            if !Task.isCancelled, chats[key]?.historyRequest == ticket {
-                chats[key]?.historyError = error.localizedDescription
-            }
-        }
-    }
-
-    private func finishHistory(_ key: String, ticket: UUID) {
-        if chats[key]?.historyRequest == ticket { chats[key]?.loading = false }
+    func setConnectionState(_ state: ConnectionState, policy: GatewayPolicy) {
+        connectionState = state
+        self.policy = policy
     }
 }

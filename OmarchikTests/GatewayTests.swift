@@ -73,14 +73,20 @@ struct GatewayTests {
         try await waitFor(.connected, updates: &updates)
         first.event("tick", sequence: 10)
         first.event("unrelated", sequence: 13)
-        var sawGap = false
+        first.emit(
+            """
+            {"type":"event","event":"chat","seq":18,
+             "payload":{"sessionKey":"s1","runId":"r1","seq":7,"state":"delta","deltaText":"hello"}}
+            """
+        )
+        var sawChat = false
         while let update = await updates.next() {
-            if case .sequenceGap = update.update {
-                sawGap = true
+            if case .chat(let event) = update.update, event.seq == 7, event.deltaText == "hello" {
+                sawChat = true
                 break
             }
         }
-        #expect(sawGap)
+        #expect(sawChat)
 
         let pending = Task { try await client.listSessions() }
         let list = try await #require(sent.next())
