@@ -1,10 +1,41 @@
 import Foundation
 
+enum GatewayUpdate: Sendable {
+    case connection(ConnectionState, GatewayPolicy)
+    case probing(Bool)
+    case foregroundAlive
+    case chat(ChatEvent)
+    case authRejected
+}
+
+struct GatewayObservation: Sendable {
+    let endpoint: GatewayEndpoint?
+    let update: GatewayUpdate
+    let attemptID: UUID?
+    init(endpoint: GatewayEndpoint?, update: GatewayUpdate, attemptID: UUID? = nil) {
+        self.endpoint = endpoint
+        self.update = update
+        self.attemptID = attemptID
+    }
+}
+
 extension GatewayClient {
     struct ActiveProbe {
         let linkID: UUID
         let nonce: UUID
         let started: ContinuousClock.Instant
+    }
+
+    static func connectionFailure(_ error: any Error) -> GatewayError {
+        if let failure = error as? GatewayError { return failure }
+        guard let urlError = error as? URLError else { return .disconnected }
+        switch urlError.code {
+        case .serverCertificateUntrusted, .serverCertificateHasBadDate,
+            .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .secureConnectionFailed:
+            return .untrustedGateway
+        default:
+            return .disconnected
+        }
     }
 
     static func isMutating(_ method: GatewayMethod) -> Bool {
@@ -26,7 +57,7 @@ extension GatewayClient {
             probeConnectedLink()
         case .connecting:
             if sleepingBackoff {
-                restart()
+                if rateLimitedUntil.map({ ContinuousClock.now >= $0 }) ?? true { restart() }
             } else if let link {
                 let age = connectingAge(link.opened)
                 if (!link.challenged && age >= challengeTimeout) || age >= handshakeTimeout {
@@ -110,5 +141,17 @@ extension GatewayClient {
         probeTimeoutTask = nil
         activeProbe = nil
         if hadProbe { emit(.probing(false)) }
+    }
+
+    func recordAuthRejection(for running: Link) async {
+        guard link?.id == running.id else { return }
+        let rejectedEndpoint = endpoint
+        let rejectedGeneration = generation
+        let rejectedAttempt = credentialAttempt
+        if let rejectedEndpoint { await authRejectionRecorder?(rejectedEndpoint, rejectedAttempt) }
+        let stillCurrent =
+            link?.id == running.id && generation == rejectedGeneration
+            && endpoint == rejectedEndpoint && credentialAttempt == rejectedAttempt
+        if stillCurrent { emit(.authRejected) }
     }
 }

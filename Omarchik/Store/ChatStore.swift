@@ -26,10 +26,15 @@ final class ChatStore {
 
     @ObservationIgnored let gateway: GatewayClient
     @ObservationIgnored let diagnostics: any DiagnosticsSink
-    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored let cache: OfflineChatCache
+    @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored let reconnectGraceDuration: Duration
+    @ObservationIgnored let graceSleeper: @Sendable (Duration) async throws -> Void
+    @ObservationIgnored var cacheContext: OfflineChatCache.Context?
     @ObservationIgnored var connectionVersion = UUID()
-    @ObservationIgnored private var listVersion = UUID()
+    @ObservationIgnored var credentialAttempt = UUID()
+    @ObservationIgnored var graceToken = UUID()
+    @ObservationIgnored var listVersion = UUID()
     @ObservationIgnored private var creationID = UUID()
     @ObservationIgnored var hasConnectedThisSession = false
     @ObservationIgnored var graceTask: Task<Void, Never>?
@@ -40,71 +45,132 @@ final class ChatStore {
     @ObservationIgnored var refreshTasks: [String: RefreshTask] = [:]
     @ObservationIgnored var pendingRefreshIntents: [String: RefreshIntent] = [:]
     @ObservationIgnored var scheduledSessionsRefreshCount = 0
+    @ObservationIgnored var incognitoKeys: Set<String> = []
+    @ObservationIgnored var replacingCredentials = false
+    @ObservationIgnored var installingCredentials = false
+    @ObservationIgnored var hasLoadedServerSessions = false
     var chats: [String: Chat] = [:]
     private let endpointKey = "gateway.url"
 
     init(
         gateway: GatewayClient,
         diagnostics: any DiagnosticsSink,
+        cache: OfflineChatCache = OfflineChatCache(),
         defaults: UserDefaults = .standard,
-        reconnectGraceDuration: Duration = .seconds(3)
+        reconnectGraceDuration: Duration = .seconds(3),
+        graceSleeper: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.gateway = gateway
         self.diagnostics = diagnostics
+        self.cache = cache
         self.defaults = defaults
         self.reconnectGraceDuration = reconnectGraceDuration
+        self.graceSleeper = graceSleeper
         endpoint = defaults.string(forKey: endpointKey).flatMap { try? GatewayEndpoint($0) }
     }
 
     func start() async {
         let updates = await gateway.updates()
+        await gateway.setAuthRejectionRecorder { [weak self] endpoint, attempt in
+            await self?.recordAuthRejection(for: endpoint, attempt: attempt)
+        }
         diagnostics.record(.lifecycle(.launch))
         if let endpoint {
+            let version = connectionVersion
             do {
                 if try await gateway.hasDeviceToken(for: endpoint) {
-                    await gateway.connect(to: endpoint)
-                } else {
+                    if self.endpoint == endpoint, connectionVersion == version {
+                        try? await activateCache(for: endpoint, replacingCredentials: false, version: version)
+                    }
+                    let canConnect = !Task.isCancelled && !replacingCredentials && !installingCredentials
+                    if canConnect, self.endpoint == endpoint, connectionVersion == version {
+                        let attempt = UUID()
+                        credentialAttempt = attempt
+                        await gateway.connect(to: endpoint, attemptID: attempt)
+                    }
+                } else if self.endpoint == endpoint, connectionVersion == version {
                     needsSetup = true
                 }
             } catch {
-                connectionState = .failed(error.localizedDescription)
-                needsSetup = true
+                if self.endpoint == endpoint, connectionVersion == version {
+                    connectionState = .failed(error.localizedDescription)
+                    needsSetup = true
+                }
             }
         } else {
             needsSetup = true
         }
         for await observation in updates {
-            if observation.endpoint == endpoint || endpoint == nil {
-                handle(observation.update)
-            }
+            handleObservation(observation)
+        }
+    }
+
+    func handleObservation(_ observation: GatewayObservation) {
+        let attemptMatches = observation.attemptID == nil || observation.attemptID == credentialAttempt
+        if !replacingCredentials, attemptMatches, observation.endpoint == endpoint || endpoint == nil {
+            handle(observation.update)
         }
     }
 
     func connect(address: String, token: String) async throws {
+        guard !installingCredentials else { throw GatewayError.disconnected }
         let next = try GatewayEndpoint(address)
         let token = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        if token.isEmpty {
-            guard try await gateway.hasDeviceToken(for: next) else { throw GatewayError.authentication }
+        let replacing = !token.isEmpty
+        installingCredentials = true
+        defer { installingCredentials = false }
+        if !replacing, !(try await gateway.hasDeviceToken(for: next)) {
+            throw GatewayError.authentication
         }
-        if endpoint != next { resetChats() }
+        let switching = replacing || endpoint != next
+        let sameOrigin = endpoint?.origin == next.origin
+        if replacing, !sameOrigin { try await cache.forget(next) }
+        if switching { replacingCredentials = true }
+        defer { if switching { replacingCredentials = false } }
+        if switching { await gateway.stop() }
+        if replacing, sameOrigin { try await purgeSameOriginCache(next) }
+        if replacing { unblockCache(for: next) }
+        if switching { resetChats() }
+        let version = connectionVersion
         endpoint = next
         connectionState = .connecting
         defaults.set(next.url.absoluteString, forKey: endpointKey)
         needsSetup = false
-        await gateway.connect(to: next, token: token.isEmpty ? nil : token)
+        try? await activateCache(for: next, replacingCredentials: false, version: version)
+        guard endpoint == next, connectionVersion == version else { return }
+        let attempt = UUID()
+        credentialAttempt = attempt
+        replacingCredentials = false
+        await gateway.connect(to: next, token: replacing ? token : nil, attemptID: attempt)
     }
 
-    func retry() async { await gateway.retry() }
+    private func purgeSameOriginCache(_ next: GatewayEndpoint) async throws {
+        do { try await cache.forget(next) } catch {
+            connectionState = .disconnected
+            throw error
+        }
+    }
+
+    func retry() async {
+        guard !replacingCredentials, !installingCredentials else { return }
+        await gateway.retry()
+    }
 
     func forget() async throws {
+        guard !installingCredentials else { throw GatewayError.disconnected }
         guard let endpoint else { return }
+        installingCredentials = true
+        defer { installingCredentials = false }
         try await gateway.forget(endpoint)
+        credentialAttempt = UUID()
         connectionState = .disconnected
         resetChats()
         needsSetup = true
+        try await cache.forget(endpoint)
     }
 
     func foreground() async {
+        guard !replacingCredentials, !installingCredentials else { return }
         activatedForegroundEpoch = backgroundEpoch
         diagnostics.record(.lifecycle(.foreground))
         await gateway.foreground()
@@ -116,34 +182,9 @@ final class ChatStore {
     }
 
     func refreshSessions() async { await loadSessions(offset: 0) }
-
     func loadMoreSessions() async {
         guard !loadingSessions, let offset = nextSessionsOffset else { return }
         await loadSessions(offset: offset)
-    }
-
-    private func loadSessions(offset: Int) async {
-        guard connectionState == .connected else { return }
-        let version = UUID()
-        listVersion = version
-        loadingSessions = true
-        sessionsError = nil
-        creationError = nil
-        defer { if listVersion == version { loadingSessions = false } }
-        do {
-            let result = try await gateway.listSessions(offset: offset)
-            guard listVersion == version, !Task.isCancelled else { return }
-            let visible = result.sessions.filter { $0.archived != true }
-            if offset == 0 {
-                sessions = visible
-            } else {
-                let loaded = Set(sessions.map(\.key))
-                sessions.append(contentsOf: visible.filter { !loaded.contains($0.key) })
-            }
-            nextSessionsOffset = result.nextOffset.flatMap { $0 > offset ? $0 : nil }
-        } catch {
-            if listVersion == version, !Task.isCancelled { sessionsError = error.localizedDescription }
-        }
     }
 
     func createSession() async -> ChatSession? {
@@ -157,12 +198,16 @@ final class ChatStore {
             guard connectionVersion == version else { return nil }
             creationID = UUID()
             let session = result.entry ?? ChatSession(key: result.key)
+            await recordIncognitoFlags([session])
+            guard connectionVersion == version else { return nil }
             if !sessions.contains(where: { $0.key == session.key }) { sessions.insert(session, at: 0) }
             if loadingSessions {
                 listVersion = UUID()
                 loadingSessions = false
                 scheduleRefresh(nil, includeSessions: true)
             }
+            await persistSessions(version: version)
+            guard connectionVersion == version else { return nil }
             return session
         } catch {
             if connectionVersion == version { creationError = error.localizedDescription }
@@ -173,46 +218,16 @@ final class ChatStore {
     func open(_ key: String) async {
         guard selectedKey != key else { return }
         selectedKey = key
+        let version = connectionVersion
         diagnostics.record(.session(key))
+        await restoreTranscript(key)
+        guard selectedKey == key, connectionVersion == version else { return }
         await coalescedRefresh(key)
     }
 
-    func close(_ key: String) {
-        if selectedKey == key { selectedKey = nil }
-    }
-
+    func close(_ key: String) { if selectedKey == key { selectedKey = nil } }
     func chat(_ key: String) -> Chat { chats[key] ?? Chat() }
-
     func refreshChat(_ key: String) async { await coalescedRefresh(key) }
-
-    func loadOlderMessages(_ key: String) async {
-        guard connectionState == .connected, var chat = chats[key], !chat.loading,
-            let offset = chat.nextOffset
-        else { return }
-        let ticket = UUID()
-        chat.historyRequest = ticket
-        chat.loading = true
-        chat.historyError = nil
-        chats[key] = chat
-        defer { finishHistory(key, ticket: ticket) }
-        do {
-            let history = try await gateway.history(for: key, offset: offset)
-            guard var current = chats[key], current.historyRequest == ticket, !Task.isCancelled else { return }
-            let page = Chat.visible(history.messages ?? [])
-            let loadedIDs = Set(current.messages.compactMap(\.id))
-            current.messages.insert(contentsOf: page.filter { $0.id.map { !loadedIDs.contains($0) } ?? true }, at: 0)
-            current.reconcileFinishedReplies()
-            current.nextOffset =
-                history.hasMore == true
-                ? history.nextOffset ?? (offset + (history.messages ?? []).count) : nil
-            if current.nextOffset == offset { current.nextOffset = nil }
-            chats[key] = current
-        } catch {
-            if !Task.isCancelled, chats[key]?.historyRequest == ticket {
-                chats[key]?.historyError = error.localizedDescription
-            }
-        }
-    }
 
     func send(text: String, images: [DraftImage], id: UUID, to key: String) async throws {
         guard connectionState == .connected, !isProbing else { throw GatewayError.disconnected }
@@ -293,35 +308,16 @@ final class ChatStore {
         try await gateway.historyImage(source, sessionKey: sessionKey, messageID: messageID)
     }
 
-    func abort(session key: String) async {
-        guard connectionState == .connected, !isProbing,
-            let run = chats[key]?.run, chats[key]?.stopping == false
-        else { return }
-        let version = connectionVersion
-        chats[key]?.stopping = true
-        defer { if connectionVersion == version { chats[key]?.stopping = false } }
-        do {
-            let result = try await gateway.abort(session: key, runID: run.id, sessionScoped: run.sessionAbortable)
-            guard connectionVersion == version else { return }
-            chats[key]?.abortError = nil
-            chats[key]?.abortErrorRunID = nil
-            if !result.aborted { scheduleRefresh(key, reconcileRun: true) }
-        } catch {
-            let matchesRun = chats[key]?.run.map { $0.id == run.id || $0.logicalID == run.id } == true
-            if connectionVersion == version, matchesRun {
-                chats[key]?.abortError = error.localizedDescription
-                chats[key]?.abortErrorRunID = run.id
-            }
-        }
-    }
-
-    private func resetChats() {
+    func resetChats() {
         connectionVersion = UUID()
+        cacheContext = nil
         listVersion = UUID()
         creationID = UUID()
         for entry in refreshTasks.values { entry.task.cancel() }
         refreshTasks.removeAll()
         pendingRefreshIntents.removeAll()
+        incognitoKeys.removeAll()
+        hasLoadedServerSessions = false
         endReconnectGrace()
         hasConnectedThisSession = false
         isProbing = false
@@ -338,6 +334,10 @@ final class ChatStore {
         nextSessionsOffset = nil
     }
 
+    func setSessions(_ items: [ChatSession]) {
+        sessions = items
+    }
+
     func setConnectionState(_ state: ConnectionState, policy: GatewayPolicy) {
         connectionState = state
         self.policy = policy
@@ -347,26 +347,22 @@ final class ChatStore {
         isProbing = active
     }
 
-    func startReconnectGrace() {
-        graceTask?.cancel()
-        reconnectGraceActive = true
-        let version = connectionVersion
-        let duration = reconnectGraceDuration
-        graceTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: duration)
-            } catch {
-                return
-            }
-            guard let self, self.connectionVersion == version else { return }
-            self.reconnectGraceActive = false
-            self.graceTask = nil
-        }
+    func setReconnectGrace(_ active: Bool) {
+        reconnectGraceActive = active
     }
 
-    func endReconnectGrace() {
-        graceTask?.cancel()
-        graceTask = nil
-        reconnectGraceActive = false
+    func requireSetup() { needsSetup = true }
+    func setSessionsError(_ message: String?) { sessionsError = message }
+    func setSessionList(_ visible: [ChatSession], offset: Int, nextOffset: Int?) {
+        let loaded = Set(sessions.map(\.key))
+        if offset == 0 { hasLoadedServerSessions = true }
+        sessions = offset == 0 ? visible : sessions + visible.filter { !loaded.contains($0.key) }
+        nextSessionsOffset = nextOffset.flatMap { $0 > offset ? $0 : nil }
+    }
+    func setLoadingSessions(_ loading: Bool) {
+        loadingSessions = loading
+        guard loading else { return }
+        sessionsError = nil
+        creationError = nil
     }
 }

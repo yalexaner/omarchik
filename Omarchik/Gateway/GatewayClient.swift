@@ -1,19 +1,8 @@
 import Foundation
 
-enum GatewayUpdate: Sendable {
-    case connection(ConnectionState, GatewayPolicy)
-    case probing(Bool)
-    case foregroundAlive
-    case chat(ChatEvent)
-}
-
-struct GatewayObservation: Sendable {
-    let endpoint: GatewayEndpoint?
-    let update: GatewayUpdate
-}
-
 actor GatewayClient {
     typealias SocketFactory = @Sendable (URL) -> any WebSocketTransport
+    typealias AuthRejectionRecorder = @Sendable (GatewayEndpoint, UUID?) async -> Void
 
     private struct Pending {
         let continuation: CheckedContinuation<Data, any Error>
@@ -46,10 +35,14 @@ actor GatewayClient {
     private var runner: Task<Void, Never>?
     var generation = UUID()
     var endpoint: GatewayEndpoint?
+    var credentialAttempt: UUID?
     private var bootstrapToken: String?
     var state: ConnectionState = .disconnected
     private var policy = GatewayPolicy.fallback
     var sleepingBackoff = false
+    var retryAfterMs: Int?
+    var rateLimitedUntil: ContinuousClock.Instant?
+    var authRejectionRecorder: AuthRejectionRecorder?
     var activeProbe: ActiveProbe?
     var probePingTask: Task<Void, Never>?
     var probeTimeoutTask: Task<Void, Never>?
@@ -83,7 +76,8 @@ actor GatewayClient {
             Task { await self?.removeSubscriber(id) }
         }
         subscribers[id] = continuation
-        continuation.yield(GatewayObservation(endpoint: endpoint, update: .connection(state, policy)))
+        continuation.yield(
+            GatewayObservation(endpoint: endpoint, update: .connection(state, policy), attemptID: credentialAttempt))
         return stream
     }
 
@@ -92,20 +86,23 @@ actor GatewayClient {
         return try credentials.read(DeviceIdentity.tokenAccount(origin: endpoint.origin)) != nil
     }
 
-    func connect(to endpoint: GatewayEndpoint, token: String? = nil) {
+    func connect(to endpoint: GatewayEndpoint, token: String? = nil, attemptID: UUID? = nil) {
         bootstrapToken = token
         self.endpoint = endpoint
+        credentialAttempt = attemptID
         diagnostics.record(.host(endpoint.origin))
         restart()
     }
 
     func retry() { restart() }
+    func setAuthRejectionRecorder(_ recorder: AuthRejectionRecorder?) { authRejectionRecorder = recorder }
 
     func forget(_ endpoint: GatewayEndpoint) throws {
         try credentials.prepareInstall()
         try credentials.remove(DeviceIdentity.tokenAccount(origin: endpoint.origin))
         stop()
         self.endpoint = nil
+        credentialAttempt = nil
         bootstrapToken = nil
         transition(.disconnected)
     }
@@ -174,6 +171,8 @@ actor GatewayClient {
     func stop() {
         generation = UUID()
         sleepingBackoff = false
+        retryAfterMs = nil
+        rateLimitedUntil = nil
         clearProbe()
         runner?.cancel()
         runner = nil
@@ -207,26 +206,18 @@ actor GatewayClient {
                     return
                 }
                 transition(.connecting)
+                let hint = failure == .rateLimited ? retryAfterMs : nil
+                retryAfterMs = nil
+                let delay = Duration.milliseconds(max(backoff * 1_000 + Int.random(in: 0...250), hint ?? 0))
                 sleepingBackoff = true
-                defer { if self.generation == generation { sleepingBackoff = false } }
-                do {
-                    try await Task.sleep(for: .milliseconds(backoff * 1_000 + Int.random(in: 0...250)))
-                } catch { return }
-                if self.generation == generation { sleepingBackoff = false }
+                if failure == .rateLimited, hint != nil { rateLimitedUntil = ContinuousClock.now.advanced(by: delay) }
+                defer {
+                    if self.generation == generation { (sleepingBackoff, rateLimitedUntil) = (false, nil) }
+                }
+                do { try await Task.sleep(for: delay) } catch { return }
+                if self.generation == generation { (sleepingBackoff, rateLimitedUntil) = (false, nil) }
                 backoff = min(backoff * 2, 30)
             }
-        }
-    }
-
-    private static func connectionFailure(_ error: any Error) -> GatewayError {
-        if let failure = error as? GatewayError { return failure }
-        guard let urlError = error as? URLError else { return .disconnected }
-        switch urlError.code {
-        case .serverCertificateUntrusted, .serverCertificateHasBadDate,
-            .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .secureConnectionFailed:
-            return .untrustedGateway
-        default:
-            return .disconnected
         }
     }
 
@@ -309,7 +300,16 @@ actor GatewayClient {
         } catch is DecodingError {
             throw GatewayError.invalidResponse
         }
-        let hello = try response.value()
+        let hello: Hello
+        do {
+            hello = try response.value()
+        } catch GatewayError.authentication {
+            if case .device = token { await recordAuthRejection(for: running) }
+            throw GatewayError.authentication
+        } catch GatewayError.rateLimited {
+            retryAfterMs = response.error?.retryDelayMs
+            throw GatewayError.rateLimited
+        }
         guard hello.type == "hello-ok", hello.protocol == AppMetadata.gatewayProtocolVersion else {
             throw GatewayError.unsupportedProtocol
         }
@@ -381,7 +381,7 @@ actor GatewayClient {
     }
 
     func emit(_ update: GatewayUpdate) {
-        let observation = GatewayObservation(endpoint: endpoint, update: update)
+        let observation = GatewayObservation(endpoint: endpoint, update: update, attemptID: credentialAttempt)
         for subscriber in subscribers.values { subscriber.yield(observation) }
     }
 
