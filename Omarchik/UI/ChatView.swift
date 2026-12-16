@@ -15,6 +15,7 @@ struct ChatView: View {
     @State private var importing = false
     @State private var pendingPastes = 0
     @State private var draftGeneration = 0
+    @State private var presentedImage: PresentedChatImage?
 
     private let tail = "transcript-tail"
     private let maximumDraftImages = 8
@@ -35,11 +36,15 @@ struct ChatView: View {
                     ForEach(TranscriptRow.rows(from: chat.messages)) { row in
                         MessageRow(
                             role: row.message.role, blocks: row.message.content,
-                            isConnected: store.connectionState == .connected
-                        ) { source in
-                            guard let id = row.message.id else { throw GatewayError.invalidResponse }
-                            return try await store.image(source, sessionKey: session.key, messageID: id)
-                        }
+                            isConnected: store.connectionState == .connected,
+                            loadImage: { source, variant in
+                                guard let id = row.message.id else { throw GatewayError.invalidResponse }
+                                return try await store.image(
+                                    source, sessionKey: session.key, messageID: id, variant: variant
+                                )
+                            },
+                            onOpenImage: { presentedImage = $0 }
+                        )
                     }
                     ForEach(chat.finishedReplies, id: \.reply.id) { pending in replyRow(pending.reply) }
                     if let run = chat.run { replyRow(run) }
@@ -75,6 +80,7 @@ struct ChatView: View {
             guard !selected.isEmpty, !importing else { return }
             Task { await importPhotos(selected) }
         }
+        .fullScreenCover(item: $presentedImage) { FullScreenChatImage(image: $0) }
     }
 
     @ViewBuilder private func emptyTranscript(_ chat: Chat) -> some View {
@@ -95,9 +101,19 @@ struct ChatView: View {
 
     @ViewBuilder private func replyRow(_ reply: StreamingReply) -> some View {
         if let message = reply.finalMessage, !message.content.isEmpty {
-            MessageRow(role: message.role, blocks: message.content)
+            MessageRow(
+                role: message.role, blocks: message.content,
+                isConnected: store.connectionState == .connected,
+                loadImage: { source, variant in
+                    guard let id = message.id else { throw GatewayError.invalidResponse }
+                    return try await store.image(
+                        source, sessionKey: session.key, messageID: id, variant: variant
+                    )
+                },
+                onOpenImage: { presentedImage = $0 }
+            )
         } else if !reply.text.isEmpty {
-            MessageRow(role: "assistant", blocks: [.text(reply.text)])
+            MessageRow(role: "assistant", blocks: [.text(reply.text)], onOpenImage: { presentedImage = $0 })
         }
         if !reply.isTerminal {
             HStack(spacing: 8) {

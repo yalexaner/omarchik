@@ -304,8 +304,31 @@ final class ChatStore {
         return true
     }
 
-    func image(_ source: String, sessionKey: String, messageID: String) async throws -> Data {
-        try await gateway.historyImage(source, sessionKey: sessionKey, messageID: messageID)
+    func image(
+        _ source: String, sessionKey: String, messageID: String, variant: GatewayImageVariant = .thumbnail
+    ) async throws -> Data {
+        let version = connectionVersion
+        if variant == .thumbnail, !isIncognito(sessionKey), let context = cacheContext {
+            let cached = await cache.thumbnail(
+                source: source, sessionKey: sessionKey, messageID: messageID, in: context
+            )
+            try Task.checkCancellation()
+            guard connectionVersion == version else { throw GatewayError.disconnected }
+            if cacheContext == context, let cached, !isIncognito(sessionKey) { return cached }
+        }
+        let bytes = try await gateway.historyImage(
+            source, sessionKey: sessionKey, messageID: messageID, variant: variant
+        )
+        try Task.checkCancellation()
+        guard connectionVersion == version else { throw GatewayError.disconnected }
+        if variant == .thumbnail, let activeContext = cacheContext, !isIncognito(sessionKey) {
+            await cache.storeThumbnail(
+                bytes, source: source, sessionKey: sessionKey, messageID: messageID, in: activeContext
+            )
+            try Task.checkCancellation()
+            guard connectionVersion == version else { throw GatewayError.disconnected }
+        }
+        return bytes
     }
 
     func resetChats() {
