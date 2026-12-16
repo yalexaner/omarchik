@@ -107,14 +107,17 @@ actor GatewayClient {
         transition(.disconnected)
     }
 
-    func historyImage(_ source: String, sessionKey: String, messageID: String) async throws -> Data {
+    func historyImage(
+        _ source: String, sessionKey: String, messageID: String, variant: GatewayImageVariant = .thumbnail
+    ) async throws -> Data {
         guard state == .connected, let endpoint,
             let stored = try credentials.read(DeviceIdentity.tokenAccount(origin: endpoint.origin)),
             let token = String(bytes: stored, encoding: .utf8), !token.isEmpty
         else { throw GatewayError.disconnected }
         let version = generation
         let image = try await GatewayMedia.image(
-            source: source, sessionKey: sessionKey, messageID: messageID, endpoint: endpoint, deviceToken: token
+            source: source, sessionKey: sessionKey, messageID: messageID,
+            endpoint: endpoint, deviceToken: token, variant: variant
         )
         guard version == generation else { throw GatewayError.disconnected }
         return image

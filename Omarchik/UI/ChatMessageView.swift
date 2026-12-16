@@ -4,7 +4,8 @@ struct MessageRow: View {
     let role: String
     let blocks: [ChatBlock]
     var isConnected = true
-    var loadImage: ((String) async throws -> Data)?
+    var loadImage: ((String, GatewayImageVariant) async throws -> Data)?
+    var onOpenImage: ((PresentedChatImage) -> Void)?
 
     var body: some View {
         let isUser = role == "user"
@@ -21,12 +22,20 @@ struct MessageRow: View {
                 case .tool(_, _, let name, _):
                     Label(name, systemImage: "wrench").font(.callout).foregroundStyle(.secondary)
                 case .image(let bytes):
-                    Thumbnail(data: bytes, pixels: 512)
-                        .scaledToFit()
-                        .frame(maxWidth: 250, maxHeight: 220)
-                        .clipShape(.rect(cornerRadius: 10))
+                    Button {
+                        onOpenImage?(PresentedChatImage(preview: bytes))
+                    } label: {
+                        Thumbnail(data: bytes, pixels: 512)
+                            .scaledToFit()
+                            .frame(maxWidth: 250, maxHeight: 220)
+                            .clipShape(.rect(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
                 case .remoteImage(let source):
-                    HistoricalImage(source: source, isConnected: isConnected, fetch: loadImage)
+                    HistoricalImage(
+                        source: source, isConnected: isConnected,
+                        fetch: loadImage, onOpen: onOpenImage
+                    )
                 case .unavailableImage:
                     Label("Image attachment", systemImage: "photo").foregroundStyle(.secondary)
                 case .unknown:
@@ -47,7 +56,8 @@ struct HistoricalImage: View {
 
     let source: String
     let isConnected: Bool
-    let fetch: ((String) async throws -> Data)?
+    let fetch: ((String, GatewayImageVariant) async throws -> Data)?
+    var onOpen: ((PresentedChatImage) -> Void)?
     @State private var bytes: Data?
     @State private var loadedSource: String?
     @State private var failed = false
@@ -56,10 +66,18 @@ struct HistoricalImage: View {
     var body: some View {
         Group {
             if let bytes {
-                Thumbnail(data: bytes, pixels: 512)
-                    .scaledToFit()
-                    .frame(maxWidth: 250, maxHeight: 220)
-                    .clipShape(.rect(cornerRadius: 10))
+                Button {
+                    let loadOriginal: (() async throws -> Data)? = fetch.map { loader in
+                        { try await loader(source, .original) }
+                    }
+                    onOpen?(PresentedChatImage(preview: bytes, loadOriginal: loadOriginal))
+                } label: {
+                    Thumbnail(data: bytes, pixels: 512)
+                        .scaledToFit()
+                        .frame(maxWidth: 250, maxHeight: 220)
+                        .clipShape(.rect(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
             } else if failed, isConnected, fetch != nil {
                 Button("Retry image", systemImage: "arrow.clockwise") { attempt += 1 }
                     .buttonStyle(.borderless)
@@ -72,10 +90,12 @@ struct HistoricalImage: View {
             if loadedSource != source {
                 (bytes, loadedSource, failed) = (nil, nil, false)
             }
-            guard bytes == nil, isConnected, let fetch else { return }
+            guard bytes == nil, let fetch else { return }
             failed = false
             do {
-                bytes = try await fetch(source)
+                let fetched = try await fetch(source, .thumbnail)
+                guard !Task.isCancelled else { return }
+                bytes = fetched
                 loadedSource = source
             } catch {
                 if !Task.isCancelled { failed = true }
