@@ -68,7 +68,7 @@ enum ConnectionState: Equatable, Sendable {
 enum GatewayError: String, LocalizedError, Equatable {
     case invalidEndpoint, disconnected, timedOut, invalidResponse, unsupportedProtocol
     case untrustedGateway, credentialsUnavailable, authentication, pairingRequired
-    case frameTooLarge, startingUp, rejected
+    case frameTooLarge, startingUp, rateLimited, rejected
 
     var errorDescription: String? {
         switch self {
@@ -83,13 +83,14 @@ enum GatewayError: String, LocalizedError, Equatable {
         case .pairingRequired: "Approve this device on the Gateway, then tap Retry."
         case .frameTooLarge: "This message exceeds the Gateway’s size limit."
         case .startingUp: "The Gateway is still starting up."
+        case .rateLimited: "The Gateway temporarily rate-limited authentication."
         case .rejected: "The Gateway rejected this request."
         }
     }
 
     var connectionCanRetry: Bool {
         switch self {
-        case .timedOut, .disconnected, .startingUp: true
+        case .timedOut, .disconnected, .startingUp, .rateLimited: true
         default: false
         }
     }
@@ -148,14 +149,22 @@ struct ResponseError: Decodable {
     struct Details: Decodable {
         let code: String?
         let reason: String?
+        let retryAfterMs: Int?
     }
     let code: String?
+    let retryAfterMs: Int?
     let details: Details?
+
+    var retryDelayMs: Int? {
+        let value = details?.retryAfterMs ?? retryAfterMs
+        return value.flatMap { $0 > 0 ? $0 : nil }
+    }
 
     var gatewayError: GatewayError {
         switch details?.code ?? code {
         case "PAIRING_REQUIRED", "NOT_PAIRED": .pairingRequired
         case "PROTOCOL_MISMATCH", "UNSUPPORTED_PROTOCOL": .unsupportedProtocol
+        case "AUTH_RATE_LIMITED": .rateLimited
         case let value? where value.hasPrefix("AUTH_") || value.hasPrefix("DEVICE_AUTH_"): .authentication
         case "DEVICE_IDENTITY_REQUIRED", "UNAUTHORIZED", "FORBIDDEN": .authentication
         default: code == "UNAVAILABLE" && details?.reason == "startup-sidecars" ? .startingUp : .rejected
@@ -207,10 +216,10 @@ struct GatewayPolicy: Decodable, Equatable, Sendable {
     var decodedImageLimit: Int { min(attachments?.maxBytes ?? 5_000_000, attachments?.maxImageBytes ?? 5_000_000) }
 }
 
-struct ChatSession: Decodable, Hashable, Identifiable, Sendable {
+struct ChatSession: Codable, Hashable, Identifiable, Sendable {
     let key: String
     var displayName, title, derivedTitle, label, lastMessagePreview: String?
-    var archived: Bool?
+    var archived, incognito: Bool?
     var lastInteractionAt, updatedAt: Double?
 
     var id: String { key }
@@ -238,7 +247,7 @@ struct SessionCreated: Decodable, Sendable {
 
 struct ChatHistory: Decodable, Sendable {
     let messages: [ChatMessage]?
-    let kind, deltaCursor: String?
+    let kind, deltaCursor, olderCursor: String?
     let hasMore, windowReset: Bool?
     let nextOffset: Int?
     let inFlightRun: ActiveRun?

@@ -24,7 +24,7 @@ struct ChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 14) {
-                    if chat.nextOffset != nil {
+                    if chat.olderPage != nil {
                         Button("Load Earlier Messages") { Task { await store.loadOlderMessages(session.key) } }
                             .disabled(chat.loading)
                             .frame(maxWidth: .infinity)

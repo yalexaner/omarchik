@@ -9,8 +9,15 @@ extension GatewayClient {
         try await request(.sessionsCreate, CreateParameters(idempotencyKey: id.uuidString))
     }
 
-    func history(for key: String, offset: Int = 0) async throws -> ChatHistory {
-        try await request(.chatHistory, HistoryParameters(sessionKey: key, offset: offset))
+    func history(for key: String, page: HistoryPage = .tail) async throws -> ChatHistory {
+        let parameters: HistoryParameters
+        switch page {
+        case .tail: parameters = .init(sessionKey: key, offset: 0, limit: 40)
+        case .older(let cursor): parameters = .init(sessionKey: key, cursor: cursor, limit: 40)
+        case .offset(let offset): parameters = .init(sessionKey: key, offset: offset, limit: 40)
+        case .delta(let cursor): parameters = .init(sessionKey: key, cursor: cursor)
+        }
+        return try await request(.chatHistory, parameters)
     }
 
     func send(_ draft: OutgoingMessage, to key: String) async throws -> ChatSendResult {
@@ -30,6 +37,13 @@ extension GatewayClient {
         }
         return try await request(.chatAbort, AbortParameters(sessionKey: key, runId: runID))
     }
+}
+
+enum HistoryPage: Codable, Equatable, Sendable {
+    case tail
+    case older(String)
+    case offset(Int)
+    case delta(String)
 }
 
 struct OutgoingMessage: Sendable {
@@ -53,8 +67,9 @@ private struct CreateParameters: Encodable, Sendable { let idempotencyKey: Strin
 
 private struct HistoryParameters: Encodable, Sendable {
     let sessionKey: String
-    let offset: Int
-    let limit = 40
+    var offset: Int?
+    var cursor: String?
+    var limit: Int?
 }
 
 private struct SendParameters: Encodable, Sendable {

@@ -14,6 +14,8 @@ final class StoreHarness {
     private var handshakeTasks: [Task<Void, Never>] = []
     private let defaultsSuite: String
     private let defaults: UserDefaults
+    let cacheRoot: URL
+    let cache: OfflineChatCache
 
     var historyRequestCount: Int { currentSocket.historyCount }
     var sessionsListCount: Int { currentSocket.sessionsListCount }
@@ -21,7 +23,8 @@ final class StoreHarness {
     private init(
         client: GatewayClient, store: ChatStore,
         currentSocket: HarnessSocket, secondSocket: HarnessSocket,
-        defaultsSuite: String, defaults: UserDefaults
+        defaultsSuite: String, defaults: UserDefaults,
+        cacheRoot: URL, cache: OfflineChatCache
     ) {
         self.client = client
         self.store = store
@@ -29,11 +32,15 @@ final class StoreHarness {
         self.secondSocket = secondSocket
         self.defaultsSuite = defaultsSuite
         self.defaults = defaults
+        self.cacheRoot = cacheRoot
+        self.cache = cache
     }
 
     static func connected(autoReplyInitialSessions: Bool = true) async throws -> StoreHarness {
         let suite = "omarchik.test.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
+        let cacheRoot = FileManager.default.temporaryDirectory.appending(path: "omarchik-cache-\(UUID().uuidString)")
+        let cache = OfflineChatCache(root: cacheRoot)
         let endpoint = try GatewayEndpoint("wss://example.com")
         defaults.set(endpoint.url.absoluteString, forKey: "gateway.url")
         let credentials = TestCredentials()
@@ -46,11 +53,12 @@ final class StoreHarness {
         let client = GatewayClient(credentials: credentials) { _ in
             pool.withLock { $0.isEmpty ? HarnessSocket() : $0.removeFirst() }
         }
-        let store = ChatStore(gateway: client, diagnostics: SilentDiagnostics(), defaults: defaults)
+        let store = ChatStore(gateway: client, diagnostics: SilentDiagnostics(), cache: cache, defaults: defaults)
         let harness = StoreHarness(
             client: client, store: store,
             currentSocket: first, secondSocket: second,
-            defaultsSuite: suite, defaults: defaults
+            defaultsSuite: suite, defaults: defaults,
+            cacheRoot: cacheRoot, cache: cache
         )
         harness.startTask = Task { await store.start() }
         do {
@@ -148,6 +156,19 @@ final class StoreHarness {
         }
     }
 
+    func overwriteV1Transcript(_ transcript: CachedTranscript) {
+        guard let enumerator = FileManager.default.enumerator(at: cacheRoot, includingPropertiesForKeys: nil) else {
+            return
+        }
+        let skipped = Set(["sessions.json", "excluded-sessions.json"])
+        for case let url as URL in enumerator
+        where url.pathExtension == "json" && !skipped.contains(url.lastPathComponent) {
+            if let data = try? JSONEncoder().encode(transcript) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
     func stop() async {
         let task = startTask
         startTask = nil
@@ -161,6 +182,7 @@ final class StoreHarness {
         currentSocket.close()
         secondSocket.close()
         defaults.removePersistentDomain(forName: defaultsSuite)
+        try? FileManager.default.removeItem(at: cacheRoot)
     }
 }
 
@@ -168,6 +190,9 @@ struct HarnessRequest: Sendable {
     let id: String
     let method: String
     let sessionKey: String?
+    var cursor: String?
+    var offset: Int?
+    var limit: Int?
 }
 
 final class HarnessSocket: WebSocketTransport {
@@ -195,9 +220,13 @@ final class HarnessSocket: WebSocketTransport {
         if method == "sessions.list" { sessionsCounter.withLock { $0 += 1 } }
         let params = object["params"] as? [String: Any]
         let sessionKey = (params?["sessionKey"] as? String) ?? (params?["key"] as? String)
-        buffered.withLock {
-            $0.append((HarnessRequest(id: id, method: method, sessionKey: sessionKey), ContinuousClock.now))
-        }
+        let req = HarnessRequest(
+            id: id, method: method, sessionKey: sessionKey,
+            cursor: params?["cursor"] as? String,
+            offset: params?["offset"] as? Int,
+            limit: params?["limit"] as? Int
+        )
+        buffered.withLock { $0.append((req, ContinuousClock.now)) }
     }
 
     func receive() async throws -> Data {

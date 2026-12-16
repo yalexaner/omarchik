@@ -1,5 +1,51 @@
 import Foundation
 
+struct InferredEndedRun: Equatable {
+    let id: String
+    let logicalID: String
+    let sequence: Int
+}
+
+extension Chat {
+    func inferredEndedRun(matching id: String) -> InferredEndedRun? {
+        inferredEndedRuns.last { $0.id == id || $0.logicalID == id }
+    }
+
+    func matchesInferredEndedRun(_ id: String) -> Bool {
+        inferredEndedRun(matching: id) != nil
+    }
+
+    mutating func markInferredEnded(id: String, logicalID: String, sequence: Int) {
+        inferredEndedRuns.removeAll {
+            $0.id == id || $0.logicalID == id || $0.id == logicalID || $0.logicalID == logicalID
+        }
+        inferredEndedRuns.append(InferredEndedRun(id: id, logicalID: logicalID, sequence: sequence))
+        if inferredEndedRuns.count > Self.maxCompletedRunIDs {
+            inferredEndedRuns.removeFirst(inferredEndedRuns.count - Self.maxCompletedRunIDs)
+        }
+    }
+
+    mutating func clearInferredEnded(matching id: String) {
+        inferredEndedRuns.removeAll { $0.id == id || $0.logicalID == id }
+    }
+
+    mutating func upgradeFinishedReply(_ stream: StreamingReply) {
+        let candidates = Set([stream.id, stream.logicalID].filter { !$0.isEmpty })
+        if let idx = finishedReplies.lastIndex(where: {
+            candidates.contains($0.reply.id) || candidates.contains($0.reply.logicalID)
+        }) {
+            var updated = stream
+            if updated.text.isEmpty { updated.text = finishedReplies[idx].reply.text }
+            if updated.activityBlocks.isEmpty { updated.activityBlocks = finishedReplies[idx].reply.activityBlocks }
+            finishedReplies[idx].reply = updated
+            finishedReplies[idx].refreshedAfterTerminal = false
+            reconcileFinishedReplies()
+            return
+        }
+        recordFinishedReply(stream)
+    }
+}
+
 extension ChatStore {
     func handle(_ update: GatewayUpdate) {
         switch update {
@@ -8,11 +54,7 @@ extension ChatStore {
             setConnectionState(state, policy: policy)
             if state != .connected { setProbing(false) }
             if state == .connected {
-                hasConnectedThisSession = true
-                endReconnectGrace()
-                servedForegroundEpoch = activatedForegroundEpoch
-                linkEpoch += 1
-                refreshActiveSessionsOnReconnect()
+                handleConnected()
             } else if state == .connecting, previous == .connected, hasConnectedThisSession {
                 startReconnectGrace()
             } else if state != .connecting {
@@ -26,7 +68,66 @@ extension ChatStore {
             refreshActiveSessionsOnReconnect()
         case .chat(let event):
             apply(event)
+        case .authRejected:
+            handleAuthRejected()
         }
+    }
+
+    private func handleConnected() {
+        hasConnectedThisSession = true
+        endReconnectGrace()
+        servedForegroundEpoch = activatedForegroundEpoch
+        linkEpoch += 1
+        if let endpoint {
+            unblockCache(for: endpoint)
+            if cacheContext == nil {
+                let version = connectionVersion
+                Task { [weak self] in
+                    try? await self?.activateCache(for: endpoint, replacingCredentials: false, version: version)
+                }
+            }
+        }
+        refreshActiveSessionsOnReconnect()
+    }
+
+    func recordAuthRejection(for rejectedEndpoint: GatewayEndpoint, attempt: UUID?) {
+        if rejectedEndpoint.origin == endpoint?.origin, let attempt, attempt != credentialAttempt { return }
+        blockCache(for: rejectedEndpoint)
+    }
+
+    func startReconnectGrace() {
+        graceTask?.cancel()
+        let token = UUID()
+        graceToken = token
+        setReconnectGrace(true)
+        let version = connectionVersion
+        let duration = reconnectGraceDuration
+        let sleeper = graceSleeper
+        graceTask = Task { [weak self] in
+            do {
+                try await sleeper(duration)
+            } catch {
+                return
+            }
+            guard let self, self.connectionVersion == version, self.graceToken == token else { return }
+            self.setReconnectGrace(false)
+            self.graceTask = nil
+        }
+    }
+
+    func endReconnectGrace() {
+        graceTask?.cancel()
+        graceTask = nil
+        graceToken = UUID()
+        setReconnectGrace(false)
+    }
+
+    private func handleAuthRejected() {
+        if let rejectedEndpoint = endpoint {
+            blockCache(for: rejectedEndpoint)
+        }
+        resetChats()
+        requireSetup()
     }
 
     private func refreshActiveSessionsOnReconnect() {
@@ -41,7 +142,9 @@ extension ChatStore {
 
     func coalescedRefresh(_ key: String, reconcileRun: Bool = true) async {
         scheduleRefresh(key, includeSessions: false, reconcileRun: reconcileRun)
-        await refreshTasks[key]?.task.value
+        while let active = refreshTasks[key] {
+            await active.task.value
+        }
     }
 
     func scheduleRefresh(_ key: String?, includeSessions: Bool = false, reconcileRun: Bool = true) {
@@ -68,14 +171,14 @@ extension ChatStore {
         refreshTasks[key] = RefreshTask(id: id, task: task)
     }
 
-    private func triggerSessionsRefresh() {
+    func triggerSessionsRefresh() {
         scheduledSessionsRefreshCount += 1
         Task { [weak self] in await self?.refreshSessions() }
     }
 
-    private func runCoalescedRefresh(for key: String, id: UUID, version: UUID, initialReconcileRun: Bool) async {
+    func runCoalescedRefresh(for key: String, id: UUID, version: UUID, initialReconcileRun: Bool) async {
         var reconcileRun = initialReconcileRun
-        while true {
+        while connectionVersion == version, connectionState == .connected, !Task.isCancelled {
             await refreshHistory(key, reconcileRun: reconcileRun)
             guard connectionVersion == version, connectionState == .connected, !Task.isCancelled else { break }
             guard let next = pendingRefreshIntents.removeValue(forKey: key) else { break }
@@ -87,9 +190,14 @@ extension ChatStore {
 
     private func apply(_ event: ChatEvent) {
         let key = event.sessionKey
-        guard selectedKey == key || chats[key]?.run != nil else { return }
+        let hasInferred = chats[key]?.matchesInferredEndedRun(event.runId) == true
+        guard selectedKey == key || chats[key]?.run != nil || hasInferred else { return }
         var chat = chat(key)
         if chat.matchesCompletedRun(event.runId) { return }
+        if let ended = chat.inferredEndedRun(matching: event.runId) {
+            applyDelayedTerminal(event, for: ended, in: &chat, key: key)
+            return
+        }
         if let run = chat.run, run.id != event.runId && run.logicalID != event.runId {
             if chat.sending {
                 chat.sawConflictingEventDuringSend = true
@@ -116,41 +224,32 @@ extension ChatStore {
         if stream.isTerminal { scheduleRefresh(key, includeSessions: true, reconcileRun: true) }
     }
 
-    func refreshHistory(_ key: String, reconcileRun: Bool = true) async {
-        guard connectionState == .connected else { return }
-        let version = connectionVersion
-        let requestEpoch = linkEpoch
-        var chat = chat(key)
-        let ticket = UUID()
-        let runAtRequest = chat.run
-        let finishedIDsAtRequest = Set(chat.finishedReplies.flatMap { [$0.reply.id, $0.reply.logicalID] })
-        chat.historyRequest = ticket
-        chat.loading = true
-        chats[key] = chat
-        defer { finishHistory(key, ticket: ticket) }
-        do {
-            let history = try await gateway.history(for: key)
-            guard connectionVersion == version, linkEpoch == requestEpoch, var current = chats[key],
-                current.historyRequest == ticket, !Task.isCancelled
-            else { return }
-            current.historyError = nil
-            current.applyHistory(history, finishedIDsAtRequest: finishedIDsAtRequest)
-            let scheduleFollowUp = reconcileHistory(
-                &current, activeRun: history.inFlightRun, runAtRequest: runAtRequest,
-                reconcileRun: reconcileRun, requestEpoch: requestEpoch
-            )
-            chats[key] = current
-            if scheduleFollowUp { scheduleRefresh(key, reconcileRun: true) }
-        } catch {
-            if !Task.isCancelled, chats[key]?.historyRequest == ticket {
-                chats[key]?.historyError = error.localizedDescription
-            }
+    private func applyDelayedTerminal(
+        _ event: ChatEvent, for ended: InferredEndedRun, in chat: inout Chat, key: String
+    ) {
+        guard event.seq > ended.sequence else { return }
+        switch event.state {
+        case .final, .aborted, .error:
+            break
+        case .status, .delta:
+            return
         }
+        var stream = StreamingReply(id: ended.id, logicalID: ended.logicalID)
+        stream.apply(event, linkEpoch: linkEpoch)
+        chat.clearInferredEnded(matching: event.runId)
+        chat.markCompleted(id: ended.id, logicalID: ended.logicalID)
+        if event.state == .error {
+            chat.error = event.errorMessage ?? "The assistant couldn’t finish this reply."
+        }
+        chat.upgradeFinishedReply(stream)
+        chats[key] = chat
+        scheduleRefresh(key, includeSessions: true, reconcileRun: true)
     }
 
-    private func reconcileHistory(
+    func reconcileHistory(
         _ current: inout Chat, activeRun: ChatHistory.ActiveRun?,
-        runAtRequest: StreamingReply?, reconcileRun: Bool, requestEpoch: Int
+        runAtRequest: StreamingReply?, reconcileRun: Bool, requestEpoch: Int,
+        inferredAbsence: Bool = false
     ) -> Bool {
         guard reconcileRun else { return false }
         if current.sending {
@@ -167,7 +266,7 @@ extension ChatStore {
             && current.run?.sawReplaceInLinkEpoch != requestEpoch
         let emptyStatus = runAtRequest == nil && current.run?.hasDelta == false
         if current.run == runAtRequest || (sameRun && emptyStatus) || statusOnlyChange {
-            current.reconcileRun(activeRun)
+            current.reconcileRun(activeRun, inferredAbsence: inferredAbsence)
             return false
         }
         guard let live = current.run, current.run != runAtRequest, live.hasDelta else { return false }
@@ -201,5 +300,27 @@ extension ChatStore {
 
     func finishHistory(_ key: String, ticket: UUID) {
         if chats[key]?.historyRequest == ticket { chats[key]?.loading = false }
+    }
+
+    func abort(session key: String) async {
+        guard connectionState == .connected, !isProbing,
+            let run = chats[key]?.run, chats[key]?.stopping == false
+        else { return }
+        let version = connectionVersion
+        chats[key]?.stopping = true
+        defer { if connectionVersion == version { chats[key]?.stopping = false } }
+        do {
+            let result = try await gateway.abort(session: key, runID: run.id, sessionScoped: run.sessionAbortable)
+            guard connectionVersion == version else { return }
+            chats[key]?.abortError = nil
+            chats[key]?.abortErrorRunID = nil
+            if !result.aborted { scheduleRefresh(key, reconcileRun: true) }
+        } catch {
+            let matchesRun = chats[key]?.run.map { $0.id == run.id || $0.logicalID == run.id } == true
+            if connectionVersion == version, matchesRun {
+                chats[key]?.abortError = error.localizedDescription
+                chats[key]?.abortErrorRunID = run.id
+            }
+        }
     }
 }

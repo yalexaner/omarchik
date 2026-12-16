@@ -35,7 +35,11 @@ struct Chat {
     var run: StreamingReply?
     var finishedReplies: [PendingReply] = []
     var completedRunIDs: [String] = []
-    var nextOffset: Int?
+    var inferredEndedRuns: [InferredEndedRun] = []
+    var olderPage: HistoryPage?
+    var deltaCursor: String?
+    var forceReplaceWindow = false
+    var provisionalMessageIDs: Set<String> = []
     var historyRequest: UUID?
     var loading = false
     var sending = false
@@ -88,9 +92,9 @@ struct Chat {
         }
     }
 
-    mutating func reconcileRun(_ active: ChatHistory.ActiveRun?) {
+    mutating func reconcileRun(_ active: ChatHistory.ActiveRun?, inferredAbsence: Bool = false) {
         if let active {
-            if matchesCompletedRun(active.runId) {
+            if matchesCompletedRun(active.runId) || matchesInferredEndedRun(active.runId) {
                 if let current = run, current.id == active.runId || current.logicalID == active.runId {
                     run = nil
                 }
@@ -110,25 +114,127 @@ struct Chat {
             stream.sessionAbortable = active.sessionAbortable == true
             run = stream
         } else if let current = run {
-            markCompleted(id: current.id, logicalID: current.logicalID)
+            if inferredAbsence {
+                markInferredEnded(id: current.id, logicalID: current.logicalID, sequence: current.sequence)
+            } else {
+                markCompleted(id: current.id, logicalID: current.logicalID)
+            }
             run = nil
         }
     }
 
-    mutating func applyHistory(_ history: ChatHistory, finishedIDsAtRequest: Set<String> = []) {
-        let incoming = Self.visible(history.messages ?? [])
-        let overlap = incoming.first?.id.flatMap { first in messages.firstIndex { $0.id == first } }
-        if let index = overlap, history.windowReset != true {
-            messages = Array(messages.prefix(upTo: index)) + incoming
-            if index == 0 { nextOffset = Self.olderOffset(history) }
+    mutating func replaceTail(with page: [ChatMessage], from history: ChatHistory) {
+        let shouldReplace = forceReplaceWindow || history.windowReset == true
+        let overlap = shouldReplace ? nil : unambiguousOverlapIndex(for: page)
+        if let overlap {
+            let pageIDs = Set(page.compactMap(\.id))
+            let prefix = messages.prefix(upTo: overlap).filter { msg in
+                guard let id = msg.id else { return true }
+                return !(provisionalMessageIDs.contains(id) && pageIDs.contains(id))
+            }
+            messages = prefix + page
+            if overlap == 0 { olderPage = history.olderPage() }
         } else {
-            messages = incoming
-            nextOffset = Self.olderOffset(history)
+            messages = page
+            olderPage = history.olderPage()
         }
+        provisionalMessageIDs.removeAll()
+        forceReplaceWindow = false
+    }
+
+    private func unambiguousOverlapIndex(for page: [ChatMessage]) -> Int? {
+        guard let first = page.first, let firstID = first.id else { return nil }
+        let idMatches = messages.indices.filter { messages[$0].id == firstID }
+        if idMatches.count == 1 { return idMatches[0] }
+        guard idMatches.count > 1 else { return nil }
+        let exactMatches = idMatches.filter { messages[$0] == first }
+        return exactMatches.count == 1 ? exactMatches[0] : nil
+    }
+
+    mutating func prepend(_ history: ChatHistory, after request: HistoryPage) {
+        let older = Self.visible(history.messages ?? [])
+        var existing = messages
+        var toPrepend: [ChatMessage] = []
+        for message in older {
+            if let id = message.id {
+                let idMatches = existing.filter { $0.id == id }
+                if idMatches.count == 1, older.filter({ $0.id == id }).count == 1, idMatches[0] == message {
+                    continue
+                }
+                if idMatches.contains(message) { continue }
+            }
+            toPrepend.append(message)
+        }
+        existing.insert(contentsOf: toPrepend, at: 0)
+        messages = existing
+        let next = history.olderPage(after: request)
+        olderPage = next == request ? nil : next
+        reconcileFinishedReplies()
+    }
+
+    mutating func applyProvisionalTailTerminals(_ terminals: [ChatMessage]) {
+        let nonProvisionalIDs = Set(
+            messages.compactMap(\.id).filter { !$0.isEmpty && !provisionalMessageIDs.contains($0) }
+        )
+        applyDelta(terminals, consumeProvisional: false)
+        for msg in terminals where msg.isVisibleInTranscript {
+            if let id = msg.id, !id.isEmpty, !nonProvisionalIDs.contains(id) {
+                provisionalMessageIDs.insert(id)
+            }
+        }
+    }
+
+    mutating func applyDelta(_ rawDelta: [ChatMessage], consumeProvisional: Bool = true) {
+        let incoming = Dictionary(grouping: rawDelta) { $0.id }
+        if consumeProvisional, !provisionalMessageIDs.isEmpty {
+            let counts = Dictionary(grouping: messages.indices) { messages[$0].id }
+            let toDrop = Set(
+                provisionalMessageIDs.filter { id in
+                    incoming[id]?.count == 1 && counts[id]?.count == 1
+                })
+            if !toDrop.isEmpty {
+                messages.removeAll { msg in msg.id.map { toDrop.contains($0) } == true }
+                provisionalMessageIDs.subtract(toDrop)
+            }
+        }
+        let loaded = Dictionary(grouping: messages.indices) { messages[$0].id }
+        var toRemove: Set<Int> = []
+        for message in rawDelta {
+            if !message.isVisibleInTranscript {
+                if let id = message.id, !id.isEmpty, incoming[id]?.count == 1 {
+                    if let matches = loaded[id], matches.count == 1, let index = matches.first {
+                        toRemove.insert(index)
+                    }
+                }
+                continue
+            }
+            guard let id = message.id, !id.isEmpty, let matches = loaded[id] else {
+                messages.append(message)
+                continue
+            }
+            if matches.count == 1, incoming[id]?.count == 1, let index = matches.first {
+                messages[index] = message
+            } else if !matches.contains(where: { messages[$0] == message }) {
+                messages.append(message)
+            }
+        }
+        if !toRemove.isEmpty {
+            messages = messages.enumerated().compactMap { toRemove.contains($0.offset) ? nil : $0.element }
+        }
+    }
+
+    mutating func applyHistory(_ history: ChatHistory, finishedIDsAtRequest: Set<String> = []) {
+        let raw = history.messages ?? []
+        if history.kind == "delta", !forceReplaceWindow, history.windowReset != true {
+            applyDelta(raw)
+        } else {
+            replaceTail(with: Self.visible(raw), from: history)
+        }
+        deltaCursor = history.deltaCursor
         reconcileFinishedReplies(
             inFlightRunID: history.inFlightRun?.runId,
             markRefreshedIDs: finishedIDsAtRequest,
-            authoritativeAbsence: true
+            authoritativeAbsence: history.kind != "delta" || history.inFlightRun != nil
         )
     }
 
@@ -188,14 +294,24 @@ struct Chat {
         }
     }
 
-    static func olderOffset(_ history: ChatHistory) -> Int? {
-        guard history.hasMore == true else { return nil }
-        let offset = history.nextOffset ?? (history.messages ?? []).count
-        return offset > 0 ? offset : nil
-    }
-
     static func visible(_ messages: [ChatMessage]) -> [ChatMessage] {
         messages.filter(\.isVisibleInTranscript)
+    }
+}
+
+extension ChatHistory {
+    func olderPage(after request: HistoryPage = .tail) -> HistoryPage? {
+        if let olderCursor, !olderCursor.isEmpty { return .older(olderCursor) }
+        guard hasMore == true else { return nil }
+        let offset: Int
+        switch request {
+        case .tail: offset = 0
+        case .offset(let value): offset = value
+        case .older, .delta: return nil
+        }
+        if let nextOffset { return nextOffset > offset ? .offset(nextOffset) : nil }
+        let (fallback, overflow) = offset.addingReportingOverflow((messages ?? []).count)
+        return !overflow && fallback > offset ? .offset(fallback) : nil
     }
 }
 

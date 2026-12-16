@@ -256,12 +256,14 @@ struct ForegroundProbeAndGraceTests {
         let first = ProbeSocket()
         let second = ProbeSocket()
         let pool = Mutex([first, second])
+        let gate = LatchedGate()
         try await withProbeStore(
-            graceDuration: .milliseconds(120),
+            graceDuration: .seconds(5),
+            graceSleeper: { _ in try await gate.wait() },
             makeSocket: { _ in pool.withLock { $0.isEmpty ? ProbeSocket() : $0.removeFirst() } },
             onTeardown: {
-                first.close()
-                second.close()
+                gate.release()
+                for socket in [first, second] { socket.close() }
             },
             body: { store in
                 try await waitUntil { store.connectionState == .connecting }
@@ -277,6 +279,7 @@ struct ForegroundProbeAndGraceTests {
                 #expect(store.reconnectGraceActive == true)
                 #expect(store.connectionBannerState == .reconnecting)
 
+                gate.release()
                 try await waitUntil { !store.reconnectGraceActive }
                 #expect(store.connectionBannerState == .offline("Connecting"))
 
@@ -300,13 +303,18 @@ struct ForegroundProbeAndGraceTests {
         freshness: Duration = .seconds(2),
         timeout: Duration = .milliseconds(2_500),
         graceDuration: Duration = .seconds(3),
+        graceSleeper: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         makeSocket: @escaping @Sendable (URL) -> any WebSocketTransport,
         onTeardown: @escaping @MainActor () -> Void,
         body: @MainActor (ChatStore) async throws -> Void
     ) async throws {
         let suite = "omarchik.probe.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
+        let cacheRoot = FileManager.default.temporaryDirectory.appending(path: "omarchik-probe-\(UUID().uuidString)")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: cacheRoot)
+        }
         let endpoint = try GatewayEndpoint("wss://example.com")
         defaults.set(endpoint.url.absoluteString, forKey: "gateway.url")
         let credentials = TestCredentials()
@@ -314,12 +322,11 @@ struct ForegroundProbeAndGraceTests {
             Data("REDACTED_TEST_TOKEN".utf8), account: DeviceIdentity.tokenAccount(origin: endpoint.origin)
         )
         let client = GatewayClient(
-            credentials: credentials, probeFreshnessWindow: freshness,
-            probeTimeout: timeout, makeSocket: makeSocket
+            credentials: credentials, probeFreshnessWindow: freshness, probeTimeout: timeout, makeSocket: makeSocket
         )
         let store = ChatStore(
-            gateway: client, diagnostics: SilentDiagnostics(),
-            defaults: defaults, reconnectGraceDuration: graceDuration
+            gateway: client, diagnostics: SilentDiagnostics(), cache: OfflineChatCache(root: cacheRoot),
+            defaults: defaults, reconnectGraceDuration: graceDuration, graceSleeper: graceSleeper
         )
         let runner = Task { await store.start() }
         let teardown: @MainActor () async -> Void = {
@@ -365,7 +372,6 @@ struct ForegroundProbeAndGraceTests {
         while let obs = await updates.next() { if case .foregroundAlive = obs.update { return } }
         throw GatewayError.disconnected
     }
-
     private func withClient(
         _ client: GatewayClient, sockets: [ProbeSocket], body: () async throws -> Void
     ) async throws {
@@ -376,13 +382,11 @@ struct ForegroundProbeAndGraceTests {
                 socket.close()
             }
         }
-        do {
-            try await body()
-            await cleanup()
-        } catch {
+        do { try await body() } catch {
             await cleanup()
             throw error
         }
+        await cleanup()
     }
 
     @MainActor

@@ -218,4 +218,146 @@ struct ChatStoreLifecycleTests {
             try await harness.waitUntil { harness.store.chat("sA").run == nil }
         }
     }
+
+    @Test(.timeLimit(.minutes(1))) func savedTokenAuthRejectionBlocksColdRestore() async throws {
+        let suite = "omarchik.authblock.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let cacheRoot = FileManager.default.temporaryDirectory.appending(path: "omarchik-auth-\(UUID().uuidString)")
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defer { try? FileManager.default.removeItem(at: cacheRoot) }
+        let endpoint = try GatewayEndpoint("wss://example.com")
+        defaults.set(endpoint.url.absoluteString, forKey: "gateway.url")
+        let cache = OfflineChatCache(root: cacheRoot)
+        let ctx = try await cache.activate(endpoint, replacingCredentials: false)
+        await cache.storeSessions([ChatSession(key: "s1", title: "Cached")], in: ctx)
+
+        let credentials = TestCredentials()
+        let account = DeviceIdentity.tokenAccount(origin: endpoint.origin)
+        credentials.save(Data("REDACTED_TEST_TOKEN".utf8), account: account)
+        try await withStartedStore(credentials: credentials, cache: cache, defaults: defaults) { store1, socket in
+            try await waitUntil { store1.sessions.map(\.key) == ["s1"] }
+            socket.emit(#"{"type":"event","event":"connect.challenge","payload":{"nonce":"n1","ts":1}}"#)
+            let req = try await socket.nextRequest(method: "connect")
+            socket.replyError(id: req.id, code: "AUTH_REVOKED")
+            try await waitUntil { store1.needsSetup }
+            #expect(store1.sessions.isEmpty && store1.isCacheBlocked(for: endpoint))
+        }
+
+        // Cold restart with fresh cache actor must NOT restore cached sessions while origin is blocked.
+        let freshCache = OfflineChatCache(root: cacheRoot)
+        try await withStartedStore(credentials: credentials, cache: freshCache, defaults: defaults) { store2, socket in
+            socket.emit(#"{"type":"event","event":"connect.challenge","payload":{"nonce":"n2","ts":2}}"#)
+            _ = try await socket.nextRequest(method: "connect")
+            #expect(store2.cacheContext == nil && store2.sessions.isEmpty)
+        }
+    }
+
+    private func withStartedStore(
+        credentials: TestCredentials, cache: OfflineChatCache, defaults: UserDefaults,
+        body: (ChatStore, HarnessSocket) async throws -> Void
+    ) async throws {
+        let socket = HarnessSocket()
+        let client = GatewayClient(credentials: credentials) { _ in socket }
+        let store = ChatStore(gateway: client, diagnostics: SilentDiagnostics(), cache: cache, defaults: defaults)
+        let run = Task { await store.start() }
+        do {
+            try await body(store, socket)
+            run.cancel()
+            await run.value
+            await client.stop()
+            socket.close()
+        } catch {
+            run.cancel()
+            await run.value
+            await client.stop()
+            socket.close()
+            throw error
+        }
+    }
+
+    private func waitUntil(_ condition: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition() {
+            if ContinuousClock.now >= deadline { throw GatewayError.timedOut }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func deltaFinalAndAuxOnlyTerminalAndSerializedPagingWorkCleanly() async throws {
+        try await StoreHarness.withConnected { harness in
+            let openTask = Task { await harness.store.open("s1") }
+            let initReq = try await harness.nextRequest(method: "chat.history")
+            let msg0 = #"{"role":"assistant","id":"m0","content":[{"type":"text","text":"Start"}]}"#
+            harness.replyJSON(
+                id: initReq.id,
+                payload: #"{"messages":[\#(msg0)],"deltaCursor":"d1","olderCursor":"o1","hasMore":true}"#
+            )
+            await openTask.value
+
+            // 1) Delta has final for r-d, auxiliary tail omits it -> run still clears.
+            harness.emitChat(session: "s1", runId: "r-d", seq: 1, state: "delta", deltaText: "Done")
+            try await harness.waitUntil { harness.store.chat("s1").run?.id == "r-d" }
+            let refresh1 = Task { await harness.store.refreshChat("s1") }
+            let dReq1 = try await harness.nextRequest(method: "chat.history")
+            let fin =
+                #"{"role":"assistant","id":"m-fin","runId":"r-d","stopReason":"stop","#
+                + #""content":[{"type":"text","text":"Done"}]}"#
+            harness.replyJSON(id: dReq1.id, payload: #"{"kind":"delta","messages":[\#(fin)],"deltaCursor":"d2"}"#)
+            let tReq1 = try await harness.nextRequest(method: "chat.history")
+            harness.replyJSON(id: tReq1.id, payload: #"{"messages":[],"hasMore":false}"#)
+            await refresh1.value
+            #expect(harness.store.chat("s1").run == nil)
+
+            // 2) Racing live delta keeps run active with no synthetic pending; stable refresh preserves prose.
+            harness.emitChat(session: "s1", runId: "r-ab", seq: 1, state: "delta", deltaText: "Partial")
+            try await harness.waitUntil { harness.store.chat("s1").run?.id == "r-ab" }
+            let abRow =
+                #"{"role":"assistant","id":"m-ab","runId":"r-ab","stopReason":"aborted","#
+                + #""content":[{"type":"thinking","thinking":"hmm"}]}"#
+            let raceRefresh = Task { await harness.store.refreshChat("s1") }
+            let dRace = try await harness.nextRequest(method: "chat.history")
+            harness.replyJSON(id: dRace.id, payload: #"{"kind":"delta","messages":[],"deltaCursor":"d3"}"#)
+            let tRace = try await harness.nextRequest(method: "chat.history")
+            harness.emitChat(session: "s1", runId: "r-ab", seq: 2, state: "delta", deltaText: " prose")
+            try await harness.waitUntil { harness.store.chat("s1").run?.text == "Partial prose" }
+            harness.replyJSON(id: tRace.id, payload: #"{"messages":[\#(abRow)],"hasMore":false}"#)
+            let dReq2 = try await harness.nextRequest(method: "chat.history")
+            #expect(harness.store.chat("s1").run?.id == "r-ab")
+            #expect(harness.store.chat("s1").finishedReplies.isEmpty)
+            harness.replyJSON(id: dReq2.id, payload: #"{"kind":"delta","messages":[],"deltaCursor":"d4"}"#)
+            let tReq2 = try await harness.nextRequest(method: "chat.history")
+            harness.replyJSON(id: tReq2.id, payload: #"{"messages":[\#(abRow)],"hasMore":false}"#)
+            await raceRefresh.value
+            #expect(harness.store.chat("s1").run == nil)
+            #expect(harness.store.chat("s1").finishedReplies.first?.reply.text == "Partial prose")
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func pagingAndCoalescedRefreshNeverOverlapChatHistory() async throws {
+        try await StoreHarness.withConnected { harness in
+            let openTask = Task { await harness.store.open("s1") }
+            let initReq = try await harness.nextRequest(method: "chat.history")
+            let msg0 = #"{"role":"assistant","id":"m0","content":[{"type":"text","text":"Start"}]}"#
+            harness.replyJSON(
+                id: initReq.id,
+                payload: #"{"messages":[\#(msg0)],"deltaCursor":"d1","olderCursor":"o1","hasMore":true}"#
+            )
+            await openTask.value
+
+            let olderTask = Task { await harness.store.loadOlderMessages("s1") }
+            let olderReq = try await harness.nextRequest(method: "chat.history")
+            #expect(olderReq.cursor == "o1")
+            let countWhilePaging = harness.historyRequestCount
+            let refreshTask = Task { await harness.store.refreshChat("s1") }
+            try await harness.waitUntil { harness.store.pendingRefreshIntents["s1"]?.reconcileRun == true }
+            #expect(harness.historyRequestCount == countWhilePaging)
+            let oldMsg = #"{"role":"assistant","id":"m-old","content":[{"type":"text","text":"Old"}]}"#
+            harness.replyJSON(id: olderReq.id, payload: #"{"messages":[\#(oldMsg)],"hasMore":false}"#)
+            await olderTask.value
+            let followDelta = try await harness.nextRequest(method: "chat.history")
+            harness.replyJSON(id: followDelta.id, payload: #"{"kind":"delta","messages":[],"deltaCursor":"d4"}"#)
+            await refreshTask.value
+            #expect(harness.store.chat("s1").deltaCursor == "d4")
+        }
+    }
 }
