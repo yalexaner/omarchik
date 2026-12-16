@@ -22,35 +22,27 @@ struct ChatView: View {
 
     var body: some View {
         let chat = store.chat(session.key)
+        let timeline = ChatTimelineBuilder.build(
+            messages: chat.messages, activeRun: chat.run, finishedReplies: chat.finishedReplies
+        )
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 14) {
+                LazyVStack(alignment: .leading, spacing: 18) {
                     if chat.olderPage != nil {
                         Button("Load Earlier Messages") { Task { await store.loadOlderMessages(session.key) } }
                             .disabled(chat.loading)
                             .frame(maxWidth: .infinity)
                     }
-                    if chat.messages.isEmpty && chat.run == nil && chat.finishedReplies.isEmpty {
+                    if timeline.isEmpty {
                         emptyTranscript(chat)
                     }
-                    ForEach(TranscriptRow.rows(from: chat.messages)) { row in
-                        MessageRow(
-                            role: row.message.role, blocks: row.message.content,
-                            isConnected: store.connectionState == .connected,
-                            loadImage: { source, variant in
-                                guard let id = row.message.id else { throw GatewayError.invalidResponse }
-                                return try await store.image(
-                                    source, sessionKey: session.key, messageID: id, variant: variant
-                                )
-                            },
-                            onOpenImage: { presentedImage = $0 }
-                        )
+                    ForEach(timeline) { item in
+                        timelineRow(item)
                     }
-                    ForEach(chat.finishedReplies, id: \.reply.id) { pending in replyRow(pending.reply) }
-                    if let run = chat.run { replyRow(run) }
                     Color.clear.frame(height: 1).id(tail)
                 }
-                .padding()
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
             }
             .defaultScrollAnchor(.bottom, for: .initialOffset)
             .scrollDismissesKeyboard(.interactively)
@@ -60,6 +52,7 @@ struct ChatView: View {
             } action: { _, nearTail in
                 followTail = nearTail
             }
+            .onChange(of: timeline.last?.id) { _, _ in scrollToTail(proxy) }
             .onChange(of: chat.messages.last?.id) { _, _ in scrollToTail(proxy) }
             .onChange(of: chat.run) { _, _ in scrollToTail(proxy) }
             .onChange(of: chat.finishedReplies) { _, _ in scrollToTail(proxy) }
@@ -99,32 +92,27 @@ struct ChatView: View {
         }
     }
 
-    @ViewBuilder private func replyRow(_ reply: StreamingReply) -> some View {
-        if let message = reply.finalMessage, !message.content.isEmpty {
-            MessageRow(
-                role: message.role, blocks: message.content,
-                isConnected: store.connectionState == .connected,
-                loadImage: { source, variant in
-                    guard let id = message.id else { throw GatewayError.invalidResponse }
-                    return try await store.image(
-                        source, sessionKey: session.key, messageID: id, variant: variant
-                    )
-                },
-                onOpenImage: { presentedImage = $0 }
-            )
-        } else if !reply.text.isEmpty {
-            MessageRow(role: "assistant", blocks: [.text(reply.text)], onOpenImage: { presentedImage = $0 })
+    @ViewBuilder private func timelineRow(_ item: ChatTimelineItem) -> some View {
+        let connected = store.connectionState == .connected
+        let imageLoader: (String, String, GatewayImageVariant) async throws -> Data = { source, messageID, variant in
+            try await store.image(source, sessionKey: session.key, messageID: messageID, variant: variant)
         }
-        if !reply.isTerminal {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(reply.phase.replacingOccurrences(of: "_", with: " ").capitalized)
-                    .lineLimit(1)
-            }
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        } else if reply.endState == .aborted {
-            Text("Stopped").font(.caption).foregroundStyle(.secondary)
+        switch item {
+        case .user(_, let message):
+            UserMessageView(
+                message: message, isConnected: connected,
+                loadImage: imageLoader, onOpenImage: { presentedImage = $0 }
+            )
+        case .assistantTurn(let turn):
+            AssistantTurnView(
+                turn: turn, isConnected: connected,
+                loadImage: imageLoader, onOpenImage: { presentedImage = $0 }
+            )
+        case .standalone(_, let message):
+            StandaloneMessageView(
+                message: message, isConnected: connected,
+                loadImage: imageLoader, onOpenImage: { presentedImage = $0 }
+            )
         }
     }
 
@@ -318,23 +306,5 @@ struct ChatView: View {
 
     private func scrollToTail(_ proxy: ScrollViewProxy) {
         if followTail { proxy.scrollTo(tail, anchor: .bottom) }
-    }
-}
-
-private struct TranscriptRow: Identifiable {
-    enum RowIdentity: Hashable {
-        case message(String)
-        case position(Int)
-    }
-
-    let id: RowIdentity
-    let message: ChatMessage
-
-    static func rows(from messages: [ChatMessage]) -> [Self] {
-        var seenIDs: Set<String> = []
-        return messages.enumerated().map { index, message in
-            let stable = message.id.flatMap { seenIDs.insert($0).inserted ? RowIdentity.message($0) : nil }
-            return Self(id: stable ?? .position(index), message: message)
-        }
     }
 }
