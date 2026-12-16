@@ -2,7 +2,6 @@ import Foundation
 
 enum GatewayUpdate: Sendable {
     case connection(ConnectionState, GatewayPolicy)
-    case sequenceGap
     case chat(ChatEvent)
 }
 
@@ -27,7 +26,6 @@ actor GatewayClient {
         var lastFrame = ContinuousClock.now
         var challenged = false
         var ready = false
-        var lastSequence: Int?
     }
 
     private let credentials: any CredentialStore
@@ -169,7 +167,7 @@ actor GatewayClient {
         runner = Task { [weak self] in await self?.run(endpoint: endpoint, generation: generation) }
     }
 
-    private func stop() {
+    func stop() {
         generation = UUID()
         runner?.cancel()
         runner = nil
@@ -325,11 +323,6 @@ actor GatewayClient {
             return
         }
         guard header.type == .event else { return }
-        if let seq = header.seq, seq >= 0 {
-            let previous = link?.lastSequence ?? seq
-            if seq > previous, seq - previous > 1 { emit(.sequenceGap) }
-            link?.lastSequence = max(seq, previous)
-        }
         if header.event == "chat", let chat = try? decoder.decode(EventPayload<ChatEvent>.self, from: data).payload {
             diagnostics.record(.chat(chat.state, sequence: chat.seq, bytes: data.count))
             emit(.chat(chat))

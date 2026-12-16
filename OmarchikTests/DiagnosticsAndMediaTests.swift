@@ -71,14 +71,43 @@ struct DiagnosticsAndMediaTests {
         chat.reconcileRun(snapshot)
         #expect(chat.run?.text == "Restored")
         #expect(chat.run?.sessionAbortable == true)
-        let skipped = try event(#"{"state":"delta","seq":6,"deltaText":"lost context"}"#)
-        chat.run?.apply(skipped, missingDeltas: true)
-        #expect(chat.run?.text == "Restored")
-        #expect(chat.run?.needsSnapshot == true)
-        let recovered = try event(#"{"state":"delta","seq":7,"deltaText":"Complete","replace":true}"#)
-        chat.run?.apply(recovered)
+        let jumped = try event(#"{"state":"delta","seq":6,"deltaText":" continued"}"#)
+        chat.run?.apply(jumped, linkEpoch: 1)
+        #expect(chat.run?.text == "Restored continued")
+        let furtherJump = try event(#"{"state":"delta","seq":35,"deltaText":" more"}"#)
+        chat.run?.apply(furtherJump, linkEpoch: 1)
+        #expect(chat.run?.text == "Restored continued more")
+        let recovered = try event(#"{"state":"delta","seq":84,"deltaText":"Complete","replace":true}"#)
+        chat.run?.apply(recovered, linkEpoch: 1)
         #expect(chat.run?.text == "Complete")
-        #expect(chat.run?.needsSnapshot == false)
+        #expect(chat.run?.sawReplaceInLinkEpoch == 1)
+    }
+
+    @Test func deltaPrefersDeltaTextAndSnapshotsNonTextActivityBlocks() throws {
+        var stream = StreamingReply(id: "fixture-run")
+        let first = try event(
+            """
+            {"state":"delta","seq":1,"deltaText":"Hello",
+             "message":{"role":"assistant","content":[
+               {"type":"thinking","thinking":"plan A"},
+               {"type":"text","text":"Should not be concatenated"}
+             ]}}
+            """
+        )
+        let second = try event(
+            """
+            {"state":"delta","seq":4,"deltaText":" world",
+             "message":{"role":"assistant","content":[
+               {"type":"toolCall","name":"search"}
+             ]}}
+            """
+        )
+        stream.apply(first, linkEpoch: 1)
+        #expect(stream.text == "Hello")
+        #expect(stream.activityBlocks == [.thinking("plan A")])
+        stream.apply(second, linkEpoch: 1)
+        #expect(stream.text == "Hello world")
+        #expect(stream.activityBlocks == [.tool("search")])
     }
 
     @Test func statusOnlyEventsStayDistinctFromEmptyReplacementDeltas() throws {
