@@ -89,8 +89,36 @@ jobs:
       - name: Format check
         run: just format-check
 
+      - name: Boot simulator
+        run: |
+          set -euo pipefail
+          dest="$(just --evaluate destination)"
+          udid="${dest#*id=}"
+          echo "SIM_DESTINATION=$dest" >> "$GITHUB_ENV"
+          echo "Booting simulator $udid ($dest)"
+          xcrun simctl bootstatus "$udid" -b
+
       - name: Build
-        run: just build
+        run: just destination="$SIM_DESTINATION" build
 
       - name: Test
-        run: just test
+        run: |
+          set -euo pipefail
+          result_bundle="$RUNNER_TEMP/TestResults.xcresult"
+          rm -rf "$result_bundle"
+          set +e
+          xcodebuild test \
+            -scheme Omarchik \
+            -derivedDataPath DerivedData \
+            -destination "$SIM_DESTINATION" \
+            -parallel-testing-enabled NO \
+            -resultBundlePath "$result_bundle" \
+            CODE_SIGNING_ALLOWED=NO
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] && [ -d "$result_bundle" ]; then
+            echo "::group::xcresult test diagnostics"
+            xcrun xcresulttool get test-results tests --path "$result_bundle" || true
+            echo "::endgroup::"
+          fi
+          exit "$status"
