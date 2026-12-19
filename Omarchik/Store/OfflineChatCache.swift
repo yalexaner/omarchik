@@ -31,21 +31,34 @@ actor OfflineChatCache {
         fileprivate let generation = UUID()
     }
 
-    private struct Entry {
-        let url: URL
-        let size: Int
+    private struct ExclusionStamp: Equatable {
+        let inode: UInt64
         let modified: Date
+        let size: UInt64
+        let permissions: UInt16
+
+        init?(_ url: URL) {
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                attributes[.type] as? FileAttributeType == .typeRegular,
+                let inode = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value,
+                let modified = attributes[.modificationDate] as? Date,
+                let size = (attributes[.size] as? NSNumber)?.uint64Value,
+                let permissions = (attributes[.posixPermissions] as? NSNumber)?.uint16Value
+            else { return nil }
+            (self.inode, self.modified, self.size, self.permissions) = (inode, modified, size, permissions)
+        }
     }
 
     private let root: URL
     private var active: Context?
     private var excludedKeys: Set<String> = []
     private var pendingExcludedByFolder: [URL: Set<String>] = [:]
+    private var excludedStamp: ExclusionStamp?
     private var excludedLoadFailed = false
     private var needsExcludedSweep = false
     private let documentLimit: Int
     private let thumbnailLimit: Int
-    private let totalLimit: Int
+    private var budget: OfflineCacheFileBudget
     private static let excludedFileName = "excluded-sessions.json"
 
     init(
@@ -57,7 +70,7 @@ actor OfflineChatCache {
         self.root = root
         self.documentLimit = documentLimit
         self.thumbnailLimit = thumbnailLimit
-        self.totalLimit = totalLimit
+        self.budget = OfflineCacheFileBudget(root: root, limit: totalLimit, excludedName: Self.excludedFileName)
     }
 
     func activate(_ endpoint: GatewayEndpoint, replacingCredentials: Bool) throws -> Context {
@@ -69,9 +82,9 @@ actor OfflineChatCache {
         }
         let context = Context(folder: folder)
         active = context
+        excludedStamp = nil
+        needsExcludedSweep = true
         reloadExcludedKeys(in: context)
-        needsExcludedSweep = !excludedKeys.isEmpty
-        if needsExcludedSweep { sweepExcludedFiles(in: context) }
         return context
     }
 
@@ -82,6 +95,8 @@ actor OfflineChatCache {
         } catch CocoaError.fileNoSuchFile {}
         pendingExcludedByFolder = pendingExcludedByFolder.filter { !$0.key.path.hasPrefix(origin.path) }
         active = nil
+        budget.invalidate()
+        excludedStamp = nil
         excludedKeys.removeAll()
         excludedLoadFailed = false
         needsExcludedSweep = false
@@ -97,9 +112,12 @@ actor OfflineChatCache {
 
     func storeSessions(_ sessions: [ChatSession], in context: Context) {
         guard active == context else { return }
-        reloadExcludedKeys(in: context)
         let privateKeys = sessions.filter { $0.incognito == true || !Self.isCacheable($0.key) }.map(\.key)
-        if !privateKeys.isEmpty { markIncognito(privateKeys, in: context) }
+        if privateKeys.isEmpty {
+            reloadExcludedKeys(in: context)
+        } else {
+            markIncognito(privateKeys, in: context)
+        }
         guard !excludedLoadFailed else { return }
         let eligible = sessions.filter { $0.incognito != true && isAllowed($0.key) }
         write(eligible, to: context.folder.appending(path: "sessions.json"), in: context)
@@ -113,12 +131,12 @@ actor OfflineChatCache {
         guard active == context, !keys.isEmpty else { return }
         for key in keys {
             let digest = Self.digest(key)
-            excludedKeys.insert(digest)
-            pendingExcludedByFolder[context.folder, default: []].insert(digest)
+            if excludedKeys.insert(digest).inserted {
+                pendingExcludedByFolder[context.folder, default: []].insert(digest)
+                needsExcludedSweep = true
+            }
         }
         reloadExcludedKeys(in: context)
-        needsExcludedSweep = true
-        sweepExcludedFiles(in: context)
     }
 
     func transcript(for key: String, in context: Context) -> CachedTranscript? {
@@ -185,7 +203,14 @@ actor OfflineChatCache {
 
     private func reloadExcludedKeys(in context: Context) {
         let url = excludedURL(in: context)
-        if let pending = pendingExcludedByFolder[context.folder] {
+        let stamp = ExclusionStamp(url)
+        let pendingKeys = pendingExcludedByFolder[context.folder]
+        if let stamp, stamp == excludedStamp, !excludedLoadFailed, pendingKeys == nil {
+            if needsExcludedSweep { sweepExcludedFiles(in: context) }
+            return
+        }
+        excludedStamp = nil
+        if let pending = pendingKeys {
             excludedKeys.formUnion(pending)
         }
         do {
@@ -198,6 +223,7 @@ actor OfflineChatCache {
                 persistExcludedKeys(in: context)
             } else {
                 pendingExcludedByFolder.removeValue(forKey: context.folder)
+                excludedStamp = stamp
             }
         } catch CocoaError.fileReadNoSuchFile {
             excludedLoadFailed = false
@@ -216,7 +242,9 @@ actor OfflineChatCache {
         }
         do {
             try FileManager.default.createDirectory(at: context.folder, withIntermediateDirectories: true)
-            try data.write(to: excludedURL(in: context), options: [.atomic, .completeFileProtection])
+            let url = excludedURL(in: context)
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            excludedStamp = ExclusionStamp(url)
             pendingExcludedByFolder.removeValue(forKey: context.folder)
         } catch {
             excludedLoadFailed = true
@@ -249,6 +277,7 @@ actor OfflineChatCache {
             needsExcludedSweep = false
             return
         }
+        budget.invalidate()
         var allClean = sweepSessionsFile(in: context)
         do {
             let items = try FileManager.default.contentsOfDirectory(
@@ -327,39 +356,15 @@ actor OfflineChatCache {
         guard active == context else { return }
         guard data.count <= limit else {
             try? FileManager.default.removeItem(at: url)
+            budget.invalidate()
             return
         }
         do {
             try FileManager.default.createDirectory(at: context.folder, withIntermediateDirectories: true)
             try data.write(to: url, options: [.atomic, .completeFileProtection])
-            trim()
+            budget.didWrite(url, size: data.count)
         } catch {
             // The chat remains available from the active connection when the cache is unwritable.
-        }
-    }
-
-    private func trim() {
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]
-        guard
-            let files = FileManager.default.enumerator(
-                at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
-            )
-        else { return }
-        let entries = files.compactMap { item -> Entry? in
-            guard let url = item as? URL, url.lastPathComponent != Self.excludedFileName,
-                let values = try? url.resourceValues(forKeys: keys),
-                values.isRegularFile == true, let size = values.fileSize
-            else { return nil }
-            return Entry(url: url, size: size, modified: values.contentModificationDate ?? .distantPast)
-        }
-        var used = entries.reduce(0) { $0 + $1.size }
-        guard used > totalLimit else { return }
-        for file in entries.sorted(by: { $0.modified < $1.modified }) {
-            do {
-                try FileManager.default.removeItem(at: file.url)
-                used -= file.size
-            } catch {}
-            if used <= totalLimit { break }
         }
     }
 

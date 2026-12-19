@@ -21,13 +21,6 @@ struct RefreshTask {
     let task: Task<Void, Never>
 }
 
-struct PendingReply: Equatable {
-    var reply: StreamingReply
-    var anchorMessageID: String?
-    var refreshedAfterTerminal = false
-    var successorRunIDs: [String] = []
-}
-
 struct Chat {
     static let maxCompletedRunIDs = 32
     static let maxFinishedReplies = 8
@@ -83,17 +76,14 @@ struct Chat {
     }
 
     mutating func recordSuccessorRun(_ runID: String) {
-        for index in finishedReplies.indices where !finishedReplies[index].successorRunIDs.contains(runID) {
-            finishedReplies[index].successorRunIDs.append(runID)
+        for index in finishedReplies.indices {
+            finishedReplies[index].recordSuccessor(runID)
         }
     }
 
     mutating func recordSuccessorAlias(_ confirmedID: String, for runID: String) {
         for index in finishedReplies.indices {
-            let successors = finishedReplies[index].successorRunIDs
-            if successors.contains(runID), !successors.contains(confirmedID) {
-                finishedReplies[index].successorRunIDs.append(confirmedID)
-            }
+            finishedReplies[index].recordSuccessor(confirmedID, aliasOf: runID)
         }
     }
 
@@ -101,7 +91,10 @@ struct Chat {
         if stream.endState == .error, stream.finalMessage == nil, stream.text.isEmpty {
             return
         }
-        finishedReplies.append(PendingReply(reply: stream, anchorMessageID: messages.last?.id))
+        let priorTime = messages.reversed().lazy.compactMap(PendingReply.historyTime(of:)).first
+        finishedReplies.append(
+            PendingReply(reply: stream, anchorMessageID: messages.last?.id, priorHistoryTime: priorTime)
+        )
         reconcileFinishedReplies()
         if finishedReplies.count > Self.maxFinishedReplies {
             finishedReplies.removeFirst(finishedReplies.count - Self.maxFinishedReplies)
@@ -140,6 +133,7 @@ struct Chat {
     }
 
     mutating func replaceTail(with page: [ChatMessage], from history: ChatHistory) {
+        let previous = finishedReplies.isEmpty ? [] : messages
         let shouldReplace = forceReplaceWindow || history.windowReset == true
         let overlap = shouldReplace ? nil : unambiguousOverlapIndex(for: page)
         if let overlap {
@@ -153,6 +147,9 @@ struct Chat {
         } else {
             messages = page
             olderPage = history.olderPage()
+        }
+        for index in finishedReplies.indices {
+            finishedReplies[index].retainPriorBoundary(in: messages, replacing: previous)
         }
         provisionalMessageIDs.removeAll()
         forceReplaceWindow = false
@@ -362,6 +359,7 @@ struct StreamingReply: Equatable {
             if event.replace == true {
                 text = delta
                 sawReplaceInLinkEpoch = linkEpoch
+                activityBlocks.removeAll()
             } else {
                 text += delta
             }

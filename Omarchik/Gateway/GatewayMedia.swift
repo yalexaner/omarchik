@@ -57,23 +57,7 @@ enum GatewayMedia {
         )
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
         request.setValue("Bearer \(deviceToken)", forHTTPHeaderField: "Authorization")
-        let config = URLSessionConfiguration.ephemeral
-        config.httpShouldSetCookies = false
-        config.urlCredentialStorage = nil
-        config.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: config)
-        defer { session.invalidateAndCancel() }
-        let (bytes, response) = try await session.bytes(for: request, delegate: NoGatewayRedirects())
-        let limit = variant.byteLimit
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-            http.mimeType?.hasPrefix("image/") == true, http.expectedContentLength <= limit
-        else { throw GatewayError.invalidResponse }
-        var data = Data()
-        for try await byte in bytes {
-            guard data.count < limit else { throw GatewayError.frameTooLarge }
-            data.append(byte)
-        }
-        return data
+        return try await GatewayMediaDownloader.shared.download(request, limit: variant.byteLimit)
     }
 }
 

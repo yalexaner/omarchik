@@ -117,8 +117,8 @@ struct ChatTimelineBuildState {
             pendingAnchor: pending.anchorMessageID
         )
         let allLaterRunIDs = laterRunIDs.union(pending.successorRunIDs)
-        let insertionIndex = pendingInsertionIndex(
-            anchorMessageID: pending.anchorMessageID, candidates: candidates, laterRunIDs: allLaterRunIDs
+        let insertionIndex = Self.pendingInsertionIndex(
+            in: entries, pending: pending, candidates: candidates, laterRunIDs: allLaterRunIDs
         )
         entries.insert(.turn(overlay), at: insertionIndex)
     }
@@ -229,49 +229,6 @@ struct ChatTimelineBuildState {
             }
         }
         return nil
-    }
-
-    private func pendingInsertionIndex(
-        anchorMessageID: String?, candidates: Set<String>, laterRunIDs: Set<String>
-    ) -> Int {
-        if let anchorID = anchorMessageID, !anchorID.isEmpty {
-            if let anchorIdx = entries.lastIndex(where: { Self.entryContainsMessageID($0, id: anchorID) }) {
-                var insertAt = anchorIdx + 1
-                while insertAt < entries.count {
-                    guard case .turn(let draft) = entries[insertAt], draft.pendingAnchor == anchorID else { break }
-                    insertAt += 1
-                }
-                return insertAt
-            }
-        }
-        let expectedKeys = Set(candidates.map { "\($0):user" })
-        if let userIdx = entries.lastIndex(where: { entry in
-            if case .user(let msg) = entry, let key = msg.idempotencyKey { return expectedKeys.contains(key) }
-            return false
-        }) {
-            return userIdx + 1
-        }
-        let laterUserKeys = Set(laterRunIDs.map { "\($0):user" })
-        if let laterIdx = entries.firstIndex(where: { entry in
-            switch entry {
-            case .user(let msg):
-                return msg.idempotencyKey.map { laterUserKeys.contains($0) } == true
-            case .turn(let draft):
-                return draft.runId.map { laterRunIDs.contains($0) } == true
-            case .standalone:
-                return false
-            }
-        }) {
-            return laterIdx
-        }
-        return entries.count
-    }
-
-    private static func entryContainsMessageID(_ entry: Entry, id: String) -> Bool {
-        switch entry {
-        case .user(let msg), .standalone(let msg): msg.id == id
-        case .turn(let draft): draft.rows.contains { $0.id == id }
-        }
     }
 
     private static func closesLegacyTurn(_ message: ChatMessage) -> Bool {
