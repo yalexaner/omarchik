@@ -31,18 +31,22 @@ struct GatewayTests {
             ConnectChallenge.self, from: Data(#"{"nonce":"fixture-nonce","ts":123456789}"#.utf8))
         let key = Curve25519.Signing.PrivateKey()
         let credentials: [AuthToken] = [.bootstrap("REDACTED_TEST_TOKEN"), .device("REDACTED_DEVICE_TOKEN")]
+        let scopes = ["operator.read", "operator.write", "operator.admin"]
         for token in credentials {
             let frame = try DeviceIdentity.connect(challenge: challenge, token: token, key: key, version: "1.0")
             let expected = [
-                "v3", frame.device.id, "openclaw-ios", "ui", "operator", "operator.read,operator.write",
+                "v3", frame.device.id, "openclaw-ios", "ui", "operator", scopes.joined(separator: ","),
                 "123456789", token.value, "fixture-nonce", "ios", ""
             ].joined(separator: "|")
             let signature = try #require(decodeBase64URL(frame.device.signature))
             #expect(key.publicKey.isValidSignature(signature, for: Data(expected.utf8)))
             #expect(frame.device.id.count == 64)
             #expect(decodeBase64URL(frame.device.publicKey) == key.publicKey.rawRepresentation)
-            let auth = try #require(
-                JSONSerialization.jsonObject(with: JSONEncoder().encode(token)) as? [String: String])
+            let request = try GatewayRequest.encode(id: "fixture-connect", method: .connect, params: frame)
+            let wire = try #require(JSONSerialization.jsonObject(with: request) as? [String: Any])
+            let params = try #require(wire["params"] as? [String: Any])
+            #expect(params["scopes"] as? [String] == scopes)
+            let auth = try #require(params["auth"] as? [String: String])
             #expect(auth.count == 1)
             switch token {
             case .bootstrap: #expect(auth["token"] == token.value)
