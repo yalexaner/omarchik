@@ -5,7 +5,12 @@ DerivedData/
 xcuserdata/
 *.xcscmblueprint
 *.xccheckout
-*.xcodeproj/project.xcworkspace/
+*.xcodeproj/project.xcworkspace/*
+!Omarchik.xcodeproj/project.xcworkspace/xcshareddata/
+Omarchik.xcodeproj/project.xcworkspace/xcshareddata/*
+!Omarchik.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
+Omarchik.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/*
+!Omarchik.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
 *.xcresult/
 *.moved-aside
 
