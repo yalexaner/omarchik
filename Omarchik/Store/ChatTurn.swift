@@ -17,12 +17,12 @@ enum TurnStep: Identifiable, Equatable, Sendable {
     case thinking(id: String, text: String)
     case narration(id: String, text: String)
     case tool(id: String, kind: ToolBlockKind, callID: String?, name: String, detail: String?)
-    case image(id: String, messageID: String?, block: ChatBlock)
+    case images(id: String, messageID: String?, blocks: [ChatBlock])
 
     var id: String {
         switch self {
         case .thinking(let id, _), .narration(let id, _),
-            .tool(let id, _, _, _, _), .image(let id, _, _):
+            .tool(let id, _, _, _, _), .images(let id, _, _):
             id
         }
     }

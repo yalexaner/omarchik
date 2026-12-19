@@ -35,12 +35,15 @@ struct MediaAndViewerTests {
         let scroll = ChatImageScrollView()
         #expect(scroll.minimumZoomScale == 1)
         #expect(scroll.maximumZoomScale == 5)
+        #expect(!scroll.panGestureRecognizer.isEnabled)
         #expect(scroll.viewForZooming(in: scroll) != nil)
 
         scroll.frame = CGRect(x: 0, y: 0, width: 320, height: 640)
         scroll.layoutSubviews()
         #expect(scroll.contentSize == CGSize(width: 320, height: 640))
         scroll.zoomScale = 3
+        scroll.scrollViewDidZoom(scroll)
+        #expect(scroll.panGestureRecognizer.isEnabled)
         scroll.frame = CGRect(x: 0, y: 0, width: 640, height: 320)
         scroll.layoutSubviews()
         #expect(scroll.zoomScale == 1)

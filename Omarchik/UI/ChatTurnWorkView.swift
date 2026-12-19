@@ -4,7 +4,7 @@ struct TurnWorkTrailView: View {
     let steps: [TurnStep]
     let liveActivity: [ChatBlock]
     let isConnected: Bool
-    let loadImage: ((String, String, GatewayImageVariant) async throws -> Data)?
+    let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
 
     private var visibleLiveActivity: [ChatBlock] {
@@ -50,7 +50,7 @@ struct TurnWorkTrailView: View {
 private struct TurnStepRow: View {
     let step: TurnStep
     let isConnected: Bool
-    let loadImage: ((String, String, GatewayImageVariant) async throws -> Data)?
+    let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
 
     var body: some View {
@@ -66,10 +66,10 @@ private struct TurnStepRow: View {
                 .foregroundStyle(.secondary)
         case .tool(_, let kind, _, let name, let detail):
             ExpandableToolRow(kind: kind, name: name, detail: detail)
-        case .image(_, let messageID, let block):
-            ChatImageBlockView(
-                block: block, messageID: messageID, isConnected: isConnected,
-                loadImage: loadImage, onOpenImage: onOpenImage
+        case .images(_, let messageID, let blocks):
+            ChatImageStripView(
+                images: ChatMessageParts(blocks, messageID: messageID).images,
+                isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
             )
         }
     }

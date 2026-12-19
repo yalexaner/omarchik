@@ -255,7 +255,7 @@ struct ChatTurnTests {
         }
         #expect(
             imgTurn.workSteps.contains {
-                if case .image(_, "tr-img", .remoteImage("media://inbound/chart.png")) = $0 { return true }
+                if case .images(_, "tr-img", [.remoteImage("media://inbound/chart.png")]) = $0 { return true }
                 return false
             })
         #expect(imgTurn.summaryLabel == "1 step")

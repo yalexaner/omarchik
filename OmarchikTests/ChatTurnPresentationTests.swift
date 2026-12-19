@@ -75,26 +75,26 @@ struct ChatTurnPresentationTests {
     }
 
     @Test func historicalImageIdentityTracksMessageIDAcrossTransitionsAndReconnect() {
-        let nilID = HistoricalImage.Identity(messageID: nil, source: "media://inbound/a.png")
-        let overlayID = HistoricalImage.Identity(messageID: "E", source: "media://inbound/a.png")
-        let historyID = HistoricalImage.Identity(messageID: "H", source: "media://inbound/a.png")
+        let nilID = ChatImageAttachment(id: 0, content: .remote(source: "media://inbound/a.png", messageID: nil))
+        let overlayID = ChatImageAttachment(id: 0, content: .remote(source: "media://inbound/a.png", messageID: "E"))
+        let historyID = ChatImageAttachment(id: 0, content: .remote(source: "media://inbound/a.png", messageID: "H"))
 
         // Transitioning nil -> H or E -> H with the same source changes both Identity and LoadKey.
         #expect(nilID != historyID)
         #expect(overlayID != historyID)
         #expect(
-            HistoricalImage.LoadKey(identity: nilID, isConnected: true, attempt: 0)
-                != HistoricalImage.LoadKey(identity: historyID, isConnected: true, attempt: 0)
+            ChatImageTile.LoadKey(attachment: nilID, isConnected: true, attempt: 0)
+                != ChatImageTile.LoadKey(attachment: historyID, isConnected: true, attempt: 0)
         )
         #expect(
-            HistoricalImage.LoadKey(identity: overlayID, isConnected: true, attempt: 0)
-                != HistoricalImage.LoadKey(identity: historyID, isConnected: true, attempt: 0)
+            ChatImageTile.LoadKey(attachment: overlayID, isConnected: true, attempt: 0)
+                != ChatImageTile.LoadKey(attachment: historyID, isConnected: true, attempt: 0)
         )
 
         // Reconnect for the same record keeps Identity equal while updating LoadKey.
-        let offlineKey = HistoricalImage.LoadKey(identity: historyID, isConnected: false, attempt: 0)
-        let onlineKey = HistoricalImage.LoadKey(identity: historyID, isConnected: true, attempt: 0)
-        #expect(offlineKey.identity == onlineKey.identity)
+        let offlineKey = ChatImageTile.LoadKey(attachment: historyID, isConnected: false, attempt: 0)
+        let onlineKey = ChatImageTile.LoadKey(attachment: historyID, isConnected: true, attempt: 0)
+        #expect(offlineKey.attachment == onlineKey.attachment)
         #expect(offlineKey != onlineKey)
     }
 }

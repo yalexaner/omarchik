@@ -1,0 +1,54 @@
+import Foundation
+
+extension ChatTimelineBuildState {
+    static func collectSteps(id: String, from draft: TurnDraft, finalIndex: Int?) -> [TurnStep] {
+        var steps: [TurnStep] = []
+        func stepID() -> String { "\(id)-step-\(steps.count + 1)" }
+
+        func appendNarration(_ text: String) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { steps.append(.narration(id: stepID(), text: trimmed)) }
+        }
+
+        func append(
+            _ blocks: [ChatBlock], includeNonFinalContent: Bool, images: [ChatBlock] = [], messageID: String? = nil
+        ) {
+            var pendingImages = images
+            var deferredNarration: [String] = []
+            for block in blocks {
+                switch block {
+                case .thinking(let text):
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { steps.append(.thinking(id: stepID(), text: trimmed)) }
+                case .text(let text) where includeNonFinalContent:
+                    if pendingImages.isEmpty { appendNarration(text) } else { deferredNarration.append(text) }
+                case .tool(let kind, let callID, let name, let detail):
+                    steps.append(.tool(id: stepID(), kind: kind, callID: callID, name: name, detail: detail))
+                case .image, .remoteImage, .unavailableImage:
+                    guard !pendingImages.isEmpty else { continue }
+                    steps.append(.images(id: stepID(), messageID: messageID, blocks: pendingImages))
+                    pendingImages.removeAll()
+                    for text in deferredNarration { appendNarration(text) }
+                default: break
+                }
+            }
+        }
+
+        for (index, row) in draft.rows.enumerated() {
+            let isWork = index != finalIndex
+            append(
+                row.content, includeNonFinalContent: isWork,
+                images: isWork ? row.visibleImageBlocks : [], messageID: row.id
+            )
+        }
+        if let overlayFinal = draft.overlayFinal {
+            let filtered = ChatTimelineBuilder.unmatchedOverlayBlocks(from: overlayFinal.content, excluding: steps)
+            append(filtered, includeNonFinalContent: false)
+        }
+        if let live = draft.liveState, !live.isActive, !live.activityBlocks.isEmpty {
+            let missing = ChatTimelineBuilder.unmatchedLiveActivity(from: live.activityBlocks, excluding: steps)
+            append(missing, includeNonFinalContent: false)
+        }
+        return steps
+    }
+}

@@ -64,7 +64,7 @@ struct ChatView: View {
 
     @ViewBuilder private func timelineRow(_ item: ChatTimelineItem) -> some View {
         let connected = store.connectionState == .connected
-        let imageLoader: (String, String, GatewayImageVariant) async throws -> Data = { source, messageID, variant in
+        let imageLoader: ChatImageFetch = { source, messageID, variant in
             try await store.image(source, sessionKey: session.key, messageID: messageID, variant: variant)
         }
         switch item {
