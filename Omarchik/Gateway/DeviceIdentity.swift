@@ -85,7 +85,7 @@ enum DeviceIdentity {
         let publicKey = key.publicKey.rawRepresentation
         let client = ConnectParameters.Client(version: version)
         let deviceID = SHA256.hash(data: publicKey).map { String(format: "%02x", $0) }.joined()
-        let scopes = ["operator.read", "operator.write"]
+        let scopes = ["operator.read", "operator.write", "operator.admin"]
         let role = "operator"
         let signed = signingPayload(
             deviceID: deviceID, client: client, scopes: scopes, challenge: challenge, token: token.value

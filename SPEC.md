@@ -84,12 +84,12 @@ Verified against upstream `openclaw/openclaw@v2026.12.4` (`DeviceIdentity.swift`
   - `device.signature`: unpadded **base64url** of the raw 64-byte Ed25519 signature over the UTF-8 bytes of the canonical payload string.
 - **Canonical signing payload (`v3`):**
   - `v3|<deviceId>|<clientId>|<clientMode>|<role>|<scopes>|<signedAtMs>|<token>|<nonce>|ios|`
-  - `scopes`: comma-separated (`"operator.read,operator.write"`).
+  - `scopes`: comma-separated (`"operator.read,operator.write,operator.admin"`).
   - `signedAtMs`: integer milliseconds taken from `connect.challenge` `ts` (avoids client clock-skew rejections).
   - `token`: exact active auth secret (`""` if none). **Invariant:** send **exactly one** auth field per `connect` frame — `auth.token` during initial pairing with the Gateway shared token, or `auth.deviceToken` on paired reconnects — and embed that exact same value in the signed payload, or the Gateway rejects with `device signature invalid`.
 - **Client metadata (closed schema enums):**
   - `client.id`: `"openclaw-ios"`, `client.mode`: `"ui"`, `client.platform`: `"ios"`, `client.version`: app `MARKETING_VERSION`.
-  - `role`: `"operator"`, `scopes`: `["operator.read", "operator.write"]`.
+  - `role`: `"operator"`, `scopes`: `["operator.read", "operator.write", "operator.admin"]`. The admin scope grants the paired device expanded Gateway authority and lets OpenClaw treat Omarchik turns as owner-authored for Dreaming. Re-approve the device pairing after installing v1.2.
 - **`device` object in `connect.params`:**
   - `{ "id": deviceId, "publicKey": base64url(pub32), "signature": base64url(sig64), "signedAt": signedAtMs, "nonce": nonce }`.
 - **Handshake flow:**
