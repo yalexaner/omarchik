@@ -32,6 +32,16 @@ struct ChatComposerPresentationTests {
         #expect(offline.canStop() == false)
     }
 
+    @Test func whitespaceDraftStaysMountedButOnlyAnAttachmentMakesItSendable() {
+        let offline = ChatComposerPresentation(connectionState: .disconnected, text: " \t\n")
+        #expect(offline.shouldShowComposer)
+        #expect(!offline.canSend())
+        let whitespace = ChatComposerPresentation(connectionState: .connected, text: " \t\n")
+        #expect(!whitespace.canSend())
+        let imageOnly = ChatComposerPresentation(connectionState: .connected, imageCount: 1)
+        #expect(imageOnly.canSend())
+    }
+
     @Test func statusPillKeepsLabelsCompactAndConsistent() {
         #expect(ConnectionStatusPill.displayText(for: .hidden) == nil)
         #expect(ConnectionStatusPill.displayText(for: .reconnecting) == "Reconnecting…")

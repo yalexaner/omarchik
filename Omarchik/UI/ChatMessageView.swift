@@ -95,52 +95,57 @@ struct AssistantTurnView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            if let live = turn.liveState, live.isActive {
-                let visibleActivity = AssistantTurnPresentation.visibleLiveActivity(in: live)
-                liveActivityHeader(live)
-                if liveExpanded, AssistantTurnPresentation.canExpandLive(turn, live: live) {
-                    TurnWorkTrailView(
-                        steps: turn.workSteps, liveActivity: visibleActivity,
-                        isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
-                    )
-                }
-                if !live.text.isEmpty {
-                    ChatMarkdownView(text: live.text)
-                }
-                let liveFinalImages = AssistantTurnPresentation.visibleFinalBlocks(in: turn.finalMessage).filter {
-                    switch $0 {
-                    case .image, .remoteImage, .unavailableImage: true
-                    default: false
-                    }
-                }
-                if !liveFinalImages.isEmpty {
-                    finalContentView(blocks: liveFinalImages)
-                }
-            } else {
-                if let summary = turn.summaryLabel {
-                    completedDisclosureHeader(summary)
-                    if completedExpanded {
-                        TurnWorkTrailView(
-                            steps: turn.workSteps, liveActivity: [],
-                            isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
-                        )
-                    }
-                }
-                let finalBlocks = AssistantTurnPresentation.visibleFinalBlocks(in: turn.finalMessage)
-                if !finalBlocks.isEmpty {
-                    finalContentView(blocks: finalBlocks)
-                }
-                if let fallback = AssistantTurnPresentation.fallbackProse(for: turn) {
-                    ChatMarkdownView(text: fallback)
-                }
-                if AssistantTurnPresentation.isAborted(turn) {
-                    Text("Stopped")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            activityContent
+            finalContentView(blocks: finalImages)
+            ForEach(prose.indices, id: \.self) { index in
+                ChatMarkdownView(text: prose[index])
+            }
+            if turn.liveState?.isActive != true, AssistantTurnPresentation.isAborted(turn) {
+                Text("Stopped")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var activityContent: some View {
+        if let live = turn.liveState, live.isActive {
+            liveActivityHeader(live)
+            if liveExpanded, AssistantTurnPresentation.canExpandLive(turn, live: live) {
+                TurnWorkTrailView(
+                    steps: turn.workSteps, liveActivity: AssistantTurnPresentation.visibleLiveActivity(in: live),
+                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
+                )
+            }
+        } else if let summary = turn.summaryLabel {
+            completedDisclosureHeader(summary)
+            if completedExpanded {
+                TurnWorkTrailView(
+                    steps: turn.workSteps, liveActivity: [],
+                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
+                )
+            }
+        }
+    }
+
+    private var prose: [String] {
+        if let live = turn.liveState, live.isActive { return live.text.isEmpty ? [] : [live.text] }
+        let text = AssistantTurnPresentation.visibleFinalBlocks(in: turn.finalMessage).compactMap { block in
+            if case .text(let value) = block { return value }
+            return nil
+        }
+        if text.isEmpty, let fallback = AssistantTurnPresentation.fallbackProse(for: turn) { return [fallback] }
+        return text
+    }
+
+    private var finalImages: [ChatBlock] {
+        AssistantTurnPresentation.visibleFinalBlocks(in: turn.finalMessage).filter {
+            switch $0 {
+            case .image, .remoteImage, .unavailableImage: true
+            default: false
+            }
+        }
     }
 
     private func liveActivityHeader(_ live: LiveTurnState) -> some View {
@@ -186,8 +191,6 @@ struct AssistantTurnView: View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                 switch block {
-                case .text(let text):
-                    ChatMarkdownView(text: text)
                 case .image, .remoteImage, .unavailableImage:
                     let resolvedID: String? =
                         if case .remoteImage(let source) = block {
@@ -347,6 +350,11 @@ struct Thumbnail: View {
     let pixels: Int
     @State private var preview: CGImage?
 
+    private struct Key: Equatable {
+        let data: Data
+        let pixels: Int
+    }
+
     var body: some View {
         Group {
             if let preview {
@@ -355,6 +363,10 @@ struct Thumbnail: View {
                 Image(systemName: "photo").foregroundStyle(.secondary)
             }
         }
-        .task(id: data) { preview = ImageAttachments.thumbnail(data, pixels: pixels) }
+        .task(id: Key(data: data, pixels: pixels)) {
+            preview = nil
+            let image = await ChatThumbnailCache.shared.image(data, pixels: pixels)
+            if !Task.isCancelled { preview = image }
+        }
     }
 }
