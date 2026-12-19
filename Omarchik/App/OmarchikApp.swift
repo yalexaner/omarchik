@@ -19,8 +19,8 @@ struct OmarchikApp: App {
                 .task { await store.start() }
                 .onChange(of: phase) { _, phase in
                     switch phase {
-                    case .active: Task { await store.foreground() }
-                    case .background: store.background()
+                    case .active: store.sceneChanged(isActive: true)
+                    case .background: store.sceneChanged(isActive: false)
                     default: break
                     }
                 }

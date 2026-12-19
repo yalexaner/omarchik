@@ -23,6 +23,7 @@ actor GatewayClient {
     private let makeSocket: SocketFactory
     private let diagnostics: any DiagnosticsSink
     private let version: String
+    private let keepaliveInterval: Duration
     let probeFreshnessWindow: Duration
     let probeTimeout: Duration
     let challengeTimeout: Duration
@@ -32,6 +33,10 @@ actor GatewayClient {
     private var subscribers: [UUID: AsyncStream<GatewayObservation>.Continuation] = [:]
     private var pending: [String: Pending] = [:]
     var link: Link?
+    var pendingPing: LinkPing?
+    var sceneRevision = 0
+    var sceneSuspended = false
+    var credentialPurgeInProgress = false
     private var runner: Task<Void, Never>?
     var generation = UUID()
     var endpoint: GatewayEndpoint?
@@ -40,7 +45,7 @@ actor GatewayClient {
     var state: ConnectionState = .disconnected
     private var policy = GatewayPolicy.fallback
     var sleepingBackoff = false
-    var retryAfterMs: Int?
+    var authenticationRejectionID: UUID?
     var rateLimitedUntil: ContinuousClock.Instant?
     var authRejectionRecorder: AuthRejectionRecorder?
     var activeProbe: ActiveProbe?
@@ -51,6 +56,7 @@ actor GatewayClient {
         credentials: any CredentialStore = KeychainCredentials(),
         diagnostics: any DiagnosticsSink = SilentDiagnostics(),
         version: String = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0",
+        keepaliveInterval: Duration = .seconds(15),
         probeFreshnessWindow: Duration = .seconds(2),
         probeTimeout: Duration = .milliseconds(2_500),
         challengeTimeout: Duration = .seconds(10),
@@ -61,6 +67,7 @@ actor GatewayClient {
         self.credentials = credentials
         self.diagnostics = diagnostics
         self.version = version
+        self.keepaliveInterval = keepaliveInterval
         self.probeFreshnessWindow = probeFreshnessWindow
         self.probeTimeout = probeTimeout
         self.challengeTimeout = challengeTimeout
@@ -76,9 +83,12 @@ actor GatewayClient {
             Task { await self?.removeSubscriber(id) }
         }
         subscribers[id] = continuation
-        continuation.yield(
-            GatewayObservation(endpoint: endpoint, update: .connection(state, policy), attemptID: credentialAttempt))
+        continuation.yield(connectionObservation())
         return stream
+    }
+
+    func connectionObservation() -> GatewayObservation {
+        GatewayObservation(endpoint: endpoint, update: .connection(state, policy), attemptID: credentialAttempt)
     }
 
     func hasDeviceToken(for endpoint: GatewayEndpoint) throws -> Bool {
@@ -87,6 +97,7 @@ actor GatewayClient {
     }
 
     func connect(to endpoint: GatewayEndpoint, token: String? = nil, attemptID: UUID? = nil) {
+        if self.endpoint != endpoint { stop() }
         bootstrapToken = token
         self.endpoint = endpoint
         credentialAttempt = attemptID
@@ -100,6 +111,12 @@ actor GatewayClient {
     func forget(_ endpoint: GatewayEndpoint) throws {
         try credentials.prepareInstall()
         try credentials.remove(DeviceIdentity.tokenAccount(origin: endpoint.origin))
+        clearConnection()
+    }
+
+    func clearConnection() {
+        authenticationRejectionID = nil
+        credentialPurgeInProgress = false
         stop()
         self.endpoint = nil
         credentialAttempt = nil
@@ -164,27 +181,28 @@ actor GatewayClient {
     }
 
     func restart() {
-        stop()
+        authenticationRejectionID = nil
+        stop(preservingRetryDeadline: true)
         guard let endpoint else { return }
         transition(.connecting)
+        guard !sceneSuspended, !credentialPurgeInProgress else { return }
         let generation = self.generation
         runner = Task { [weak self] in await self?.run(endpoint: endpoint, generation: generation) }
     }
 
-    func stop() {
+    func stop(preservingRetryDeadline: Bool = false) {
         generation = UUID()
         sleepingBackoff = false
-        retryAfterMs = nil
-        rateLimitedUntil = nil
-        clearProbe()
+        if !preservingRetryDeadline { rateLimitedUntil = nil }
         runner?.cancel()
         runner = nil
         endLink()
     }
 
     private func run(endpoint: GatewayEndpoint, generation: UUID) async {
+        do { try await waitForPreservedRetry(generation: generation) } catch { return }
         var backoff = 1
-        while !Task.isCancelled, self.generation == generation {
+        while !Task.isCancelled, self.generation == generation, !credentialPurgeInProgress {
             do {
                 try credentials.prepareInstall()
                 let account = DeviceIdentity.tokenAccount(origin: endpoint.origin)
@@ -200,25 +218,13 @@ actor GatewayClient {
                 if link?.ready == true { backoff = 1 }
                 endLink()
                 let failure = Self.connectionFailure(error)
-                if failure == .pairingRequired {
-                    transition(.pairingPending)
-                    return
-                }
-                if !failure.connectionCanRetry {
-                    transition(.failed(failure.localizedDescription))
-                    return
-                }
+                guard !hasTerminalConnectionState, !recordTerminalFailure(failure) else { return }
                 transition(.connecting)
-                let hint = failure == .rateLimited ? retryAfterMs : nil
-                retryAfterMs = nil
-                let delay = Duration.milliseconds(max(backoff * 1_000 + Int.random(in: 0...250), hint ?? 0))
-                sleepingBackoff = true
-                if failure == .rateLimited, hint != nil { rateLimitedUntil = ContinuousClock.now.advanced(by: delay) }
-                defer {
-                    if self.generation == generation { (sleepingBackoff, rateLimitedUntil) = (false, nil) }
+                do {
+                    try await waitBeforeReconnect(backoff: backoff, generation: generation)
+                } catch {
+                    return
                 }
-                do { try await Task.sleep(for: delay) } catch { return }
-                if self.generation == generation { (sleepingBackoff, rateLimitedUntil) = (false, nil) }
                 backoff = min(backoff * 2, 30)
             }
         }
@@ -236,10 +242,11 @@ actor GatewayClient {
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { try await self.receive(link, token: token, account: account) }
             group.addTask { try await self.watch(link.id) }
+            let interval = keepaliveInterval
             group.addTask {
                 while !Task.isCancelled {
-                    try await Task.sleep(for: .seconds(15))
-                    try await link.socket.ping()
+                    try await Task.sleep(for: interval)
+                    try await self.ping(link)
                 }
             }
             defer {
@@ -248,18 +255,6 @@ actor GatewayClient {
                 if self.link?.id == link.id { failPendingRequests() }
             }
             try await group.next()
-        }
-    }
-
-    private func watch(_ id: UUID) async throws {
-        while let link, link.id == id {
-            let age = connectingAge(link.opened)
-            if link.ready {
-                if link.lastFrame.duration(to: .now) >= tickDeadline { throw GatewayError.timedOut }
-            } else if age >= handshakeTimeout || (!link.challenged && age >= challengeTimeout) {
-                throw GatewayError.timedOut
-            }
-            try await Task.sleep(for: .seconds(1))
         }
     }
 
@@ -297,22 +292,8 @@ actor GatewayClient {
             return
         }
         guard header.type == .res, header.id == running.connectID, link?.challenged == true else { return }
-        let response: ResponsePayload<Hello>
-        do {
-            response = try decoder.decode(ResponsePayload<Hello>.self, from: data)
-        } catch is DecodingError {
-            throw GatewayError.invalidResponse
-        }
-        let hello: Hello
-        do {
-            hello = try response.value()
-        } catch GatewayError.authentication {
-            if case .device = token { await recordAuthRejection(for: running) }
-            throw GatewayError.authentication
-        } catch GatewayError.rateLimited {
-            retryAfterMs = response.error?.retryDelayMs
-            throw GatewayError.rateLimited
-        }
+        let hello = try await decodeHandshakeHello(data, decoder: decoder, running: running, token: token)
+        guard link?.id == running.id else { return }
         guard hello.type == "hello-ok", hello.protocol == AppMetadata.gatewayProtocolVersion else {
             throw GatewayError.unsupportedProtocol
         }
@@ -356,6 +337,7 @@ actor GatewayClient {
 
     private func endLink() {
         clearProbe()
+        endPing()
         link?.socket.close()
         link = nil
         failPendingRequests()
@@ -376,7 +358,7 @@ actor GatewayClient {
         waiter.continuation.resume(throwing: error)
     }
 
-    private func transition(_ next: ConnectionState) {
+    func transition(_ next: ConnectionState) {
         guard state != next else { return }
         state = next
         diagnostics.record(.connection(next))

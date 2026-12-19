@@ -51,7 +51,7 @@ extension GatewayClient {
     var currentLinkLastFrame: ContinuousClock.Instant? { link?.lastFrame }
 
     func foreground() {
-        guard endpoint != nil else { return }
+        guard endpoint != nil, !sceneSuspended, !credentialPurgeInProgress else { return }
         switch state {
         case .connected:
             probeConnectedLink()
@@ -90,13 +90,13 @@ extension GatewayClient {
         let started = ContinuousClock.now
         let gen = generation
         let linkID = link.id
-        let socket = link.socket
         activeProbe = ActiveProbe(linkID: linkID, nonce: nonce, started: started)
         emit(.probing(true))
         probePingTask = Task { [weak self] in
             do {
-                try await socket.ping()
-                await self?.finishProbeSuccess(generation: gen, linkID: linkID, nonce: nonce)
+                guard let self else { return }
+                try await self.ping(link, started: started)
+                await self.finishProbeSuccess(generation: gen, linkID: linkID, nonce: nonce)
             } catch {
                 await self?.finishProbeFailure(generation: gen, linkID: linkID, nonce: nonce, started: started)
             }
@@ -143,15 +143,32 @@ extension GatewayClient {
         if hadProbe { emit(.probing(false)) }
     }
 
-    func recordAuthRejection(for running: Link) async {
+    func decodeHandshakeHello(
+        _ data: Data, decoder: JSONDecoder, running: Link, token: AuthToken
+    ) async throws -> Hello {
+        guard link?.id == running.id else { throw GatewayError.disconnected }
+        let response: ResponsePayload<Hello>
+        do {
+            response = try decoder.decode(ResponsePayload<Hello>.self, from: data)
+        } catch is DecodingError {
+            throw GatewayError.invalidResponse
+        }
+        do {
+            return try response.value()
+        } catch let failure as GatewayError {
+            recordTerminalFailure(failure)
+            if failure == .rateLimited { recordRetryDeadline(response.error?.retryDelayMs) }
+            if failure == .authentication, case .device = token { await recordAuthRejection(for: running) }
+            throw failure
+        }
+    }
+
+    private func recordAuthRejection(for running: Link) async {
         guard link?.id == running.id else { return }
-        let rejectedEndpoint = endpoint
-        let rejectedGeneration = generation
-        let rejectedAttempt = credentialAttempt
-        if let rejectedEndpoint { await authRejectionRecorder?(rejectedEndpoint, rejectedAttempt) }
-        let stillCurrent =
-            link?.id == running.id && generation == rejectedGeneration
-            && endpoint == rejectedEndpoint && credentialAttempt == rejectedAttempt
-        if stillCurrent { emit(.authRejected) }
+        authenticationRejectionID = running.id
+        if let endpoint { await authRejectionRecorder?(endpoint, credentialAttempt) }
+        guard authenticationRejectionID == running.id else { return }
+        authenticationRejectionID = nil
+        emit(.authRejected)
     }
 }

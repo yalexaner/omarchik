@@ -27,6 +27,7 @@ final class ChatStore {
     @ObservationIgnored let gateway: GatewayClient
     @ObservationIgnored let diagnostics: any DiagnosticsSink
     @ObservationIgnored let cache: OfflineChatCache
+    @ObservationIgnored let purgeCache: @Sendable (GatewayEndpoint) async throws -> Void
     @ObservationIgnored let defaults: UserDefaults
     @ObservationIgnored let reconnectGraceDuration: Duration
     @ObservationIgnored let graceSleeper: @Sendable (Duration) async throws -> Void
@@ -38,6 +39,7 @@ final class ChatStore {
     @ObservationIgnored private var creationID = UUID()
     @ObservationIgnored var hasConnectedThisSession = false
     @ObservationIgnored var graceTask: Task<Void, Never>?
+    @ObservationIgnored private var sceneRevision = 0
     @ObservationIgnored var backgroundEpoch = 0
     @ObservationIgnored var activatedForegroundEpoch = 0
     @ObservationIgnored var servedForegroundEpoch = 0
@@ -56,6 +58,7 @@ final class ChatStore {
         gateway: GatewayClient,
         diagnostics: any DiagnosticsSink,
         cache: OfflineChatCache = OfflineChatCache(),
+        purgeCache: (@Sendable (GatewayEndpoint) async throws -> Void)? = nil,
         defaults: UserDefaults = .standard,
         reconnectGraceDuration: Duration = .seconds(3),
         graceSleeper: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
@@ -63,6 +66,7 @@ final class ChatStore {
         self.gateway = gateway
         self.diagnostics = diagnostics
         self.cache = cache
+        self.purgeCache = purgeCache ?? { try await cache.forget($0) }
         self.defaults = defaults
         self.reconnectGraceDuration = reconnectGraceDuration
         self.graceSleeper = graceSleeper
@@ -124,11 +128,11 @@ final class ChatStore {
         }
         let switching = replacing || endpoint != next
         let sameOrigin = endpoint?.origin == next.origin
-        if replacing, !sameOrigin { try await cache.forget(next) }
+        if replacing, !sameOrigin { try await purgeBeforeConnect(next) }
         if switching { replacingCredentials = true }
         defer { if switching { replacingCredentials = false } }
-        if switching { await gateway.stop() }
-        if replacing, sameOrigin { try await purgeSameOriginCache(next) }
+        if replacing, sameOrigin { try await purgeBeforeConnect(next, disconnectCurrent: true) }
+        if switching { await gateway.clearConnection() }
         if replacing { unblockCache(for: next) }
         if switching { resetChats() }
         let version = connectionVersion
@@ -142,13 +146,6 @@ final class ChatStore {
         credentialAttempt = attempt
         replacingCredentials = false
         await gateway.connect(to: next, token: replacing ? token : nil, attemptID: attempt)
-    }
-
-    private func purgeSameOriginCache(_ next: GatewayEndpoint) async throws {
-        do { try await cache.forget(next) } catch {
-            connectionState = .disconnected
-            throw error
-        }
     }
 
     func retry() async {
@@ -169,16 +166,18 @@ final class ChatStore {
         try await cache.forget(endpoint)
     }
 
-    func foreground() async {
-        guard !replacingCredentials, !installingCredentials else { return }
-        activatedForegroundEpoch = backgroundEpoch
-        diagnostics.record(.lifecycle(.foreground))
-        await gateway.foreground()
-    }
-
-    func background() {
-        backgroundEpoch += 1
-        diagnostics.record(.lifecycle(.background))
+    @discardableResult
+    func sceneChanged(isActive: Bool) -> Task<Void, Never> {
+        sceneRevision += 1
+        let revision = sceneRevision
+        if isActive {
+            activatedForegroundEpoch = backgroundEpoch
+            diagnostics.record(.lifecycle(.foreground))
+        } else {
+            backgroundEpoch += 1
+            diagnostics.record(.lifecycle(.background))
+        }
+        return Task { await gateway.setSceneActive(isActive, revision: revision) }
     }
 
     func refreshSessions() async { await loadSessions(offset: 0) }

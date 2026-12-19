@@ -75,7 +75,7 @@ struct HistoryCatchUpEdgeTests {
         #expect(rateLimitedUntil >= beforeError.advanced(by: .seconds(30)))
 
         // Foregrounding during an active rate-limit window must NOT bypass the server wait.
-        await store.foreground()
+        await store.sceneChanged(isActive: true).value
         try await Task.sleep(for: .milliseconds(50))
         #expect(openCount.withLock { $0 } == 1)
         await client.stop()
