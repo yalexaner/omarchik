@@ -1,6 +1,6 @@
 # Omarchik — Roadmap
 
-Each phase lands as small, reviewable Conventional Commits directly on `master` (per v1 workflow). Every phase must pass `just lint`, `just format-check`, `just build`, and `just test`.
+Each phase uses small, reviewable Conventional Commits. The v1.2 revisions require `just lint`, `just format-check`, `just build`, `just test`, and `just ipa`.
 
 ## Phase 0 — Project scaffold & CI
 
@@ -58,8 +58,23 @@ The implementation checkboxes indicate code present in the checkout. Physical iP
 - [x] Reading-column transcript layout, Liquid Glass capsule composer (`GlassEffectContainer`), and subtle top-bar connection status pill (`ConnectionStatusPill`).
 - [ ] Physical iPhone acceptance pass for v1.1 (multi-step `openclaw.nested-tool.v1` layout, live streaming activity blocks, and iOS 27 Liquid Glass visual tuning).
 
-## Phase 6 — v1.2 follow-ups (deferred)
+## Phase 6 — v1.2 stability and chat polish
+
+- [x] Pin swift-markdown 0.9.0 and HighlightSwift 1.2.0 with a shared SwiftPM lockfile.
+- [x] Request and sign the `operator.admin` scope for owner-authored Dreaming turns.
+- [x] Complete each pong once, share keepalive and foreground pings per link, and suspend sockets in the background while preserving server backoff.
+- [x] Isolate composer state, throttle tail following, preserve assistant prose identity through finalization, and add a scroll-to-bottom control.
+- [x] Cache decoded thumbnails off the main actor, fetch media in bounded chunks through one ephemeral session, and reduce disk cache bookkeeping.
+- [x] Render GFM tables, nested formatting, task lists, and selectable highlighted code.
+- [x] Display compact minute-granularity session timestamps, image strips, and a swipeable full-screen gallery.
+- [ ] Verify keyboard streaming, cold chat open, scroll behavior, gallery paging and zoom, and lock/unlock on a physical iPhone.
+- [ ] Re-sign and install the v1.2 IPA. Re-approve device pairing and complete the owner’s Dec 16–19 Dreaming backfill after merge.
+
+## Phase 7 — Deferred follow-ups
 
 - [ ] Home-first launch into `agent:main:main` with secondary Chats sheet.
 - [ ] Compaction boundary dividers in the transcript.
 - [ ] Inline exec approval UI (`operator.approvals`).
+
+- [ ] Live reasoning and tools redesign, follow-up steer and queue, chat info and management controls.
+- [ ] QR and Bonjour pairing, multilingual voice-to-text, paced streaming reveal, and send-to-top viewport anchoring.
