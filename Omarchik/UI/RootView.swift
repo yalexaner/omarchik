@@ -143,9 +143,14 @@ private struct SessionRow: View {
                         .lineLimit(1)
                     Spacer(minLength: 8)
                     if let date = session.date {
-                        Text(date, style: .relative)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        TimelineView(.everyMinute) { context in
+                            Text(SessionTimestamp.label(for: date, now: context.date))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .fixedSize()
+                        }
                     }
                 }
                 if let preview = session.lastMessagePreview, !preview.isEmpty {
