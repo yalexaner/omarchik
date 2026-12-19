@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 protocol WebSocketTransport: Sendable {
     func open()
@@ -44,15 +45,59 @@ struct URLSessionWebSocketTransport: WebSocketTransport {
     }
 
     func ping() async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-            task.sendPing { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
+        try await Self.awaitPong { callback in task.sendPing(pongReceiveHandler: callback) }
+    }
+
+    static func awaitPong(_ send: (@escaping @Sendable ((any Error)?) -> Void) -> Void) async throws {
+        let pong = PendingPong()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard pong.install(continuation) else { return }
+                send { error in
+                    pong.finish(error.map { .failure($0) } ?? .success(()))
                 }
             }
+        } onCancel: {
+            pong.finish(.failure(CancellationError()))
         }
     }
+
     func setReceiveLimit(_ bytes: Int) { task.maximumMessageSize = bytes }
+}
+
+private final class PendingPong: Sendable {
+    private enum State {
+        case empty
+        case waiting(CheckedContinuation<Void, any Error>)
+        case completed(Result<Void, any Error>)
+    }
+
+    private let state = Mutex<State>(.empty)
+
+    func install(_ continuation: CheckedContinuation<Void, any Error>) -> Bool {
+        let completed = state.withLock { state -> Result<Void, any Error>? in
+            if case .completed(let result) = state { return result }
+            state = .waiting(continuation)
+            return nil
+        }
+        guard let completed else { return true }
+        continuation.resume(with: completed)
+        return false
+    }
+
+    func finish(_ result: Result<Void, any Error>) {
+        let continuation = state.withLock { state -> CheckedContinuation<Void, any Error>? in
+            switch state {
+            case .empty:
+                state = .completed(result)
+                return nil
+            case .waiting(let continuation):
+                state = .completed(result)
+                return continuation
+            case .completed:
+                return nil
+            }
+        }
+        continuation?.resume(with: result)
+    }
 }

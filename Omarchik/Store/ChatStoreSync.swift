@@ -47,6 +47,21 @@ extension Chat {
 }
 
 extension ChatStore {
+    func purgeBeforeConnect(_ endpoint: GatewayEndpoint, disconnectCurrent: Bool = false) async throws {
+        await gateway.pauseForCredentialPurge(disconnectCurrent: disconnectCurrent)
+        do {
+            try await purgeCache(endpoint)
+        } catch {
+            if disconnectCurrent {
+                let observation = await gateway.connectionObservation()
+                replacingCredentials = false
+                handleObservation(observation)
+            }
+            await gateway.recoverFromCredentialPurgeFailure()
+            throw error
+        }
+    }
+
     func handle(_ update: GatewayUpdate) {
         switch update {
         case .connection(let state, let policy):

@@ -90,9 +90,9 @@ struct ForegroundProbeAndGraceTests {
                 socket.replyJSON(id: sessReq.id, payload: #"{"sessions":[]}"#)
                 try await waitUntil { !store.loadingSessions }
 
-                store.background()
-                await store.foreground()
-                await store.foreground()
+                store.backgroundEpoch += 1
+                await store.sceneChanged(isActive: true).value
+                await store.sceneChanged(isActive: true).value
                 try await socket.waitForPing(count: 1)
                 try await waitUntil { store.isProbing }
                 #expect(socket.pingCount == 1)
@@ -111,7 +111,7 @@ struct ForegroundProbeAndGraceTests {
                 let beforeRepeat = socket.sessionsListCount
                 let beforeScheduled = store.scheduledSessionsRefreshCount
                 store.chats["s-sync"] = Chat(run: StreamingReply(id: "r-sync"))
-                await store.foreground()
+                await store.sceneChanged(isActive: true).value
                 try await socket.waitForPing(count: 2)
                 try await waitUntil { store.isProbing }
                 socket.resolvePing()
@@ -255,7 +255,8 @@ struct ForegroundProbeAndGraceTests {
     @Test(.timeLimit(.minutes(1))) func reconnectGraceAppliesOnlyToPreviouslyConnectedTransientLoss() async throws {
         let first = ProbeSocket()
         let second = ProbeSocket()
-        let pool = Mutex([first, second])
+        let resumed = ProbeSocket()
+        let pool = Mutex([first, second, resumed])
         let gate = LatchedGate()
         try await withProbeStore(
             graceDuration: .seconds(5),
@@ -263,7 +264,7 @@ struct ForegroundProbeAndGraceTests {
             makeSocket: { _ in pool.withLock { $0.isEmpty ? ProbeSocket() : $0.removeFirst() } },
             onTeardown: {
                 gate.release()
-                for socket in [first, second] { socket.close() }
+                for socket in [first, second, resumed] { socket.close() }
             },
             body: { store in
                 try await waitUntil { store.connectionState == .connecting }
@@ -283,18 +284,16 @@ struct ForegroundProbeAndGraceTests {
                 try await waitUntil { !store.reconnectGraceActive }
                 #expect(store.connectionBannerState == .offline("Connecting"))
 
-                // Background reconnect must not consume foreground catch-up for the upcoming foreground().
-                store.background()
-                try await completeHandshake(on: second)
+                try await waitUntil { second.isOpened }
+                await store.sceneChanged(isActive: false).value
+                #expect(second.isClosed)
+                await store.sceneChanged(isActive: true).value
+                try await completeHandshake(on: resumed)
                 try await waitUntil { store.connectionState == .connected }
-                let bgReq = try await second.nextRequest(method: "sessions.list")
-                second.replyJSON(id: bgReq.id, payload: #"{"sessions":[]}"#)
+                let fgReq = try await resumed.nextRequest(method: "sessions.list")
+                resumed.replyJSON(id: fgReq.id, payload: #"{"sessions":[]}"#)
                 try await waitUntil { !store.loadingSessions }
-                let beforeFg = second.sessionsListCount
-                await store.foreground()
-                let fgReq = try await second.nextRequest(method: "sessions.list")
-                second.replyJSON(id: fgReq.id, payload: #"{"sessions":[]}"#)
-                try await waitUntil { second.sessionsListCount == beforeFg + 1 }
+                #expect(resumed.sessionsListCount == 1)
             })
     }
 
