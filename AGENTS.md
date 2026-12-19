@@ -2,9 +2,9 @@
 
 ## Project essentials
 
-- **What this is:** Independent, minimal, zero-dependency native SwiftUI iOS chat client for a self-hosted OpenClaw Gateway (`v2026.12.4`, WebSocket protocol `4`).
+- **What this is:** Independent, minimal native SwiftUI iOS chat client for a self-hosted OpenClaw Gateway (`v2026.12.4`, WebSocket protocol `4`).
 - **Source of truth:** Read [SPEC.md](SPEC.md) for v1 behavior, diagnostics rules, and wire invariants, and [ROADMAP.md](ROADMAP.md) for current phase scope.
-- **Zero external dependencies:** Do not add SwiftPM packages, CocoaPods, or Carthage dependencies. Use Apple system frameworks only (`SwiftUI`, `UIKit`, `PhotosUI`, `ImageIO`, `UniformTypeIdentifiers`, `Foundation`, `CryptoKit`, `Security`, `OSLog`, `Testing`).
+- **Dependencies:** Use Apple frameworks and the approved SwiftPM packages swift-markdown 0.9.0 and HighlightSwift 1.2.0. Review additional dependencies with the owner.
 - **Xcode project hygiene:** `Omarchik.xcodeproj/project.pbxproj` is hand-authored using Xcode 16+ `PBXFileSystemSynchronizedRootGroup` folders (`Omarchik/`, `OmarchikTests/`, `Config/`). Adding or deleting `.swift` files inside `Omarchik/` or `OmarchikTests/` requires no `pbxproj` edit; put build settings in `Config/*.xcconfig`, never inline in `project.pbxproj`.
 - **Deployment target vs. SDK:** Built with Xcode 27 (`iOS 27` SDK) and `IPHONEOS_DEPLOYMENT_TARGET = 26.0` so the app uses modern Liquid Glass APIs on iOS 27+ devices while still running simulator tests on machines with an iOS 26.5 simulator runtime installed.
 

@@ -6,6 +6,11 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		AA0000000000000000000064 /* Markdown in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000062 /* Markdown */; };
+		AA0000000000000000000065 /* HighlightSwift in Frameworks */ = {isa = PBXBuildFile; productRef = AA0000000000000000000063 /* HighlightSwift */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		AA0000000000000000000051 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -69,6 +74,8 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AA0000000000000000000064 /* Markdown in Frameworks */,
+				AA0000000000000000000065 /* HighlightSwift in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -120,6 +127,10 @@
 				AA0000000000000000000030 /* Omarchik */,
 			);
 			name = Omarchik;
+			packageProductDependencies = (
+				AA0000000000000000000062 /* Markdown */,
+				AA0000000000000000000063 /* HighlightSwift */,
+			);
 			productName = Omarchik;
 			productReference = AA0000000000000000000011 /* Omarchik.app */;
 			productType = "com.apple.product-type.application";
@@ -168,6 +179,10 @@
 			);
 			mainGroup = AA0000000000000000000002;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				AA0000000000000000000060 /* swift-markdown */,
+				AA0000000000000000000061 /* HighlightSwift */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = AA0000000000000000000003 /* Products */;
 			projectDirPath = "";
@@ -301,6 +316,31 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+/* Begin XCRemoteSwiftPackageReference section */
+		AA0000000000000000000060 /* swift-markdown */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/swiftlang/swift-markdown";
+			requirement = {kind = exactVersion; version = 0.9.0; };
+		};
+		AA0000000000000000000061 /* HighlightSwift */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/appstefan/HighlightSwift";
+			requirement = {kind = exactVersion; version = 1.2.0; };
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		AA0000000000000000000062 /* Markdown */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000000000000000000060 /* swift-markdown */;
+			productName = Markdown;
+		};
+		AA0000000000000000000063 /* HighlightSwift */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = AA0000000000000000000061 /* HighlightSwift */;
+			productName = HighlightSwift;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = AA0000000000000000000001 /* Project object */;
 }
