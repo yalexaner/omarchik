@@ -165,7 +165,6 @@ struct ChatTimelineBuildState {
         var result = Array(repeating: "", count: entries.count)
         var suffixCounts: [String: Int] = [:]
         var usedIDs: Set<String> = []
-
         // Reverse suffix numbering keeps newer row IDs stable when older rows are prepended.
         for index in entries.indices.reversed() {
             let candidate: String
@@ -265,50 +264,6 @@ struct ChatTimelineBuildState {
             liveState: draft.liveState, summaryLabel: summary,
             finalRemoteImageMessageIDs: resolved.remoteImageMessageIDs
         )
-    }
-
-    private static func collectSteps(id: String, from draft: TurnDraft, finalIndex: Int?) -> [TurnStep] {
-        var steps: [TurnStep] = []
-        var stepSeq = 0
-        func append(_ blocks: [ChatBlock], messageID: String?, includeNonFinalContent: Bool) {
-            for block in blocks {
-                switch block {
-                case .thinking(let text):
-                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        stepSeq += 1
-                        steps.append(.thinking(id: "\(id)-step-\(stepSeq)", text: trimmed))
-                    }
-                case .text(let text) where includeNonFinalContent:
-                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        stepSeq += 1
-                        steps.append(.narration(id: "\(id)-step-\(stepSeq)", text: trimmed))
-                    }
-                case .tool(let kind, let callID, let name, let detail):
-                    stepSeq += 1
-                    steps.append(
-                        .tool(id: "\(id)-step-\(stepSeq)", kind: kind, callID: callID, name: name, detail: detail))
-                case .image, .remoteImage, .unavailableImage:
-                    guard includeNonFinalContent else { continue }
-                    stepSeq += 1
-                    steps.append(.image(id: "\(id)-step-\(stepSeq)", messageID: messageID, block: block))
-                default: break
-                }
-            }
-        }
-        for (index, row) in draft.rows.enumerated() {
-            append(row.content, messageID: row.id, includeNonFinalContent: index != finalIndex)
-        }
-        if let overlayFinal = draft.overlayFinal {
-            let filtered = ChatTimelineBuilder.unmatchedOverlayBlocks(from: overlayFinal.content, excluding: steps)
-            append(filtered, messageID: overlayFinal.id, includeNonFinalContent: false)
-        }
-        if let live = draft.liveState, !live.isActive, !live.activityBlocks.isEmpty {
-            let missing = ChatTimelineBuilder.unmatchedLiveActivity(from: live.activityBlocks, excluding: steps)
-            append(missing, messageID: nil, includeNonFinalContent: false)
-        }
-        return steps
     }
 
     private static func stripWorkBlocks(from msg: ChatMessage) -> ChatMessage {

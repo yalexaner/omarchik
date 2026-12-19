@@ -3,36 +3,30 @@ import SwiftUI
 struct UserMessageView: View {
     let message: ChatMessage
     var isConnected = true
-    var loadImage: ((String, String, GatewayImageVariant) async throws -> Data)?
+    var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
 
     var body: some View {
+        let parts = ChatMessageParts(message.content, messageID: message.id)
         HStack {
             Spacer(minLength: 48)
-            VStack(alignment: .trailing, spacing: 8) {
-                ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in
-                    switch block {
-                    case .text(let text):
-                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            Text(text)
-                                .textSelection(.enabled)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(.tint.opacity(0.14), in: .rect(cornerRadius: 18))
-                        }
-                    case .image, .remoteImage, .unavailableImage:
-                        ChatImageBlockView(
-                            block: block, messageID: message.id, isConnected: isConnected,
-                            loadImage: loadImage, onOpenImage: onOpenImage
-                        )
-                    default:
-                        EmptyView()
+            VStack(alignment: .trailing, spacing: 4) {
+                ChatImageStripView(
+                    images: parts.images, isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
+                )
+                ForEach(Array(parts.otherBlocks.enumerated()), id: \.offset) { _, block in
+                    if case .text(let text) = block, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(text)
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(.tint.opacity(0.14), in: .rect(cornerRadius: 18))
                     }
                 }
             }
         }
     }
+
 }
 
 enum AssistantTurnPresentation {
@@ -88,17 +82,26 @@ enum AssistantTurnPresentation {
 struct AssistantTurnView: View {
     let turn: AssistantTurn
     var isConnected = true
-    var loadImage: ((String, String, GatewayImageVariant) async throws -> Data)?
+    var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
     @State private var liveExpanded = false
     @State private var completedExpanded = false
 
     var body: some View {
+        let parts = ChatMessageParts(
+            AssistantTurnPresentation.visibleFinalBlocks(in: turn.finalMessage),
+            messageID: turn.finalMessage?.id, resolveRemoteID: turn.messageID(forRemoteImage:)
+        )
+        let prose = prose(from: parts.otherBlocks)
         VStack(alignment: .leading, spacing: 10) {
             activityContent
-            finalContentView(blocks: finalImages)
-            ForEach(prose.indices, id: \.self) { index in
-                ChatMarkdownView(text: prose[index])
+            VStack(alignment: .leading, spacing: 4) {
+                ChatImageStripView(
+                    images: parts.images, isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
+                )
+                ForEach(prose.indices, id: \.self) { index in
+                    ChatMarkdownView(text: prose[index])
+                }
             }
             if turn.liveState?.isActive != true, AssistantTurnPresentation.isAborted(turn) {
                 Text("Stopped")
@@ -129,23 +132,14 @@ struct AssistantTurnView: View {
         }
     }
 
-    private var prose: [String] {
+    private func prose(from blocks: [ChatBlock]) -> [String] {
         if let live = turn.liveState, live.isActive { return live.text.isEmpty ? [] : [live.text] }
-        let text = AssistantTurnPresentation.visibleFinalBlocks(in: turn.finalMessage).compactMap { block in
+        let text = blocks.compactMap { block -> String? in
             if case .text(let value) = block { return value }
             return nil
         }
         if text.isEmpty, let fallback = AssistantTurnPresentation.fallbackProse(for: turn) { return [fallback] }
         return text
-    }
-
-    private var finalImages: [ChatBlock] {
-        AssistantTurnPresentation.visibleFinalBlocks(in: turn.finalMessage).filter {
-            switch $0 {
-            case .image, .remoteImage, .unavailableImage: true
-            default: false
-            }
-        }
     }
 
     private func liveActivityHeader(_ live: LiveTurnState) -> some View {
@@ -187,161 +181,41 @@ struct AssistantTurnView: View {
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder private func finalContentView(blocks: [ChatBlock]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .image, .remoteImage, .unavailableImage:
-                    let resolvedID: String? =
-                        if case .remoteImage(let source) = block {
-                            turn.messageID(forRemoteImage: source)
-                        } else {
-                            turn.finalMessage?.id
-                        }
-                    ChatImageBlockView(
-                        block: block, messageID: resolvedID, isConnected: isConnected,
-                        loadImage: loadImage, onOpenImage: onOpenImage
-                    )
-                default:
-                    EmptyView()
-                }
-            }
-        }
-    }
 }
 
 struct StandaloneMessageView: View {
     let message: ChatMessage
     var isConnected = true
-    var loadImage: ((String, String, GatewayImageVariant) async throws -> Data)?
+    var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(message.content.enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .text(let text):
-                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        ChatMarkdownView(text: text)
+        let parts = ChatMessageParts(message.content, messageID: message.id)
+        VStack(alignment: .leading, spacing: 4) {
+            ChatImageStripView(
+                images: parts.images, isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
+            )
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(Array(parts.otherBlocks.enumerated()), id: \.offset) { _, block in
+                    switch block {
+                    case .text(let text):
+                        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            ChatMarkdownView(text: text)
+                        }
+                    case .thinking(let text):
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty {
+                            Text(trimmed).font(.callout.italic()).foregroundStyle(.secondary).textSelection(.enabled)
+                        }
+                    case .tool(let kind, _, let name, let detail):
+                        ExpandableToolRow(kind: kind, name: name, detail: detail)
+                    default:
+                        EmptyView()
                     }
-                case .thinking(let text):
-                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty {
-                        Text(trimmed).font(.callout.italic()).foregroundStyle(.secondary).textSelection(.enabled)
-                    }
-                case .tool(let kind, _, let name, let detail):
-                    ExpandableToolRow(kind: kind, name: name, detail: detail)
-                case .image, .remoteImage, .unavailableImage:
-                    ChatImageBlockView(
-                        block: block, messageID: message.id, isConnected: isConnected,
-                        loadImage: loadImage, onOpenImage: onOpenImage
-                    )
-                case .unknown:
-                    EmptyView()
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-struct ChatImageBlockView: View {
-    let block: ChatBlock
-    let messageID: String?
-    let isConnected: Bool
-    let loadImage: ((String, String, GatewayImageVariant) async throws -> Data)?
-    let onOpenImage: ((PresentedChatImage) -> Void)?
-
-    var body: some View {
-        switch block {
-        case .image(let bytes):
-            Button {
-                onOpenImage?(PresentedChatImage(preview: bytes))
-            } label: {
-                Thumbnail(data: bytes, pixels: 512)
-                    .scaledToFit()
-                    .frame(maxWidth: 250, maxHeight: 220)
-                    .clipShape(.rect(cornerRadius: 12))
-            }
-            .buttonStyle(.plain)
-        case .remoteImage(let source):
-            HistoricalImage(
-                source: source, messageID: messageID, isConnected: isConnected,
-                fetch: { src, variant in
-                    guard let id = messageID, let loader = loadImage else { throw GatewayError.invalidResponse }
-                    return try await loader(src, id, variant)
-                },
-                onOpen: onOpenImage
-            )
-        case .unavailableImage:
-            Label("Image attachment", systemImage: "photo").foregroundStyle(.secondary)
-        default:
-            EmptyView()
-        }
-    }
-}
-
-struct HistoricalImage: View {
-    struct Identity: Equatable, Sendable {
-        let messageID: String?
-        let source: String
-    }
-
-    struct LoadKey: Equatable, Sendable {
-        let identity: Identity
-        let isConnected: Bool
-        let attempt: Int
-    }
-
-    let source: String
-    let messageID: String?
-    let isConnected: Bool
-    let fetch: ((String, GatewayImageVariant) async throws -> Data)?
-    var onOpen: ((PresentedChatImage) -> Void)?
-    @State private var bytes: Data?
-    @State private var loadedIdentity: Identity?
-    @State private var failedIdentity: Identity?
-    @State private var attempt = 0
-
-    var body: some View {
-        let identity = Identity(messageID: messageID, source: source)
-        Group {
-            if let bytes, loadedIdentity == identity {
-                Button {
-                    let loadOriginal: (() async throws -> Data)? = fetch.map { loader in
-                        { try await loader(source, .original) }
-                    }
-                    onOpen?(PresentedChatImage(preview: bytes, loadOriginal: loadOriginal))
-                } label: {
-                    Thumbnail(data: bytes, pixels: 512)
-                        .scaledToFit()
-                        .frame(maxWidth: 250, maxHeight: 220)
-                        .clipShape(.rect(cornerRadius: 12))
-                }
-                .buttonStyle(.plain)
-            } else if failedIdentity == identity, isConnected, fetch != nil {
-                Button("Retry image", systemImage: "arrow.clockwise") { attempt += 1 }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-            } else {
-                Label("Image attachment", systemImage: "photo").foregroundStyle(.secondary)
-            }
-        }
-        .task(id: LoadKey(identity: identity, isConnected: isConnected, attempt: attempt)) {
-            if loadedIdentity != identity {
-                (bytes, loadedIdentity, failedIdentity) = (nil, nil, nil)
-            }
-            guard bytes == nil, let fetch else { return }
-            failedIdentity = nil
-            do {
-                let fetched = try await fetch(source, .thumbnail)
-                guard !Task.isCancelled else { return }
-                bytes = fetched
-                loadedIdentity = identity
-            } catch {
-                if !Task.isCancelled { failedIdentity = identity }
-            }
-        }
     }
 }
 
