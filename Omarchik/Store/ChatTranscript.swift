@@ -26,6 +26,8 @@ struct Chat {
     static let maxFinishedReplies = 8
 
     var messages: [ChatMessage] = []
+    var localTurns: [LocalUserTurn] = []
+    var localTurnIdentities: [LocalTurnIdentity] = []
     var run: StreamingReply?
     var finishedReplies: [PendingReply] = []
     var completedRunIDs: [String] = []
@@ -33,6 +35,8 @@ struct Chat {
     var olderPage: HistoryPage?
     var deltaCursor: String?
     var forceReplaceWindow = false
+    var hasBaseline = false
+    var hasCompletedInitialLoad = false
     var provisionalMessageIDs: Set<String> = []
     var historyRequest: UUID?
     var loading = false
@@ -183,6 +187,7 @@ struct Chat {
         let next = history.olderPage(after: request)
         olderPage = next == request ? nil : next
         reconcileFinishedReplies()
+        reconcileLocalTurns(authoritativeTail: false, inFlightRunID: nil)
     }
 
     mutating func applyProvisionalTailTerminals(_ terminals: [ChatMessage]) {
@@ -236,7 +241,10 @@ struct Chat {
         }
     }
 
-    mutating func applyHistory(_ history: ChatHistory, finishedIDsAtRequest: Set<String> = []) {
+    mutating func applyHistory(
+        _ history: ChatHistory, finishedIDsAtRequest: Set<String> = [],
+        ambiguousAttemptsAtRequest: Set<UUID> = [], inFlightRunID: String? = nil
+    ) {
         let raw = history.messages ?? []
         if history.kind == "delta", !forceReplaceWindow, history.windowReset != true {
             applyDelta(raw)
@@ -244,10 +252,18 @@ struct Chat {
             replaceTail(with: Self.visible(raw), from: history)
         }
         deltaCursor = history.deltaCursor
+        hasBaseline = true
+        hasCompletedInitialLoad = true
+        let activeRunID = inFlightRunID ?? history.inFlightRun?.runId
         reconcileFinishedReplies(
-            inFlightRunID: history.inFlightRun?.runId,
+            inFlightRunID: activeRunID,
             markRefreshedIDs: finishedIDsAtRequest,
-            authoritativeAbsence: history.kind != "delta" || history.inFlightRun != nil
+            authoritativeAbsence: history.kind != "delta" || activeRunID != nil
+        )
+        reconcileLocalTurns(
+            authoritativeTail: history.kind != "delta",
+            inFlightRunID: activeRunID,
+            ambiguousAttemptsAtRequest: ambiguousAttemptsAtRequest
         )
     }
 
@@ -256,6 +272,7 @@ struct Chat {
         markRefreshedIDs: Set<String> = [],
         authoritativeAbsence: Bool = false
     ) {
+        resolvePendingAliasesFromHistory()
         if !markRefreshedIDs.isEmpty {
             for index in finishedReplies.indices {
                 let reply = finishedReplies[index].reply
@@ -286,8 +303,8 @@ struct Chat {
             if let msgRunID = message.runId, !msgRunID.isEmpty {
                 return candidates.contains(msgRunID)
             }
-            if let key = message.idempotencyKey, candidates.contains(key) {
-                return true
+            if let key = message.idempotencyKey, !key.isEmpty {
+                return candidates.contains(key)
             }
             if let finalID = reply.finalMessage?.id, !finalID.isEmpty, message.id == finalID {
                 return true

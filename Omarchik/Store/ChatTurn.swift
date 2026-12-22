@@ -59,14 +59,17 @@ enum ChatTimelineBuilder {
     static func build(
         messages: [ChatMessage],
         activeRun: StreamingReply? = nil,
-        finishedReplies: [PendingReply] = []
+        finishedReplies: [PendingReply] = [],
+        localTurns: [LocalUserTurn] = [],
+        localTurnIdentities: [LocalTurnIdentity] = []
     ) -> [ChatTimelineItem] {
         let visible = Chat.visible(messages)
-        var state = ChatTimelineBuildState()
+        var state = ChatTimelineBuildState(localTurnIdentities: localTurnIdentities)
         for message in visible {
             state.ingest(message)
         }
         state.flushOpenGroup()
+        state.ingestLocalTurns(localTurns, existingMessages: visible)
 
         let unreconciled = finishedReplies.filter { pending in
             !isCommitted(pending, in: visible)
@@ -209,7 +212,9 @@ enum ChatTimelineBuilder {
             if let msgRunID = message.runId, !msgRunID.isEmpty {
                 return candidates.contains(msgRunID)
             }
-            if let key = message.idempotencyKey, candidates.contains(key) { return true }
+            if let key = message.idempotencyKey, !key.isEmpty {
+                return candidates.contains(key)
+            }
             if let finalID = reply.finalMessage?.id, !finalID.isEmpty, message.id == finalID { return true }
             return false
         }

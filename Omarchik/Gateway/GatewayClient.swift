@@ -4,11 +4,6 @@ actor GatewayClient {
     typealias SocketFactory = @Sendable (URL) -> any WebSocketTransport
     typealias AuthRejectionRecorder = @Sendable (GatewayEndpoint, UUID?, Bool) async -> Void
 
-    private struct Pending {
-        let continuation: CheckedContinuation<Data, any Error>
-        let timeout: Task<Void, Never>
-    }
-
     struct Link {
         let id = UUID()
         let connectID = UUID().uuidString
@@ -32,7 +27,7 @@ actor GatewayClient {
     let connectingAge: @Sendable (ContinuousClock.Instant) -> Duration
 
     private var subscribers: [UUID: AsyncStream<GatewayObservation>.Continuation] = [:]
-    private var pending: [String: Pending] = [:]
+    var pending: [String: Pending] = [:]
     var link: Link?
     var pendingPing: LinkPing?
     var sceneRevision = 0
@@ -48,7 +43,7 @@ actor GatewayClient {
     var failedPreHelloRevertOrigin: String?
     var needsBootstrapMarkerCommit = false
     var state: ConnectionState = .disconnected
-    private var policy = GatewayPolicy.fallback
+    var policy = GatewayPolicy.fallback
     var sleepingBackoff = false
     var authenticationRejectionID: UUID?
     var rateLimitedUntil: ContinuousClock.Instant?
@@ -177,41 +172,6 @@ actor GatewayClient {
         )
         guard version == generation else { throw GatewayError.disconnected }
         return image
-    }
-
-    func request<Parameters: Encodable & Sendable, Result: Decodable & Sendable>(
-        _ method: GatewayMethod, _ params: Parameters
-    ) async throws -> Result {
-        guard let link, link.ready else { throw GatewayError.disconnected }
-        if activeProbe != nil, Self.isMutating(method) { throw GatewayError.disconnected }
-        let id = UUID().uuidString
-        let encoded = try GatewayRequest.encode(id: id, method: method, params: params)
-        guard encoded.count <= policy.maxPayload else { throw GatewayError.frameTooLarge }
-        let started = ContinuousClock.now
-        do {
-            let frame: Data = try await withTaskCancellationHandler {
-                try Task.checkCancellation()
-                return try await withCheckedThrowingContinuation { continuation in
-                    let timeout = Task { [weak self] in
-                        do {
-                            try await Task.sleep(for: .seconds(30))
-                            await self?.failRequest(id, with: GatewayError.timedOut)
-                        } catch {}
-                    }
-                    pending[id] = Pending(continuation: continuation, timeout: timeout)
-                    Task { await self.send(encoded, request: id, mutating: Self.isMutating(method), on: link) }
-                }
-            } onCancel: {
-                Task { await self.failRequest(id, with: CancellationError()) }
-            }
-            let response = try JSONDecoder().decode(ResponsePayload<Result>.self, from: frame)
-            let result = try response.value()
-            logRPC(method, started: started, failure: nil)
-            return result
-        } catch {
-            logRPC(method, started: started, failure: .init(error))
-            throw error
-        }
     }
 
     var tickDeadline: Duration {
@@ -354,9 +314,10 @@ actor GatewayClient {
         if header.event == "shutdown" { throw GatewayError.disconnected }
     }
 
-    private func send(_ data: Data, request: String, mutating: Bool, on link: Link) async {
+    func send(_ data: Data, request: String, mutating: Bool, on link: Link) async {
         guard self.link?.id == link.id, pending[request] != nil else { return }
         if mutating, activeProbe != nil { return failRequest(request, with: GatewayError.disconnected) }
+        pending[request]?.dispatched = true
         do { try await link.socket.send(data) } catch {
             failRequest(request, with: GatewayError.disconnected)
             link.socket.close()
@@ -376,14 +337,20 @@ actor GatewayClient {
         pending.removeAll()
         for waiter in inFlight.values {
             waiter.timeout.cancel()
-            waiter.continuation.resume(throwing: GatewayError.disconnected)
+            let err: any Error =
+                waiter.dispatched
+                ? ChatSendDispatchError(underlying: GatewayError.disconnected, dispatched: true)
+                : GatewayError.disconnected
+            waiter.continuation.resume(throwing: err)
         }
     }
 
-    private func failRequest(_ id: String, with error: any Error) {
+    func failRequest(_ id: String, with error: any Error) {
         guard let waiter = pending.removeValue(forKey: id) else { return }
         waiter.timeout.cancel()
-        waiter.continuation.resume(throwing: error)
+        let err: any Error =
+            waiter.dispatched ? ChatSendDispatchError(underlying: error, dispatched: true) : error
+        waiter.continuation.resume(throwing: err)
     }
 
     func transition(_ next: ConnectionState) {
@@ -400,7 +367,7 @@ actor GatewayClient {
 
     private func removeSubscriber(_ id: UUID) { subscribers.removeValue(forKey: id) }
 
-    private func logRPC(
+    func logRPC(
         _ method: GatewayMethod, started: ContinuousClock.Instant, failure: DiagnosticEvent.RPCFailure?
     ) {
         let elapsed = started.duration(to: .now).components

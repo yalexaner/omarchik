@@ -143,7 +143,8 @@ extension ChatStore {
         scheduleRefresh(selectedKey, includeSessions: true)
         for key in chats.keys where key != selectedKey {
             let hasPending = chats[key]?.finishedReplies.isEmpty == false
-            if chats[key]?.run != nil || hasPending {
+            let hasAmbiguousLocal = chats[key]?.localTurns.contains { $0.state == .ambiguous } == true
+            if chats[key]?.run != nil || hasPending || hasAmbiguousLocal {
                 scheduleRefresh(key, includeSessions: false, reconcileRun: true)
             }
         }
