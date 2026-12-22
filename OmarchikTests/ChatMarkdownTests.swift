@@ -328,4 +328,22 @@ struct ChatMarkdownTests {
         state.expire(nonce: afterChange)
         #expect(state.copied == false)
     }
+
+    @MainActor
+    @Test func markdownEvictionOnlyTargetsIdlePresentationsAndResetClearsMounted() {
+        let state = ChatTranscriptUIState()
+        let keys = (0..<60).map { ChatTranscriptUIState.scopedKey(rowID: "r1", child: "prose-\($0)") }
+        let mounted = keys.map { state.retainMarkdownPresentation(for: $0) }
+        for (index, key) in keys.enumerated() {
+            #expect(state.markdownPresentation(for: key) === mounted[index])
+        }
+        for key in keys { state.releaseMarkdownPresentation(for: key) }
+        // Oldest 12 idle entries are evicted; newest 48 survive.
+        #expect(state.markdownPresentation(for: keys[0]) !== mounted[0])
+        #expect(state.markdownPresentation(for: keys[59]) === mounted[59])
+
+        let active = state.retainMarkdownPresentation(for: keys[59])
+        state.reset()
+        #expect(state.markdownPresentation(for: keys[59]) !== active)
+    }
 }

@@ -5,131 +5,202 @@ import UIKit
 @testable import Omarchik
 
 struct TranscriptPerformanceTests {
-    @Test func tailFollowsLayoutButYieldsToSmallUpwardDragDuringStreaming() {
-        let start = ChatTailFollow.Viewport(offset: 500, height: 500, contentHeight: 1_000, bottomInset: 0)
-        let keyboard = ChatTailFollow.Viewport(offset: 500, height: 250, contentHeight: 1_000, bottomInset: 0)
-        let caughtUp = ChatTailFollow.Viewport(offset: 750, height: 250, contentHeight: 1_000, bottomInset: 0)
-        let dragging = ChatTailFollow.Viewport(offset: 741, height: 250, contentHeight: 1_030, bottomInset: 0)
-        let prepended = ChatTailFollow.Viewport(offset: 841, height: 250, contentHeight: 1_130, bottomInset: 0)
-        var follow = ChatTailFollow()
-        let followsKeyboard = follow.update(from: start, to: keyboard)
-        #expect(followsKeyboard)
-        #expect(!follow.showReturnButton)
-        _ = follow.update(from: keyboard, to: caughtUp)
+    @Test func viewportDistanceFromRealBottomExcludesFooterAndMatchesUIKitInsets() {
+        // Reproduces the v1.2 210 pt inset bug coordinates with UIKit bounds (874) and adjusted bottom inset (94).
+        let atBottom = TranscriptViewport(
+            offsetY: 3_931, boundsHeight: 874, topInset: 116, bottomInset: 94,
+            contentHeight: 4_711, footerSpacerHeight: 0
+        )
+        #expect(atBottom.distanceFromRealBottom == 0)
+        #expect(atBottom.targetOffsetForRealBottom == 3_931)
 
-        follow.isUserScrolling = true
-        let followsDrag = follow.update(from: caughtUp, to: dragging)
-        #expect(!followsDrag)
-        follow.isUserScrolling = false
-        #expect(!follow.canScroll && follow.showReturnButton)
-        let followsPrepend = follow.update(from: dragging, to: prepended)
-        #expect(!followsPrepend)
-        #expect(follow.showReturnButton)
-
-        follow.returnToTail()
-        #expect(follow.canScroll && !follow.showReturnButton)
+        // Footer spacer height never counts toward distanceFromRealBottom.
+        let withFooter = TranscriptViewport(
+            offsetY: 3_931, boundsHeight: 874, topInset: 116, bottomInset: 94,
+            contentHeight: 5_211, footerSpacerHeight: 500
+        )
+        #expect(withFooter.realContentEndY == 4_711)
+        #expect(withFooter.distanceFromRealBottom == 0)
     }
 
-    @Test func interactiveKeyboardDismissalDistinguishesLayoutFromUpwardDrag() {
-        let keyboard = ChatTailFollow.Viewport(offset: 750, height: 250, contentHeight: 1_000, bottomInset: 0)
-        let resized = ChatTailFollow.Viewport(offset: 700, height: 300, contentHeight: 1_000, bottomInset: 0)
-        let dragged = ChatTailFollow.Viewport(offset: 690, height: 300, contentHeight: 1_000, bottomInset: 0)
-        var resizeOnly = ChatTailFollow()
-        resizeOnly.isUserScrolling = true
-        _ = resizeOnly.update(from: keyboard, to: resized)
-        resizeOnly.isUserScrolling = false
-        #expect(!resizeOnly.showReturnButton)
-        let streamed = ChatTailFollow.Viewport(offset: 700, height: 300, contentHeight: 1_030, bottomInset: 0)
-        let followsStream = resizeOnly.update(from: resized, to: streamed)
-        #expect(followsStream)
-
-        var interactiveDrag = ChatTailFollow()
-        interactiveDrag.isUserScrolling = true
-        _ = interactiveDrag.update(from: keyboard, to: dragged)
-        interactiveDrag.isUserScrolling = false
-        #expect(interactiveDrag.showReturnButton)
-        #expect(!interactiveDrag.canScroll)
-    }
-
-    @Test func gestureEndReattachesAfterReturningToGrowingTailButPassiveResizeDoesNot() {
-        let start = ChatTailFollow.Viewport(offset: 500, height: 500, contentHeight: 1_000, bottomInset: 0)
-        let dragged = ChatTailFollow.Viewport(offset: 480, height: 500, contentHeight: 1_000, bottomInset: 0)
-        let reached = ChatTailFollow.Viewport(offset: 520, height: 500, contentHeight: 1_020, bottomInset: 0)
-        let streamed = ChatTailFollow.Viewport(offset: 520, height: 500, contentHeight: 1_050, bottomInset: 0)
-        var follow = ChatTailFollow()
-        follow.beginInteraction(at: start)
-        _ = follow.update(from: start, to: dragged)
-        #expect(follow.showReturnButton)
-        follow.endInteraction(at: reached)
-        let followsStream = follow.update(from: reached, to: streamed)
-        #expect(followsStream && !follow.showReturnButton)
-
-        var passive = ChatTailFollow()
-        passive.beginInteraction(at: start)
-        _ = passive.update(from: start, to: dragged)
-        let resized = ChatTailFollow.Viewport(offset: 480, height: 520, contentHeight: 1_000, bottomInset: 0)
-        passive.endInteraction(at: resized)
-        let grew = ChatTailFollow.Viewport(offset: 480, height: 520, contentHeight: 1_050, bottomInset: 0)
-        let followedResize = passive.update(from: resized, to: grew)
-        #expect(!followedResize && passive.showReturnButton)
-    }
-
-    @Test func shrinkAccountsForOnlyTheResidualUpwardDrag() {
-        let start = ChatTailFollow.Viewport(offset: 1_100, height: 500, contentHeight: 1_600, bottomInset: 0)
-        let combined = ChatTailFollow.Viewport(offset: 850, height: 500, contentHeight: 1_500, bottomInset: 0)
-        let layout = ChatTailFollow.Viewport(offset: 1_000, height: 500, contentHeight: 1_500, bottomInset: 0)
-        let grown = ChatTailFollow.Viewport(offset: 1_000, height: 500, contentHeight: 1_550, bottomInset: 0)
-
-        var drag = ChatTailFollow()
-        drag.beginInteraction(at: start)
-        drag.endInteraction(at: combined)
-        #expect(drag.showReturnButton && !drag.canScroll)
-
-        var passive = ChatTailFollow()
-        passive.beginInteraction(at: start)
-        passive.endInteraction(at: layout)
-        let shouldFollow = passive.update(from: layout, to: grown)
-        #expect(shouldFollow && !passive.showReturnButton)
-    }
-
-    @Test func downwardTravelDoesNotMaskAnUpwardReversalWhileStreaming() {
-        let start = ChatTailFollow.Viewport(offset: 500, height: 500, contentHeight: 1_000, bottomInset: 0)
-        let down = ChatTailFollow.Viewport(offset: 550, height: 500, contentHeight: 1_100, bottomInset: 0)
-        let reversal = ChatTailFollow.Viewport(offset: 540, height: 500, contentHeight: 1_120, bottomInset: 0)
-        var follow = ChatTailFollow()
-        follow.beginInteraction(at: start)
-        _ = follow.update(from: start, to: down)
-        _ = follow.update(from: down, to: reversal)
-        follow.endInteraction(at: reversal)
-        #expect(follow.showReturnButton)
-        #expect(!follow.canScroll)
-    }
-
-    @Test func slowDragAccumulatesButOscillatingJitterDoesNotDetach() {
-        func viewport(_ offset: CGFloat) -> ChatTailFollow.Viewport {
-            .init(offset: offset, height: 500, contentHeight: 1_000, bottomInset: 0)
+    @Test func returnButtonHysteresisAndEmptyGuard() {
+        var state = TranscriptScrollState()
+        func vp(_ distance: CGFloat, contentHeight: CGFloat = 1_000) -> TranscriptViewport {
+            TranscriptViewport(
+                offsetY: 500 - distance, boundsHeight: 500, contentHeight: contentHeight
+            )
         }
-        var slow = ChatTailFollow()
-        var previous = viewport(500)
-        slow.beginInteraction(at: previous)
-        for sample in 1...8 {
-            let current = viewport(500 - CGFloat(sample) / 4)
-            _ = slow.update(from: previous, to: current)
-            previous = current
-        }
-        slow.endInteraction(at: previous)
-        #expect(slow.showReturnButton && !slow.canScroll)
+        state.updateVisibility(viewport: vp(100), hasMessages: false)
+        #expect(!state.showReturnButton)
+        state.updateVisibility(viewport: vp(48), hasMessages: true)
+        #expect(!state.showReturnButton)
+        state.updateVisibility(viewport: vp(49), hasMessages: true)
+        #expect(state.showReturnButton)
+        // Band (20, 48] retains previous visibility.
+        state.updateVisibility(viewport: vp(30), hasMessages: true)
+        #expect(state.showReturnButton)
+        state.updateVisibility(viewport: vp(20), hasMessages: true)
+        #expect(!state.showReturnButton)
+        state.updateVisibility(viewport: vp(35), hasMessages: true)
+        #expect(!state.showReturnButton)
+    }
 
-        var jitter = ChatTailFollow()
-        jitter.beginInteraction(at: viewport(500))
-        for _ in 0..<8 {
-            _ = jitter.update(from: viewport(500), to: viewport(499.75))
-            _ = jitter.update(from: viewport(499.75), to: viewport(500))
+    @Test func manualScrollCancelsActiveOperationsAndNeverReArmsAutoFollow() {
+        var state = TranscriptScrollState()
+        let openGen = state.beginInitialOpen()
+        #expect(openGen != nil)
+        // Reentrant beginInitialOpen while active must return nil instead of restarting generation.
+        #expect(state.beginInitialOpen() == nil)
+        state.beginManualScroll()
+        #expect(state.operation == .idle)
+        #expect(state.hasCompletedInitialPositioning)
+        #expect(state.beginInitialOpen() == nil)
+        state.endManualScroll()
+
+        let jumpGen = state.beginJumpToBottom()
+        #expect(state.operation == .jumpToBottom(generation: jumpGen))
+        state.beginManualScroll()
+        #expect(state.operation == .idle)
+        state.endManualScroll()
+        // Reaching bottom hides pill without starting any follow operation.
+        state.updateVisibility(
+            viewport: TranscriptViewport(offsetY: 500, boundsHeight: 500, contentHeight: 1_000),
+            hasMessages: true
+        )
+        #expect(!state.showReturnButton && state.operation == .idle)
+
+        state.resetForSession()
+        #expect(!state.hasCompletedInitialPositioning && state.beginInitialOpen() != nil)
+    }
+
+    @Test @MainActor func uiStateHoistsRowStateAndSkipsFullRebuildOnLiveDelta() {
+        let state = ChatTranscriptUIState()
+        var chat = Chat()
+        chat.messages = [ChatMessage(role: "user", id: "u0", content: [.text("Prior")])]
+        chat.run = StreamingReply(id: "r1")
+        chat.run?.text = "Hello"
+        let firstIDs = state.syncTimeline(scopeKey: "conn1::s1", chat: chat, isConnected: false)
+        #expect(state.structuralBuildCount == 1)
+        let priorID = firstIDs.first
+        let rowID = firstIDs.last
+
+        // Live delta + offline->online transition patches active row AND updates earlier row connectivity.
+        chat.run?.text = "Hello world"
+        let secondIDs = state.syncTimeline(scopeKey: "conn1::s1", chat: chat, isConnected: true)
+        #expect(secondIDs == firstIDs)
+        #expect(state.structuralBuildCount == 1)
+        if let priorID { #expect(state.box(for: priorID)?.isConnected == true) }
+        if let rowID, case .assistantTurn(let turn) = state.box(for: rowID)?.item {
+            #expect(turn.liveState?.text == "Hello world")
+        } else {
+            Issue.record("Expected patched live assistantTurn")
         }
-        jitter.endInteraction(at: viewport(500))
-        let grew = ChatTailFollow.Viewport(offset: 500, height: 500, contentHeight: 1_030, bottomInset: 0)
-        let followsGrowth = jitter.update(from: viewport(500), to: grew)
-        #expect(followsGrowth && !jitter.showReturnButton)
+
+        // Semantic tool keys unify live and persisted tool calls when callID is non-empty, and isolate empty callIDs.
+        let liveKey = ChatTurnWorkKeys.toolKey(rowID: "r1", kind: .call, callID: "c1", name: "bash", fallback: "live-0")
+        let stepKey = ChatTurnWorkKeys.toolKey(rowID: "r1", kind: .call, callID: "c1", name: "bash", fallback: "step-0")
+        #expect(liveKey != nil && liveKey == stepKey)
+        let emptyA = ChatTurnWorkKeys.toolKey(rowID: "r1", kind: .call, callID: "", name: "bash", fallback: "step-0")
+        let emptyB = ChatTurnWorkKeys.toolKey(rowID: "r1", kind: .call, callID: "", name: "bash", fallback: "step-1")
+        #expect(emptyA != emptyB)
+
+        // Removing rows prunes hoisted state.
+        if let rowID { state.toggleCompletedExpanded(turnID: rowID) }
+        chat.run = nil
+        _ = state.syncTimeline(scopeKey: "conn1::s1", chat: chat, isConnected: true)
+        #expect(state.structuralBuildCount == 2)
+        if let rowID { #expect(!state.isCompletedExpanded(turnID: rowID)) }
+    }
+
+    @Test @MainActor func collectionControllerAppliesInitialEmptySnapshotAndReconfiguresOnScopeChange() async throws {
+        let state = ChatTranscriptUIState()
+        let controller = ChatTranscriptViewController(uiState: state)
+        controller.loadViewIfNeeded()
+        func makeConfig(scope: String, chat: Chat, jumpNonce: Int = 0) -> ChatTranscriptCollectionView {
+            ChatTranscriptCollectionView(
+                scopeKey: scope, chat: chat, isConnected: true,
+                hasMeasuredComposerInset: true, composerInset: 60,
+                jumpToBottomNonce: jumpNonce, reduceMotion: true, uiState: state,
+                loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {},
+                onRefresh: {}, onReturnButtonVisibilityChange: { _ in }
+            )
+        }
+        var loadingChat = Chat()
+        loadingChat.loading = true
+        controller.apply(makeConfig(scope: "c1::s1", chat: loadingChat))
+        while controller.isApplyingSnapshot { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(controller.dataSource?.snapshot().itemIdentifiers == [.emptyState(scope: "c1::s1")])
+
+        var populated = Chat()
+        populated.messages = [ChatMessage(role: "user", id: "u1", content: [.text("Hi")])]
+        populated.hasCompletedInitialLoad = true
+        controller.apply(makeConfig(scope: "c1::s1", chat: populated, jumpNonce: 1))
+        // Drag while snapshot is in flight invalidates the queued jump.
+        if let listView = controller.collectionView { controller.scrollViewWillBeginDragging(listView) }
+        while controller.isApplyingSnapshot { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(controller.scrollState.operation == .idle)
+
+        controller.apply(makeConfig(scope: "c2::s1", chat: Chat(), jumpNonce: 1))
+        while controller.isApplyingSnapshot { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(controller.dataSource?.snapshot().itemIdentifiers == [.emptyState(scope: "c2::s1")])
+        controller.teardown()
+    }
+
+    @Test @MainActor func queuedUpdatesKeepBoxIdentityAndHeaderReconfigureKeepsAnchor() async throws {
+        let state = ChatTranscriptUIState()
+        let controller = ChatTranscriptViewController(uiState: state)
+        controller.loadViewIfNeeded()
+        controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        controller.view.layoutIfNeeded()
+        func makeConfig(chat: Chat) -> ChatTranscriptCollectionView {
+            ChatTranscriptCollectionView(
+                scopeKey: "c1::s1", chat: chat, isConnected: true,
+                hasMeasuredComposerInset: true, composerInset: 60,
+                jumpToBottomNonce: 0, reduceMotion: true, uiState: state,
+                loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {},
+                onRefresh: {}, onReturnButtonVisibilityChange: { _ in }
+            )
+        }
+        var chatA = Chat()
+        chatA.messages = [ChatMessage(role: "user", id: "u1", content: [.text("Initial")])]
+        chatA.olderPage = .tail
+        chatA.loading = true
+        chatA.hasCompletedInitialLoad = true
+        controller.apply(makeConfig(chat: chatA))
+        while controller.isApplyingSnapshot { try await Task.sleep(for: .milliseconds(5)) }
+        let rowID = try #require(controller.lastItemIDs.first)
+        let originalBox = try #require(state.box(for: rowID))
+
+        // While a snapshot is in flight, queue empty then updated [u1]; box identity must survive.
+        controller.isApplyingSnapshot = true
+        controller.apply(makeConfig(chat: Chat()))
+        var chatAUpdated = chatA
+        chatAUpdated.messages = [ChatMessage(role: "user", id: "u1", content: [.text("Updated")])]
+        controller.apply(makeConfig(chat: chatAUpdated))
+        controller.isApplyingSnapshot = false
+        controller.onSnapshotApplied()
+        while controller.isApplyingSnapshot { try await Task.sleep(for: .milliseconds(5)) }
+        let drainedBox = try #require(state.box(for: rowID))
+        #expect(drainedBox === originalBox)
+        if case .user(_, let msg) = drainedBox.item {
+            #expect(msg.content == [.text("Updated")])
+        } else {
+            Issue.record("Expected updated user row in retained box")
+        }
+
+        // Loading-only header reconfigure after prepend must keep snapshotGeneration and prependAnchor alive.
+        controller.prependAnchor = ChatTranscriptViewController.PrependAnchor(
+            rowID: rowID, relativeMinY: 40,
+            interactionGeneration: controller.scrollState.userInteractionGeneration,
+            snapshotGeneration: controller.snapshotGeneration
+        )
+        let genBefore = controller.snapshotGeneration
+        chatAUpdated.loading = false
+        controller.apply(makeConfig(chat: chatAUpdated))
+        while controller.isApplyingSnapshot { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(controller.snapshotGeneration == genBefore)
+        #expect(controller.prependAnchor?.rowID == rowID)
+        controller.teardown()
     }
 
     @Test(arguments: [false, true])
@@ -271,5 +342,32 @@ struct TranscriptPerformanceTests {
         #expect(first === second)
         #expect(first !== smaller)
         #expect(first.width == 24 && smaller.width == 8)
+    }
+
+    @MainActor
+    @Test func mountedImagePreviewsSurviveLRUEvictionUntilReleased() {
+        let state = ChatTranscriptUIState()
+        var chat = Chat()
+        chat.messages = [ChatMessage(role: "user", id: "u0", content: [.remoteImage("media://m0")])]
+        let rowID = state.syncTimeline(scopeKey: "c1::s1", chat: chat, isConnected: true)[0]
+        let key = ChatTranscriptUIState.scopedKey(rowID: rowID, child: "img")
+        let remote = [ChatImageAttachment(id: 0, content: .remote(source: "media://m0", messageID: "u0"))]
+        let payload = Data("PREVIEW_BYTES".utf8)
+
+        state.retainImagePreviews(for: key)
+        state.storeImagePreview(payload, for: remote[0], key: key, images: remote)
+        for idx in 0..<60 {
+            let other = [ChatImageAttachment(id: 0, content: .remote(source: "media://o\(idx)", messageID: "m\(idx)"))]
+            _ = state.imagePreviews(for: "idle-\(idx)", images: other)
+        }
+        #expect(state.hasImagePreviewEntry(for: key))
+        #expect(state.imagePreviews(for: key, images: remote).preview(for: remote[0]) == payload)
+
+        state.releaseImagePreviews(for: key)
+        for idx in 60..<110 {
+            let other = [ChatImageAttachment(id: 0, content: .remote(source: "media://o\(idx)", messageID: "m\(idx)"))]
+            _ = state.imagePreviews(for: "idle-\(idx)", images: other)
+        }
+        #expect(!state.hasImagePreviewEntry(for: key))
     }
 }

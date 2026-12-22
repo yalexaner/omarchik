@@ -1,0 +1,371 @@
+import SwiftUI
+import UIKit
+
+@MainActor
+final class TranscriptCollectionView: UICollectionView {
+    var onLayoutSubviews: (() -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayoutSubviews?()
+    }
+}
+
+@MainActor
+struct TranscriptHostedRow: View {
+    let rowID: String
+    let uiState: ChatTranscriptUIState
+    let loadImage: ChatImageFetch?
+    let onOpenImage: ((PresentedChatImage) -> Void)?
+
+    var body: some View {
+        if let box = uiState.box(for: rowID) {
+            TranscriptObservedRow(box: box, uiState: uiState, loadImage: loadImage, onOpenImage: onOpenImage)
+        }
+    }
+}
+
+@MainActor
+private struct TranscriptObservedRow: View {
+    let box: ChatTranscriptRowBox
+    let uiState: ChatTranscriptUIState
+    let loadImage: ChatImageFetch?
+    let onOpenImage: ((PresentedChatImage) -> Void)?
+
+    var body: some View {
+        switch box.item {
+        case .user(let id, let message):
+            UserMessageView(
+                message: message, isConnected: box.isConnected,
+                loadImage: loadImage, onOpenImage: onOpenImage,
+                rowID: id, uiState: uiState
+            )
+        case .assistantTurn(let turn):
+            AssistantTurnView(
+                turn: turn, isConnected: box.isConnected,
+                loadImage: loadImage, onOpenImage: onOpenImage,
+                uiState: uiState
+            )
+        case .standalone(let id, let message):
+            StandaloneMessageView(
+                message: message, isConnected: box.isConnected,
+                loadImage: loadImage, onOpenImage: onOpenImage,
+                rowID: id, uiState: uiState
+            )
+        }
+    }
+}
+
+@MainActor
+struct TranscriptEmptyStateView: View {
+    let isLoading: Bool
+    let historyError: String?
+    let onRetry: () -> Void
+
+    var body: some View {
+        if isLoading {
+            ProgressView().frame(maxWidth: .infinity).padding(.vertical, 32)
+        } else if let historyError {
+            ContentUnavailableView {
+                Label("Couldn’t load the conversation", systemImage: "exclamationmark.bubble")
+            } description: {
+                Text(historyError)
+            } actions: {
+                Button("Try Again", action: onRetry)
+            }
+        } else {
+            ContentUnavailableView("Start the conversation", systemImage: "text.bubble")
+        }
+    }
+}
+
+extension ChatTranscriptViewController {
+    func makeLayout() -> UICollectionViewLayout {
+        var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
+        listConfig.showsSeparators = false
+        listConfig.backgroundColor = .clear
+        return UICollectionViewCompositionalLayout { [weak self] _, environment in
+            let section = NSCollectionLayoutSection.list(using: listConfig, layoutEnvironment: environment)
+            section.interGroupSpacing = 18
+            section.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)
+            let footerHeight = max(0.001, self?.footerSpacerHeight ?? 0)
+            let footerSize = NSCollectionLayoutSize(
+                widthDimension: .fractionalWidth(1.0), heightDimension: .absolute(footerHeight)
+            )
+            let footer = NSCollectionLayoutBoundarySupplementaryItem(
+                layoutSize: footerSize, elementKind: UICollectionView.elementKindSectionFooter, alignment: .bottom
+            )
+            section.boundarySupplementaryItems = [footer]
+            return section
+        }
+    }
+
+    func configureDataSource(for listView: UICollectionView) {
+        let rowReg = makeRowRegistration()
+        let headerReg = makeHeaderRegistration()
+        let emptyReg = makeEmptyRegistration()
+        let footerReg = UICollectionView.SupplementaryRegistration<UICollectionReusableView>(
+            elementKind: UICollectionView.elementKindSectionFooter
+        ) { view, _, _ in
+            view.backgroundColor = .clear
+            view.isUserInteractionEnabled = false
+        }
+        let source = UICollectionViewDiffableDataSource<Section, CellID>(
+            collectionView: listView
+        ) { [weak self] target, indexPath, cellID in
+            switch cellID {
+            case .loadEarlier:
+                return target.dequeueConfiguredReusableCell(
+                    using: headerReg, for: indexPath, item: self?.lastIsLoading ?? false
+                )
+            case .emptyState:
+                return target.dequeueConfiguredReusableCell(using: emptyReg, for: indexPath, item: ())
+            case .row(_, let rowID):
+                return target.dequeueConfiguredReusableCell(using: rowReg, for: indexPath, item: rowID)
+            }
+        }
+        source.supplementaryViewProvider = { target, _, indexPath in
+            target.dequeueConfiguredReusableSupplementary(using: footerReg, for: indexPath)
+        }
+        dataSource = source
+    }
+
+    private func makeRowRegistration() -> UICollectionView.CellRegistration<UICollectionViewCell, String> {
+        UICollectionView.CellRegistration { [weak self] cell, _, rowID in
+            guard let self else { return }
+            cell.backgroundConfiguration = .clear()
+            cell.contentConfiguration = UIHostingConfiguration {
+                TranscriptHostedRow(
+                    rowID: rowID, uiState: self.uiState,
+                    loadImage: self.loadImage, onOpenImage: self.onOpenImage
+                )
+            }
+            .margins(.all, 0)
+        }
+    }
+
+    private func makeHeaderRegistration() -> UICollectionView.CellRegistration<UICollectionViewCell, Bool> {
+        UICollectionView.CellRegistration { [weak self] cell, _, loading in
+            guard let self else { return }
+            cell.backgroundConfiguration = .clear()
+            cell.contentConfiguration = UIHostingConfiguration {
+                Button("Load Earlier Messages") { [weak self] in self?.onLoadEarlier?() }
+                    .disabled(loading)
+                    .frame(maxWidth: .infinity)
+            }
+            .margins(.all, 0)
+        }
+    }
+
+    private func makeEmptyRegistration() -> UICollectionView.CellRegistration<UICollectionViewCell, Void> {
+        UICollectionView.CellRegistration { [weak self] cell, _, _ in
+            guard let self else { return }
+            cell.backgroundConfiguration = .clear()
+            cell.contentConfiguration = UIHostingConfiguration {
+                TranscriptEmptyStateView(
+                    isLoading: self.lastIsLoading,
+                    historyError: self.lastHistoryError,
+                    onRetry: { [weak self] in self?.triggerRefresh() }
+                )
+            }
+            .margins(.all, 0)
+        }
+    }
+
+    func applySnapshot(
+        scopeKey: String, itemIDs: [String], hasOlderPage: Bool,
+        reconfigureLoadEarlier: Bool, reconfigureEmptyState: Bool
+    ) {
+        guard let dataSource else { return }
+        var snapshot = NSDiffableDataSourceSnapshot<Section, CellID>()
+        snapshot.appendSections([.main])
+        if hasOlderPage { snapshot.appendItems([.loadEarlier(scope: scopeKey)], toSection: .main) }
+        if itemIDs.isEmpty {
+            snapshot.appendItems([.emptyState(scope: scopeKey)], toSection: .main)
+        } else {
+            snapshot.appendItems(itemIDs.map { .row(scope: scopeKey, id: $0) }, toSection: .main)
+        }
+        let existing = Set(dataSource.snapshot().itemIdentifiers)
+        if reconfigureLoadEarlier, hasOlderPage, existing.contains(.loadEarlier(scope: scopeKey)) {
+            snapshot.reconfigureItems([.loadEarlier(scope: scopeKey)])
+        }
+        if reconfigureEmptyState, itemIDs.isEmpty, existing.contains(.emptyState(scope: scopeKey)) {
+            snapshot.reconfigureItems([.emptyState(scope: scopeKey)])
+        }
+        isApplyingSnapshot = true
+        UIView.performWithoutAnimation {
+            dataSource.apply(snapshot, animatingDifferences: false) { [weak self] in
+                guard let self, !self.isTornDown else { return }
+                self.isApplyingSnapshot = false
+                if self.pendingConfig == nil {
+                    self.collectionView?.layoutIfNeeded()
+                }
+                self.onSnapshotApplied()
+            }
+        }
+    }
+
+    func capturePrependAnchorIfNeeded(
+        previousIDs: [String], nextIDs: [String], previousHasOlderPage: Bool, nextHasOlderPage: Bool
+    ) {
+        guard let listView = collectionView, !scrollState.isUserDragging, !listView.isDecelerating,
+            !previousIDs.isEmpty, !nextIDs.isEmpty
+        else { return }
+        let unobscured = unobscuredRect(in: listView)
+        let visibleRows = listView.indexPathsForVisibleItems.sorted().compactMap { indexPath -> (String, CGRect)? in
+            guard case .row(_, let id) = dataSource?.itemIdentifier(for: indexPath),
+                let attrs = listView.layoutAttributesForItem(at: indexPath),
+                attrs.frame.intersects(unobscured)
+            else { return nil }
+            return (id, attrs.frame)
+        }
+        guard let firstVisible = visibleRows.first else { return }
+        let headerChanged = previousHasOlderPage != nextHasOlderPage
+        let prevIdx = previousIDs.firstIndex(of: firstVisible.0) ?? 0
+        let nextIdx = nextIDs.firstIndex(of: firstVisible.0)
+        let prefixChanged =
+            headerChanged
+            || (nextIdx.map { Array(nextIDs.prefix($0)) != Array(previousIDs.prefix(prevIdx)) } ?? true)
+        guard prefixChanged else { return }
+
+        let nextSet = Set(nextIDs)
+        let chosen: (String, CGRect)? =
+            visibleRows.first(where: { nextSet.contains($0.0) })
+            ?? nearestSurvivingRow(around: prevIdx, in: previousIDs, nextSet: nextSet, fallbackFrame: firstVisible.1)
+        guard let anchor = chosen else { return }
+        prependAnchor = PrependAnchor(
+            rowID: anchor.0, relativeMinY: anchor.1.minY - listView.contentOffset.y,
+            interactionGeneration: scrollState.userInteractionGeneration,
+            snapshotGeneration: snapshotGeneration
+        )
+    }
+
+    private func nearestSurvivingRow(
+        around index: Int, in previousIDs: [String], nextSet: Set<String>, fallbackFrame: CGRect
+    ) -> (String, CGRect)? {
+        for offset in 1..<previousIDs.count {
+            if index + offset < previousIDs.count, nextSet.contains(previousIDs[index + offset]) {
+                return (previousIDs[index + offset], fallbackFrame)
+            }
+            if index - offset >= 0, nextSet.contains(previousIDs[index - offset]) {
+                return (previousIDs[index - offset], fallbackFrame)
+            }
+        }
+        return nil
+    }
+
+    func reapplyPrependAnchorIfNeeded() {
+        guard let anchor = prependAnchor, let listView = collectionView, let dataSource else { return }
+        guard !scrollState.isUserDragging, !listView.isDecelerating,
+            anchor.interactionGeneration == scrollState.userInteractionGeneration,
+            anchor.snapshotGeneration == snapshotGeneration
+        else {
+            prependAnchor = nil
+            return
+        }
+        guard let indexPath = dataSource.indexPath(for: .row(scope: lastScopeKey, id: anchor.rowID)),
+            let attrs = listView.layoutAttributesForItem(at: indexPath)
+        else {
+            prependAnchor = nil
+            return
+        }
+        let viewport = currentViewport(listView)
+        let clamped = min(viewport.maximumOffsetY, max(viewport.minimumOffsetY, attrs.frame.minY - anchor.relativeMinY))
+        if abs(listView.contentOffset.y - clamped) > 0.5 {
+            listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: clamped), animated: false)
+        }
+    }
+
+    func lastRealRowMaxY(in listView: UICollectionView) -> CGFloat? {
+        guard let lastID = lastItemIDs.last,
+            let lastPath = dataSource?.indexPath(for: .row(scope: lastScopeKey, id: lastID))
+        else { return nil }
+        return listView.layoutAttributesForItem(at: lastPath)?.frame.maxY
+    }
+
+    func hasVisibleRealRow(in listView: UICollectionView) -> Bool {
+        let unobscured = unobscuredRect(in: listView)
+        return listView.indexPathsForVisibleItems.contains { indexPath in
+            guard case .row = dataSource?.itemIdentifier(for: indexPath) else { return false }
+            return listView.layoutAttributesForItem(at: indexPath)?.frame.intersects(unobscured) ?? false
+        }
+    }
+
+    func isLastRowMaterialized(in listView: UICollectionView) -> Bool {
+        guard let lastID = lastItemIDs.last,
+            let lastPath = dataSource?.indexPath(for: .row(scope: lastScopeKey, id: lastID)),
+            listView.indexPathsForVisibleItems.contains(lastPath),
+            let attrs = listView.layoutAttributesForItem(at: lastPath)
+        else { return false }
+        return attrs.frame.intersects(unobscuredRect(in: listView))
+    }
+
+    func ensureLastRowAligned(in listView: UICollectionView) {
+        let viewport = currentViewport(listView)
+        let needsAlign =
+            !isLastRowMaterialized(in: listView)
+            || abs(listView.contentOffset.y - viewport.targetOffsetForRealBottom) > 1
+        guard needsAlign else { return }
+        listView.setContentOffset(
+            CGPoint(x: listView.contentOffset.x, y: viewport.targetOffsetForRealBottom), animated: false
+        )
+        guard !isLastRowMaterialized(in: listView),
+            let lastID = lastItemIDs.last,
+            let lastPath = dataSource?.indexPath(for: .row(scope: lastScopeKey, id: lastID))
+        else { return }
+        listView.scrollToItem(at: lastPath, at: .bottom, animated: false)
+        listView.layoutIfNeeded()
+    }
+
+    func unobscuredRect(in listView: UICollectionView) -> CGRect {
+        let height = max(
+            0, listView.bounds.height - listView.adjustedContentInset.top - listView.adjustedContentInset.bottom
+        )
+        return CGRect(
+            x: listView.contentOffset.x,
+            y: listView.contentOffset.y + listView.adjustedContentInset.top,
+            width: listView.bounds.width,
+            height: height
+        )
+    }
+
+    func currentViewport(_ listView: UICollectionView) -> TranscriptViewport {
+        TranscriptViewport(
+            offsetY: listView.contentOffset.y,
+            boundsHeight: listView.bounds.height,
+            topInset: listView.adjustedContentInset.top,
+            bottomInset: listView.adjustedContentInset.bottom,
+            contentHeight: listView.contentSize.height,
+            footerSpacerHeight: footerSpacerHeight
+        )
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        prependAnchor = nil
+        pendingJump = nil
+        activeCorrectionPasses = 0
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        scrollState.beginManualScroll()
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { scrollState.endManualScroll() }
+        updateReturnButtonVisibility()
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        scrollState.endManualScroll()
+        updateReturnButtonVisibility()
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        if case .jumpToBottom(let gen) = scrollState.operation {
+            activeCorrectionPasses = 2
+            scheduleBoundedBottomCorrection(operation: .jumpToBottom(generation: gen))
+        }
+        updateReturnButtonVisibility()
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) { updateReturnButtonVisibility() }
+}
