@@ -127,8 +127,9 @@ struct ChatTimelineBuildState {
                         draft.overlayFinal = finalMsg
                     }
                     draft.liveState = LiveTurnState(
-                        runId: reply.id, phase: reply.phase, text: reply.text,
-                        activityBlocks: reply.activityBlocks, endState: reply.endState
+                        runId: reply.id, logicalID: reply.logicalID, phase: reply.phase, text: reply.text,
+                        activityBlocks: reply.activityBlocks, endState: reply.endState,
+                        replaceRevision: reply.replaceRevision
                     )
                 }
                 entries[index] = .turn(draft)
@@ -140,8 +141,9 @@ struct ChatTimelineBuildState {
             rows: [],
             precedingUser: matchingUser(for: candidates),
             liveState: LiveTurnState(
-                runId: reply.id, phase: reply.phase, text: reply.text,
-                activityBlocks: reply.activityBlocks, endState: reply.endState
+                runId: reply.id, logicalID: reply.logicalID, phase: reply.phase, text: reply.text,
+                activityBlocks: reply.activityBlocks, endState: reply.endState,
+                replaceRevision: reply.replaceRevision
             ),
             overlayFinal: reply.finalMessage,
             pendingAnchor: pending.anchorMessageID
@@ -157,8 +159,9 @@ struct ChatTimelineBuildState {
     mutating func mergeActiveRun(_ run: StreamingReply) {
         let candidates = Set([run.id, run.logicalID].filter { !$0.isEmpty })
         let live = LiveTurnState(
-            runId: run.id, phase: run.phase, text: run.text,
-            activityBlocks: run.activityBlocks, endState: nil
+            runId: run.id, logicalID: run.logicalID, phase: run.phase, text: run.text,
+            activityBlocks: run.activityBlocks, endState: nil,
+            replaceRevision: run.replaceRevision
         )
         if let index = turnIndex(matching: candidates), case .turn(var draft) = entries[index] {
             let hasPersistedFinal = draft.rows.contains { $0.commitsPending(run) }

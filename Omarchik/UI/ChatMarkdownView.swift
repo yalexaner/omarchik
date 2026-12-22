@@ -6,11 +6,13 @@ struct ChatMarkdownView: View {
     private struct SubmissionKey: Equatable {
         let presentationID: ObjectIdentifier
         let source: ChatMarkdownSource
+        let context: ChatMarkdownStreamContext?
     }
 
     let text: String
     var stateKey: String?
     var uiState: ChatTranscriptUIState?
+    var streamContext: ChatMarkdownStreamContext?
     @State private var localPresentation = ChatMarkdownPresentation()
     @State private var mountedKey: String?
     @State private var mountedPresentation: ChatMarkdownPresentation?
@@ -29,29 +31,35 @@ struct ChatMarkdownView: View {
     var body: some View {
         let source = ChatMarkdownSource(text: text)
         let activePresentation = presentation
-        let elements = activePresentation.elements(for: source)
-        let submission = SubmissionKey(presentationID: ObjectIdentifier(activePresentation), source: source)
+        let isLive = streamContext?.isLive ?? false
+        let elements = activePresentation.elements(for: source, context: streamContext)
+        let submission = SubmissionKey(
+            presentationID: ObjectIdentifier(activePresentation), source: source, context: streamContext
+        )
         Group {
             if let elements {
-                ChatMarkdownElements(elements: elements, uiState: uiState)
-            } else if !text.isEmpty {
+                ChatMarkdownElements(
+                    elements: elements, uiState: uiState, presentation: activePresentation, isLive: isLive,
+                    resetToken: activePresentation.resetToken, isTopLevel: true
+                )
+            } else if !text.isEmpty, !isLive {
                 Text(verbatim: text).textSelection(.enabled)
             }
         }
-        .onAppear { mount(source: source) }
-        .onChange(of: stateKey) { _, _ in mount(source: source) }
+        .onAppear { mount(source: source, context: streamContext) }
+        .onChange(of: stateKey) { _, _ in mount(source: source, context: streamContext) }
         .onChange(of: submission) { _, next in
             let current = presentation
             if stateKey != nil, uiState != nil, mountedPresentation !== current {
-                mount(source: next.source)
+                mount(source: next.source, context: next.context)
             } else {
-                current.submit(next.source)
+                current.submit(next.source, context: next.context)
             }
         }
-        .onDisappear { unmount() }
+        .onDisappear { unmount(activePresentation: activePresentation) }
     }
 
-    private func mount(source: ChatMarkdownSource) {
+    private func mount(source: ChatMarkdownSource, context: ChatMarkdownStreamContext?) {
         if let previousKey = mountedKey, previousKey != stateKey {
             uiState?.releaseMarkdownPresentation(for: previousKey)
             mountedKey = nil
@@ -68,29 +76,40 @@ struct ChatMarkdownView: View {
                 mountedKey = stateKey
                 mountedPresentation = active
             }
-            active.submit(source)
+            active.submit(source, context: context)
         } else {
-            localPresentation.submit(source)
+            localPresentation.submit(source, context: context)
         }
     }
 
-    private func unmount() {
+    private func unmount(activePresentation: ChatMarkdownPresentation) {
+        (mountedPresentation ?? activePresentation).cancelPendingWork()
         if let key = mountedKey {
             uiState?.releaseMarkdownPresentation(for: key)
             mountedKey = nil
             mountedPresentation = nil
         }
-        if uiState == nil { localPresentation.cancel() }
     }
 }
 
 private struct ChatMarkdownElements: View {
     let elements: [ChatMarkdownElement]
     var uiState: ChatTranscriptUIState?
+    let presentation: ChatMarkdownPresentation
+    var isLive = false
+    var resetToken = 0
+    var isTopLevel = false
 
     var body: some View {
+        let lastIndex = elements.indices.last
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(elements) { ChatMarkdownElementView(element: $0, uiState: uiState) }
+            ForEach(Array(elements.enumerated()), id: \.element.id) { index, element in
+                let isActiveTrailing = isTopLevel && isLive && index == lastIndex
+                ChatMarkdownElementView(
+                    element: element, uiState: uiState, presentation: presentation, isLive: isLive,
+                    isActiveTrailing: isActiveTrailing, resetToken: resetToken
+                )
+            }
         }
     }
 }
@@ -98,34 +117,54 @@ private struct ChatMarkdownElements: View {
 private struct ChatMarkdownElementView: View {
     let element: ChatMarkdownElement
     var uiState: ChatTranscriptUIState?
+    let presentation: ChatMarkdownPresentation
+    var isLive = false
+    var isActiveTrailing = false
+    var resetToken = 0
 
     var body: some View {
         switch element.kind {
         case .paragraph(let value):
-            Text(value).textSelection(.enabled)
+            if isActiveTrailing {
+                StreamingRevealText(
+                    blockID: element.id, text: value, isLive: isLive,
+                    resetToken: resetToken, presentation: presentation
+                )
+            } else {
+                Text(value).textSelection(.enabled)
+            }
         case .heading(let level, let value):
             Text(value)
                 .font(headingFont(level))
                 .textSelection(.enabled)
                 .padding(.top, level <= 2 ? 4 : 2)
         case .quote(let elements):
-            ChatMarkdownElements(elements: elements, uiState: uiState)
-                .foregroundStyle(.secondary)
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1.5).fill(.separator).frame(width: 3)
-                }
+            ChatMarkdownElements(
+                elements: elements, uiState: uiState, presentation: presentation,
+                isLive: isLive, resetToken: resetToken
+            )
+            .foregroundStyle(.secondary)
+            .padding(.leading, 12)
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1.5).fill(.separator).frame(width: 3)
+            }
         case .list(let items):
             ForEach(items) { item in
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     listMarker(item).foregroundStyle(.secondary)
-                    ChatMarkdownElements(elements: item.blocks, uiState: uiState)
+                    ChatMarkdownElements(
+                        elements: item.blocks, uiState: uiState, presentation: presentation,
+                        isLive: isLive, resetToken: resetToken
+                    )
                 }
             }
         case .rule:
             Divider().padding(.vertical, 4)
         case .code(let code, let language):
-            ChatCodeBlock(code: code, language: language, uiState: uiState)
+            ChatCodeBlock(
+                code: code, language: language, uiState: uiState,
+                isHighlightEligible: !isLive || element.isClosedFence
+            )
         case .table(let table):
             ChatMarkdownTableView(table: table)
         }
@@ -216,9 +255,15 @@ struct CodeCopyState: Equatable, Sendable {
 }
 
 struct ChatCodeBlock: View {
+    private struct HighlightTaskKey: Equatable {
+        let request: ChatCodeHighlightRequest
+        let eligible: Bool
+    }
+
     let code: String
     let language: String
     var uiState: ChatTranscriptUIState?
+    var isHighlightEligible = true
     @State private var copyState = CodeCopyState()
     @State private var highlighted: (request: ChatCodeHighlightRequest, text: AttributedString)?
     @Environment(\.colorScheme) private var colorScheme
@@ -227,10 +272,10 @@ struct ChatCodeBlock: View {
         let request = ChatCodeHighlightRequest(
             source: ChatMarkdownSource(text: code), language: language, isDark: colorScheme == .dark
         )
-        let cached = uiState?.cachedHighlight(for: request)
+        let cached = isHighlightEligible ? uiState?.cachedHighlight(for: request) : nil
         let displayed =
             cached
-            ?? (highlighted?.request == request ? highlighted?.text : nil)
+            ?? (isHighlightEligible && highlighted?.request == request ? highlighted?.text : nil)
             ?? AttributedString(code)
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -260,7 +305,11 @@ struct ChatCodeBlock: View {
         }
         .padding(10)
         .background(.quaternary, in: .rect(cornerRadius: 10))
-        .task(id: request) {
+        .task(id: HighlightTaskKey(request: request, eligible: isHighlightEligible)) {
+            guard isHighlightEligible else {
+                highlighted = nil
+                return
+            }
             if let cached = uiState?.cachedHighlight(for: request) {
                 highlighted = (request, cached)
                 return
