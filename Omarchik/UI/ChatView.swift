@@ -13,6 +13,9 @@ struct ChatView: View {
         let chat = store.chat(session.key)
         let scopeKey = "\(store.connectionVersion.uuidString)::\(session.key)"
         let isConnected = store.connectionState == .connected
+        let sessionSendIntent = store.pendingLocalSendIntent.flatMap {
+            $0.sessionKey == session.key ? $0 : nil
+        }
 
         ChatTranscriptScrollView(
             scopeKey: scopeKey,
@@ -20,13 +23,15 @@ struct ChatView: View {
             isConnected: isConnected,
             hasMeasuredComposerInset: measuredComposerHeight != nil,
             composerInset: measuredComposerHeight ?? 60,
+            pendingLocalSendIntent: sessionSendIntent,
             uiState: uiState,
             loadImage: { source, messageID, variant in
                 try await store.image(source, sessionKey: session.key, messageID: messageID, variant: variant)
             },
             onOpenImage: { presentedImage = $0 },
             onLoadEarlier: { Task { await store.loadOlderMessages(session.key) } },
-            refresh: { await store.refreshChat(session.key) }
+            refresh: { await store.refreshChat(session.key) },
+            onConsumeLocalSendIntent: { store.consumeLocalSendIntent($0) }
         )
         .safeAreaInset(edge: .bottom, spacing: 0) {
             ChatComposerView(session: session, store: store, diagnostics: diagnostics)
