@@ -30,10 +30,30 @@ enum TurnStep: Identifiable, Equatable, Sendable {
 
 struct LiveTurnState: Equatable, Sendable {
     let runId: String
+    let logicalID: String
     let phase: String
     let text: String
     let activityBlocks: [ChatBlock]
     let endState: ChatEvent.State?
+    let replaceRevision: Int
+
+    init(
+        runId: String,
+        logicalID: String? = nil,
+        phase: String,
+        text: String,
+        activityBlocks: [ChatBlock],
+        endState: ChatEvent.State?,
+        replaceRevision: Int = 0
+    ) {
+        self.runId = runId
+        self.logicalID = logicalID ?? runId
+        self.phase = phase
+        self.text = text
+        self.activityBlocks = activityBlocks
+        self.endState = endState
+        self.replaceRevision = replaceRevision
+    }
 
     var isActive: Bool { endState == nil }
 }

@@ -250,8 +250,8 @@ final class ChatTranscriptUIState {
         if box.isConnected != isConnected { box.isConnected = isConnected }
         guard case .assistantTurn(let turn) = box.item else { return }
         let updatedLive = LiveTurnState(
-            runId: run.id, phase: run.phase, text: run.text,
-            activityBlocks: run.activityBlocks, endState: nil
+            runId: run.id, logicalID: run.logicalID, phase: run.phase, text: run.text,
+            activityBlocks: run.activityBlocks, endState: nil, replaceRevision: run.replaceRevision
         )
         guard turn.liveState != updatedLive else { return }
         let patched = AssistantTurn(

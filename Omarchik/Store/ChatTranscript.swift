@@ -357,6 +357,7 @@ struct StreamingReply: Equatable {
     var hasDelta = false
     var activityBlocks: [ChatBlock] = []
     var sawReplaceInLinkEpoch: Int?
+    var replaceRevision = 0
 
     init(id: String, logicalID: String? = nil) {
         self.id = id
@@ -376,6 +377,7 @@ struct StreamingReply: Equatable {
             if event.replace == true {
                 text = delta
                 sawReplaceInLinkEpoch = linkEpoch
+                replaceRevision += 1
                 activityBlocks.removeAll()
             } else {
                 text += delta
