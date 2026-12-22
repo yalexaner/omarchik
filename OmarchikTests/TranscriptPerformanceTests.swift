@@ -120,9 +120,9 @@ struct TranscriptPerformanceTests {
             ChatTranscriptCollectionView(
                 scopeKey: scope, chat: chat, isConnected: true,
                 hasMeasuredComposerInset: true, composerInset: 60,
-                jumpToBottomNonce: jumpNonce, reduceMotion: true, uiState: state,
+                jumpToBottomNonce: jumpNonce, pendingLocalSendIntent: nil, reduceMotion: true, uiState: state,
                 loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {},
-                onRefresh: {}, onReturnButtonVisibilityChange: { _ in }
+                onRefresh: {}, onConsumeLocalSendIntent: { _ in }, onReturnButtonVisibilityChange: { _ in }
             )
         }
         var loadingChat = Chat()
@@ -156,9 +156,9 @@ struct TranscriptPerformanceTests {
             ChatTranscriptCollectionView(
                 scopeKey: "c1::s1", chat: chat, isConnected: true,
                 hasMeasuredComposerInset: true, composerInset: 60,
-                jumpToBottomNonce: 0, reduceMotion: true, uiState: state,
+                jumpToBottomNonce: 0, pendingLocalSendIntent: nil, reduceMotion: true, uiState: state,
                 loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {},
-                onRefresh: {}, onReturnButtonVisibilityChange: { _ in }
+                onRefresh: {}, onConsumeLocalSendIntent: { _ in }, onReturnButtonVisibilityChange: { _ in }
             )
         }
         var chatA = Chat()
@@ -201,6 +201,57 @@ struct TranscriptPerformanceTests {
         #expect(controller.snapshotGeneration == genBefore)
         #expect(controller.prependAnchor?.rowID == rowID)
         controller.teardown()
+    }
+
+    @Test func footerGeometryHandlesSendToTopShrinkSafeFloorAndProgressiveRetirement() {
+        // Short first send at top of viewport.
+        let target = TranscriptFooterGeometry.sendToTopTargetOffset(anchorMinY: 12, topInset: 116)
+        #expect(target == -116)
+        let desiredBottom = target + 874 - 94
+        #expect(
+            TranscriptFooterGeometry.spacerHeight(desiredUnobscuredBottomY: desiredBottom, realContentEndY: 100) == 564)
+        // Streaming grows 1:1, short final holds remaining spacer.
+        #expect(
+            TranscriptFooterGeometry.spacerHeight(desiredUnobscuredBottomY: desiredBottom, realContentEndY: 220) == 444)
+
+        // Zero-spacer shrink with already-clamped offset: preserved 220 (bottom 1000), realEnd 1100 -> 900,
+        // UIKit clamped offset to 120 => grows 100 pt spacer from 0 and restores offset 220.
+        let zeroSpacerShrunk = TranscriptViewport(
+            offsetY: 120, boundsHeight: 874, topInset: 116, bottomInset: 94,
+            contentHeight: 900, footerSpacerHeight: 0
+        )
+        let zeroAdj = TranscriptFooterGeometry.shrinkSafeAdjustment(
+            preservedOffsetY: 220, viewport: zeroSpacerShrunk
+        )
+        #expect(zeroAdj.spacerHeight == 100)
+        #expect(zeroAdj.restoredOffsetY == 220)
+
+        // Existing-spacer shrink: unobscured bottom 1000, realEnd shrinks 700 -> 600 => spacer grows 300 -> 400.
+        let shrunkVP = TranscriptViewport(
+            offsetY: 220, boundsHeight: 874, topInset: 116, bottomInset: 94,
+            contentHeight: 900, footerSpacerHeight: 300
+        )
+        let adj = TranscriptFooterGeometry.shrinkSafeAdjustment(preservedOffsetY: 220, viewport: shrunkVP)
+        #expect(adj.spacerHeight == 400)
+
+        // Progressive retirement on deliberate upward scroll toward history (offsetY drops 220 -> 70).
+        let scrolledUp = TranscriptViewport(
+            offsetY: 70, boundsHeight: 874, topInset: 116, bottomInset: 94,
+            contentHeight: 1_000, footerSpacerHeight: 300
+        )
+        #expect(TranscriptFooterGeometry.retiredSpacerOnScroll(viewport: scrolledUp) == 150)
+
+        // Scrolling further up retires spacer to 0; downward bounce past max never grows spacer.
+        let farUp = TranscriptViewport(
+            offsetY: -100, boundsHeight: 874, topInset: 116, bottomInset: 94,
+            contentHeight: 850, footerSpacerHeight: 150
+        )
+        #expect(TranscriptFooterGeometry.retiredSpacerOnScroll(viewport: farUp) == 0)
+        let bounced = TranscriptViewport(
+            offsetY: 400, boundsHeight: 874, topInset: 116, bottomInset: 94,
+            contentHeight: 1_000, footerSpacerHeight: 300
+        )
+        #expect(TranscriptFooterGeometry.retiredSpacerOnScroll(viewport: bounced) == 300)
     }
 
     @Test(arguments: [false, true])
