@@ -30,7 +30,6 @@ struct UserMessageView: View {
             }
         }
     }
-
 }
 
 enum AssistantTurnPresentation {

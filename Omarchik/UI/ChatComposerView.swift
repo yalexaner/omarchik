@@ -14,6 +14,8 @@ struct ChatComposerView: View {
     @State private var importing = false
     @State private var pendingPastes = 0
     @State private var draftGeneration = 0
+    @Namespace private var composerGlassNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let maximumDraftImages = 8
 
@@ -152,43 +154,41 @@ struct ChatComposerView: View {
         }
     }
 
-    @ViewBuilder private func actionButton(_ chat: Chat) -> some View {
-        if chat.run != nil {
-            let stopEnabled = composerState.canStop(stopping: chat.stopping)
-            Button {
+    private func actionButton(_ chat: Chat) -> some View {
+        let isRunning = chat.run != nil
+        let enabled =
+            isRunning
+            ? composerState.canStop(stopping: chat.stopping)
+            : composerState.canSend(sending: chat.sending, importing: importing, pendingPastes: pendingPastes)
+        let glass: Glass =
+            if isRunning {
+                .regular.tint(.red).interactive()
+            } else if enabled {
+                .regular.tint(.accentColor).interactive()
+            } else {
+                .regular.interactive()
+            }
+
+        return Button {
+            if isRunning {
                 Task { await store.abort(session: session.key) }
-            } label: {
-                Image(systemName: "stop.fill")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
-                    .contentShape(.circle)
-            }
-            .accessibilityLabel("Stop")
-            .buttonStyle(.plain)
-            .glassEffect(.regular.tint(.red).interactive(), in: .circle)
-            .disabled(!stopEnabled)
-        } else {
-            let enabled = composerState.canSend(
-                sending: chat.sending, importing: importing, pendingPastes: pendingPastes
-            )
-            Button {
+            } else {
                 Task { await send() }
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(enabled ? .white : .secondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(.circle)
             }
-            .accessibilityLabel("Send")
-            .buttonStyle(.plain)
-            .glassEffect(
-                enabled ? .regular.tint(.accentColor).interactive() : .regular.interactive(),
-                in: .circle
-            )
-            .disabled(!enabled)
+        } label: {
+            Image(systemName: isRunning ? "stop.fill" : "arrow.up")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(isRunning || enabled ? .white : .secondary)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .frame(width: 44, height: 44)
+                .contentShape(.circle)
         }
+        .accessibilityLabel(isRunning ? "Stop" : "Send")
+        .buttonStyle(.plain)
+        .glassEffect(glass, in: .circle)
+        .glassEffectID("composerAction", in: composerGlassNamespace)
+        .disabled(!enabled)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: isRunning)
     }
 
     private var canSend: Bool {

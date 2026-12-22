@@ -44,6 +44,44 @@ struct TranscriptViewport: Equatable, Sendable {
     }
 }
 
+enum TranscriptFooterGeometry {
+    static let topAnchorPadding: CGFloat = 12
+
+    static func sendToTopTargetOffset(anchorMinY: CGFloat, topInset: CGFloat) -> CGFloat {
+        max(-topInset, anchorMinY - topInset - topAnchorPadding)
+    }
+
+    static func spacerHeight(desiredUnobscuredBottomY: CGFloat, realContentEndY: CGFloat) -> CGFloat {
+        guard realContentEndY > 0 else { return 0 }
+        return max(0, desiredUnobscuredBottomY - realContentEndY)
+    }
+
+    static func shrinkSafeAdjustment(
+        preservedOffsetY: CGFloat?,
+        viewport: TranscriptViewport
+    ) -> (spacerHeight: CGFloat, restoredOffsetY: CGFloat?) {
+        guard viewport.realContentEndY > 0, let preservedOffsetY else {
+            return (viewport.footerSpacerHeight, nil)
+        }
+        let clampedPreserved = max(viewport.minimumOffsetY, preservedOffsetY)
+        let desiredBottomY = clampedPreserved + viewport.boundsHeight - viewport.bottomInset
+        let requiredSpacer = max(0, desiredBottomY - viewport.realContentEndY)
+        let nextSpacer =
+            requiredSpacer > viewport.footerSpacerHeight
+            ? requiredSpacer
+            : min(viewport.footerSpacerHeight, requiredSpacer)
+        let restore = abs(viewport.offsetY - clampedPreserved) > 0.5 && nextSpacer > 0 ? clampedPreserved : nil
+        return (nextSpacer, restore)
+    }
+
+    static func retiredSpacerOnScroll(viewport: TranscriptViewport) -> CGFloat {
+        guard viewport.footerSpacerHeight > 0, viewport.realContentEndY > 0 else { return 0 }
+        let clampedOffset = min(viewport.maximumOffsetY, max(viewport.minimumOffsetY, viewport.offsetY))
+        let unobscuredBottomY = clampedOffset + viewport.boundsHeight - viewport.bottomInset
+        return min(viewport.footerSpacerHeight, max(0, unobscuredBottomY - viewport.realContentEndY))
+    }
+}
+
 enum TranscriptScrollOperation: Equatable, Sendable {
     case idle
     case initialOpen(generation: Int)

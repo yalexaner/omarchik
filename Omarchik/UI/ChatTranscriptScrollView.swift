@@ -6,11 +6,13 @@ struct ChatTranscriptScrollView: View {
     let isConnected: Bool
     let hasMeasuredComposerInset: Bool
     let composerInset: CGFloat
+    let pendingLocalSendIntent: LocalSendIntent?
     let uiState: ChatTranscriptUIState
     let loadImage: ChatImageFetch
     let onOpenImage: (PresentedChatImage) -> Void
     let onLoadEarlier: () -> Void
     let refresh: @Sendable () async -> Void
+    let onConsumeLocalSendIntent: (UUID) -> Void
 
     @State private var showReturnButton = false
     @State private var jumpToBottomNonce = 0
@@ -28,12 +30,14 @@ struct ChatTranscriptScrollView: View {
             hasMeasuredComposerInset: hasMeasuredComposerInset,
             composerInset: composerInset,
             jumpToBottomNonce: jumpToBottomNonce,
+            pendingLocalSendIntent: pendingLocalSendIntent,
             reduceMotion: reduceMotion,
             uiState: uiState,
             loadImage: loadImage,
             onOpenImage: onOpenImage,
             onLoadEarlier: onLoadEarlier,
             onRefresh: refresh,
+            onConsumeLocalSendIntent: onConsumeLocalSendIntent,
             onReturnButtonVisibilityChange: { visible in
                 if showReturnButton != visible { showReturnButton = visible }
             }
@@ -53,10 +57,13 @@ struct ChatTranscriptScrollView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
                 }
+                .accessibilityLabel("Scroll to bottom")
                 .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: .capsule)
                 .padding(.bottom, composerInset + 12)
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.92)))
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showReturnButton)
     }
 }

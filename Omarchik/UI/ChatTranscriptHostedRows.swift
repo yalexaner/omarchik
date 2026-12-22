@@ -80,6 +80,19 @@ struct TranscriptEmptyStateView: View {
 }
 
 extension ChatTranscriptViewController {
+    struct PrependAnchor {
+        let rowID: String
+        let relativeMinY: CGFloat
+        let interactionGeneration: Int
+        let snapshotGeneration: Int
+    }
+
+    struct PendingJump {
+        let nonce: Int
+        let scopeKey: String
+        let interactionGeneration: Int
+    }
+
     func makeLayout() -> UICollectionViewLayout {
         var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
         listConfig.showsSeparators = false
@@ -273,21 +286,7 @@ extension ChatTranscriptViewController {
         let clamped = min(viewport.maximumOffsetY, max(viewport.minimumOffsetY, attrs.frame.minY - anchor.relativeMinY))
         if abs(listView.contentOffset.y - clamped) > 0.5 {
             listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: clamped), animated: false)
-        }
-    }
-
-    func lastRealRowMaxY(in listView: UICollectionView) -> CGFloat? {
-        guard let lastID = lastItemIDs.last,
-            let lastPath = dataSource?.indexPath(for: .row(scope: lastScopeKey, id: lastID))
-        else { return nil }
-        return listView.layoutAttributesForItem(at: lastPath)?.frame.maxY
-    }
-
-    func hasVisibleRealRow(in listView: UICollectionView) -> Bool {
-        let unobscured = unobscuredRect(in: listView)
-        return listView.indexPathsForVisibleItems.contains { indexPath in
-            guard case .row = dataSource?.itemIdentifier(for: indexPath) else { return false }
-            return listView.layoutAttributesForItem(at: indexPath)?.frame.intersects(unobscured) ?? false
+            recordPreservedReadingOffset(in: listView)
         }
     }
 
@@ -343,6 +342,9 @@ extension ChatTranscriptViewController {
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         prependAnchor = nil
         pendingJump = nil
+        heldSendAnchor = nil
+        cancelQueuedSendIntent()
+        cancelActiveEntranceAnimation()
         activeCorrectionPasses = 0
         recoveryTask?.cancel()
         recoveryTask = nil
@@ -350,22 +352,45 @@ extension ChatTranscriptViewController {
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        if !decelerate { scrollState.endManualScroll() }
-        updateReturnButtonVisibility()
-    }
-
-    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        scrollState.endManualScroll()
-        updateReturnButtonVisibility()
-    }
-
-    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
-        if case .jumpToBottom(let gen) = scrollState.operation {
-            activeCorrectionPasses = 2
-            scheduleBoundedBottomCorrection(operation: .jumpToBottom(generation: gen))
+        if !decelerate {
+            if scrollState.operation == .idle, let listView = collectionView {
+                recordPreservedReadingOffset(in: listView)
+                handleScrollProgress(in: listView)
+                collapseBlankSpacerViewportIfNeeded(in: listView)
+            }
+            scrollState.endManualScroll()
+            processQueuedSendIntentIfReady()
         }
         updateReturnButtonVisibility()
     }
 
-    func scrollViewDidScroll(_ scrollView: UIScrollView) { updateReturnButtonVisibility() }
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        if scrollState.operation == .idle, let listView = collectionView {
+            recordPreservedReadingOffset(in: listView)
+            handleScrollProgress(in: listView)
+            collapseBlankSpacerViewportIfNeeded(in: listView)
+        }
+        scrollState.endManualScroll()
+        processQueuedSendIntentIfReady()
+        updateReturnButtonVisibility()
+    }
+
+    func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+        switch scrollState.operation {
+        case .jumpToBottom(let gen):
+            activeCorrectionPasses = 2
+            scheduleBoundedBottomCorrection(operation: .jumpToBottom(generation: gen))
+        case .localSend(let attemptID, let rowID):
+            activeCorrectionPasses = 2
+            scheduleBoundedSendAlignment(attemptID: attemptID, anchorRowID: rowID)
+        case .idle, .initialOpen:
+            break
+        }
+        updateReturnButtonVisibility()
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if let listView = collectionView { handleScrollProgress(in: listView) }
+        updateReturnButtonVisibility()
+    }
 }

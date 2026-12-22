@@ -9,12 +9,14 @@ struct ChatTranscriptCollectionView: UIViewControllerRepresentable {
     let hasMeasuredComposerInset: Bool
     let composerInset: CGFloat
     let jumpToBottomNonce: Int
+    let pendingLocalSendIntent: LocalSendIntent?
     let reduceMotion: Bool
     let uiState: ChatTranscriptUIState
     let loadImage: ChatImageFetch
     let onOpenImage: (PresentedChatImage) -> Void
     let onLoadEarlier: () -> Void
     let onRefresh: @Sendable () async -> Void
+    let onConsumeLocalSendIntent: (UUID) -> Void
     let onReturnButtonVisibilityChange: (Bool) -> Void
 
     func makeUIViewController(context: Context) -> ChatTranscriptViewController {
@@ -38,19 +40,6 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         case loadEarlier(scope: String)
         case emptyState(scope: String)
         case row(scope: String, id: String)
-    }
-
-    struct PrependAnchor {
-        let rowID: String
-        let relativeMinY: CGFloat
-        let interactionGeneration: Int
-        let snapshotGeneration: Int
-    }
-
-    struct PendingJump {
-        let nonce: Int
-        let scopeKey: String
-        let interactionGeneration: Int
     }
 
     let uiState: ChatTranscriptUIState
@@ -77,16 +66,22 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     var pendingConfig: ChatTranscriptCollectionView?
     var reduceMotion = false
     var footerSpacerHeight: CGFloat = 0
-
+    var isUpdatingFooterLayout = false
+    var preservedReadingOffsetY: CGFloat?
+    var queuedSendIntent: QueuedSendIntent?
+    var lastConsumedSendAttemptID: UUID?
+    var heldSendAnchor: HeldSendAnchor?
+    var activeEntranceAnimator: UIViewPropertyAnimator?
+    weak var activeEntranceCell: UICollectionViewCell?
     var prependAnchor: PrependAnchor?
     var activeCorrectionPasses = 0
     private var refreshTask: Task<Void, Never>?
     var recoveryTask: Task<Void, Never>?
-
     var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
     var onLoadEarlier: (() -> Void)?
     private var onRefresh: (@Sendable () async -> Void)?
+    var onConsumeLocalSendIntent: ((UUID) -> Void)?
     private var onReturnButtonVisibilityChange: ((Bool) -> Void)?
 
     init(uiState: ChatTranscriptUIState) {
@@ -126,11 +121,13 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         guard !isTornDown else { return }
         if config.jumpToBottomNonce != lastJumpNonce {
             lastJumpNonce = config.jumpToBottomNonce
+            cancelQueuedSendIntent()
             pendingJump = PendingJump(
                 nonce: config.jumpToBottomNonce, scopeKey: config.scopeKey,
                 interactionGeneration: scrollState.userInteractionGeneration
             )
         }
+        recordIncomingSendIntent(config.pendingLocalSendIntent, scopeKey: config.scopeKey)
         guard isViewLoaded, dataSource != nil, !isApplyingSnapshot else {
             pendingConfig = config
             return
@@ -139,6 +136,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         onOpenImage = config.onOpenImage
         onLoadEarlier = config.onLoadEarlier
         onRefresh = config.onRefresh
+        onConsumeLocalSendIntent = config.onConsumeLocalSendIntent
         onReturnButtonVisibilityChange = config.onReturnButtonVisibilityChange
         hasCompletedInitialLoad = config.chat.hasCompletedInitialLoad
         hasMeasuredComposerInset = config.hasMeasuredComposerInset
@@ -163,6 +161,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
 
         let previousIDs = lastItemIDs
         let previousHasOlderPage = lastHasOlderPage
+        if !scopeChanged { handleAnchorRowRemovalIfNeeded(nextItemIDs: itemIDs) }
         lastItemIDs = itemIDs
         lastHasOlderPage = hasOlderPage
         lastIsLoading = isLoading
@@ -202,11 +201,15 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     func teardown() {
         isTornDown = true
         refreshTask?.cancel()
-        refreshTask = nil
         recoveryTask?.cancel()
+        refreshTask = nil
         recoveryTask = nil
         pendingConfig = nil
         pendingJump = nil
+        queuedSendIntent = nil
+        heldSendAnchor = nil
+        preservedReadingOffsetY = nil
+        cancelActiveEntranceAnimation()
         prependAnchor = nil
         activeCorrectionPasses = 0
         scrollState.cancelOperation()
@@ -215,10 +218,15 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         onOpenImage = nil
         onLoadEarlier = nil
         onRefresh = nil
+        onConsumeLocalSendIntent = nil
         onReturnButtonVisibilityChange = nil
     }
 
     private func finishApplyAfterSnapshot() {
+        processQueuedSendIntentIfReady()
+        if activeCorrectionPasses > 0, case .localSend(let attemptID, let rowID) = scrollState.operation {
+            scheduleBoundedSendAlignment(attemptID: attemptID, anchorRowID: rowID)
+        }
         attemptInitialOpenIfReady()
         if let jump = pendingJump {
             pendingJump = nil
@@ -241,7 +249,12 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         lastScopeKey = scopeKey
         lastItemIDs = []
         prependAnchor = nil
+        heldSendAnchor = nil
+        preservedReadingOffsetY = nil
+        if let listView = collectionView { setFooterSpacerHeight(0, in: listView) }
         if pendingJump?.scopeKey != scopeKey { pendingJump = nil }
+        if queuedSendIntent?.scopeKey != scopeKey { cancelQueuedSendIntent() }
+        cancelActiveEntranceAnimation()
         activeCorrectionPasses = 0
         recoveryTask?.cancel()
         recoveryTask = nil
@@ -251,8 +264,12 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     }
 
     private func handleCollectionLayout() {
-        guard !isTornDown else { return }
+        guard !isTornDown, !isUpdatingFooterLayout, !isApplyingSnapshot, pendingConfig == nil,
+            let listView = collectionView
+        else { return }
         reapplyPrependAnchorIfNeeded()
+        reconcileFooterSpacerOnLayout(in: listView)
+        processQueuedSendIntentIfReady()
         reapplyActiveOperationIfNeeded()
         attemptInitialOpenIfReady()
         updateReturnButtonVisibility()
@@ -281,12 +298,21 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
             if activeCorrectionPasses == 0 {
                 if case .initialOpen(let gen) = scrollState.operation {
                     scrollState.completeInitialOpen(generation: gen)
+                    recordPreservedReadingOffset(in: listView)
                 }
                 if case .jumpToBottom(let gen) = scrollState.operation {
                     scrollState.completeJumpToBottom(generation: gen)
+                    recordPreservedReadingOffset(in: listView)
                 }
             }
-        case .idle, .localSend:
+        case .localSend(let attemptID, _):
+            alignActiveLocalSendIfNeeded(in: listView)
+            activeCorrectionPasses -= 1
+            if activeCorrectionPasses == 0 {
+                scrollState.completeLocalSend(attemptID: attemptID)
+                recordPreservedReadingOffset(in: listView)
+            }
+        case .idle:
             activeCorrectionPasses = 0
         }
     }
@@ -315,6 +341,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
             self.activeCorrectionPasses = 0
             if case .initialOpen(let gen) = operation { self.scrollState.completeInitialOpen(generation: gen) }
             if case .jumpToBottom(let gen) = operation { self.scrollState.completeJumpToBottom(generation: gen) }
+            if let listView = self.collectionView { self.recordPreservedReadingOffset(in: listView) }
             self.updateReturnButtonVisibility()
         }
     }
@@ -322,6 +349,9 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     private func performJumpToBottom() {
         guard let listView = collectionView, !lastItemIDs.isEmpty else { return }
         prependAnchor = nil
+        heldSendAnchor = nil
+        preservedReadingOffsetY = nil
+        setFooterSpacerHeight(0, in: listView)
         let generation = scrollState.beginJumpToBottom()
         reportReturnButton(false)
         let viewport = currentViewport(listView)
