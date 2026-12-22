@@ -33,7 +33,7 @@ final class ChatStore {
     @ObservationIgnored let graceSleeper: @Sendable (Duration) async throws -> Void
     @ObservationIgnored var cacheContext: OfflineChatCache.Context?
     @ObservationIgnored var connectionVersion = UUID()
-    @ObservationIgnored var credentialAttempt = UUID()
+    @ObservationIgnored var credentialAttempt: UUID?
     @ObservationIgnored var graceToken = UUID()
     @ObservationIgnored var listVersion = UUID()
     @ObservationIgnored private var creationID = UUID()
@@ -49,6 +49,7 @@ final class ChatStore {
     @ObservationIgnored var scheduledSessionsRefreshCount = 0
     @ObservationIgnored var incognitoKeys: Set<String> = []
     @ObservationIgnored var replacingCredentials = false
+    @ObservationIgnored var suppressedProbingState: Bool?
     @ObservationIgnored var installingCredentials = false
     @ObservationIgnored var hasLoadedServerSessions = false
     var chats: [String: Chat] = [:]
@@ -75,30 +76,35 @@ final class ChatStore {
 
     func start() async {
         let updates = await gateway.updates()
-        await gateway.setAuthRejectionRecorder { [weak self] endpoint, attempt in
-            await self?.recordAuthRejection(for: endpoint, attempt: attempt)
+        await gateway.setAuthRejectionRecorder { [weak self] endpoint, attempt, scopeMismatch in
+            await self?.recordAuthRejection(for: endpoint, attempt: attempt, scopeMismatch: scopeMismatch)
         }
         diagnostics.record(.lifecycle(.launch))
         if let endpoint {
             let version = connectionVersion
-            do {
-                if try await gateway.hasDeviceToken(for: endpoint) {
+            if isScopeUpgradeRequired(for: endpoint) {
+                connectionState = .scopeUpgradeRequired
+                needsSetup = true
+            } else {
+                do {
+                    if try await gateway.hasDeviceToken(for: endpoint) {
+                        if self.endpoint == endpoint, connectionVersion == version {
+                            try? await activateCache(for: endpoint, replacingCredentials: false, version: version)
+                        }
+                        let canConnect = !Task.isCancelled && !replacingCredentials && !installingCredentials
+                        if canConnect, self.endpoint == endpoint, connectionVersion == version {
+                            let attempt = UUID()
+                            credentialAttempt = attempt
+                            await gateway.connect(to: endpoint, attemptID: attempt)
+                        }
+                    } else if self.endpoint == endpoint, connectionVersion == version {
+                        needsSetup = true
+                    }
+                } catch {
                     if self.endpoint == endpoint, connectionVersion == version {
-                        try? await activateCache(for: endpoint, replacingCredentials: false, version: version)
+                        connectionState = .failed(error.localizedDescription)
+                        needsSetup = true
                     }
-                    let canConnect = !Task.isCancelled && !replacingCredentials && !installingCredentials
-                    if canConnect, self.endpoint == endpoint, connectionVersion == version {
-                        let attempt = UUID()
-                        credentialAttempt = attempt
-                        await gateway.connect(to: endpoint, attemptID: attempt)
-                    }
-                } else if self.endpoint == endpoint, connectionVersion == version {
-                    needsSetup = true
-                }
-            } catch {
-                if self.endpoint == endpoint, connectionVersion == version {
-                    connectionState = .failed(error.localizedDescription)
-                    needsSetup = true
                 }
             }
         } else {
@@ -110,9 +116,15 @@ final class ChatStore {
     }
 
     func handleObservation(_ observation: GatewayObservation) {
+        guard !replacingCredentials else { return recordSuppressedObservation(observation) }
+        if case .connection(.connected, _) = observation.update {
+            guard observation.endpoint == endpoint, observation.attemptID == credentialAttempt else { return }
+            handle(observation.update, endpoint: observation.endpoint, attempt: observation.attemptID)
+            return
+        }
         let attemptMatches = observation.attemptID == nil || observation.attemptID == credentialAttempt
-        if !replacingCredentials, attemptMatches, observation.endpoint == endpoint || endpoint == nil {
-            handle(observation.update)
+        if attemptMatches, observation.endpoint == endpoint || endpoint == nil {
+            handle(observation.update, endpoint: observation.endpoint, attempt: observation.attemptID)
         }
     }
 
@@ -123,28 +135,30 @@ final class ChatStore {
         let replacing = !token.isEmpty
         installingCredentials = true
         defer { installingCredentials = false }
-        if !replacing, !(try await gateway.hasDeviceToken(for: next)) {
-            throw GatewayError.authentication
-        }
+        try await validateConnectCredentials(for: next, replacing: replacing)
         let switching = replacing || endpoint != next
         let sameOrigin = endpoint?.origin == next.origin
         if replacing, !sameOrigin { try await purgeBeforeConnect(next) }
-        if switching { replacingCredentials = true }
-        defer { if switching { replacingCredentials = false } }
+        if switching { setReplacingCredentials(true) }
+        defer { if switching { setReplacingCredentials(false) } }
         if replacing, sameOrigin { try await purgeBeforeConnect(next, disconnectCurrent: true) }
-        if switching { await gateway.clearConnection() }
-        if replacing { unblockCache(for: next) }
-        if switching { resetChats() }
+        if replacing { try await beginReplacementOrRecover(next) }
+        if switching {
+            await gateway.clearConnection(preservingReplacementState: replacing)
+            resetChats()
+        }
         let version = connectionVersion
         endpoint = next
         connectionState = .connecting
         defaults.set(next.url.absoluteString, forKey: endpointKey)
-        needsSetup = false
-        try? await activateCache(for: next, replacingCredentials: false, version: version)
+        if !replacing {
+            needsSetup = false
+            try? await activateCache(for: next, replacingCredentials: false, version: version)
+        }
         guard endpoint == next, connectionVersion == version else { return }
         let attempt = UUID()
         credentialAttempt = attempt
-        replacingCredentials = false
+        setReplacingCredentials(false)
         await gateway.connect(to: next, token: replacing ? token : nil, attemptID: attempt)
     }
 
@@ -158,12 +172,23 @@ final class ChatStore {
         guard let endpoint else { return }
         installingCredentials = true
         defer { installingCredentials = false }
-        try await gateway.forget(endpoint)
+        let result = await gateway.forgetCredentials(endpoint)
+        guard result.tokenRemoved else {
+            if let error = result.error { throw error }
+            return
+        }
+        clearScopeUpgradeRequired(for: endpoint)
         credentialAttempt = UUID()
         connectionState = .disconnected
         resetChats()
         needsSetup = true
-        try await cache.forget(endpoint)
+        var cacheError: (any Error)?
+        do {
+            try await cache.forget(endpoint)
+        } catch {
+            cacheError = error
+        }
+        if let error = result.error ?? cacheError { throw error }
     }
 
     @discardableResult
@@ -358,24 +383,15 @@ final class ChatStore {
         nextSessionsOffset = nil
     }
 
-    func setSessions(_ items: [ChatSession]) {
-        sessions = items
-    }
-
+    func setSessions(_ items: [ChatSession]) { sessions = items }
     func setConnectionState(_ state: ConnectionState, policy: GatewayPolicy) {
         connectionState = state
         self.policy = policy
     }
-
-    func setProbing(_ active: Bool) {
-        isProbing = active
-    }
-
-    func setReconnectGrace(_ active: Bool) {
-        reconnectGraceActive = active
-    }
-
+    func setProbing(_ active: Bool) { isProbing = active }
+    func setReconnectGrace(_ active: Bool) { reconnectGraceActive = active }
     func requireSetup() { needsSetup = true }
+    func clearNeedsSetup() { needsSetup = false }
     func setSessionsError(_ message: String?) { sessionsError = message }
     func setSessionList(_ visible: [ChatSession], offset: Int, nextOffset: Int?) {
         let loaded = Set(sessions.map(\.key))

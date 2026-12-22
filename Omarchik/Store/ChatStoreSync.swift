@@ -47,29 +47,14 @@ extension Chat {
 }
 
 extension ChatStore {
-    func purgeBeforeConnect(_ endpoint: GatewayEndpoint, disconnectCurrent: Bool = false) async throws {
-        await gateway.pauseForCredentialPurge(disconnectCurrent: disconnectCurrent)
-        do {
-            try await purgeCache(endpoint)
-        } catch {
-            if disconnectCurrent {
-                let observation = await gateway.connectionObservation()
-                replacingCredentials = false
-                handleObservation(observation)
-            }
-            await gateway.recoverFromCredentialPurgeFailure()
-            throw error
-        }
-    }
-
-    func handle(_ update: GatewayUpdate) {
+    func handle(_ update: GatewayUpdate, endpoint observedEndpoint: GatewayEndpoint? = nil, attempt: UUID? = nil) {
         switch update {
         case .connection(let state, let policy):
             let previous = connectionState
             setConnectionState(state, policy: policy)
             if state != .connected { setProbing(false) }
             if state == .connected {
-                handleConnected()
+                handleConnected(for: observedEndpoint ?? endpoint, attempt: attempt)
             } else if state == .connecting, previous == .connected, hasConnectedThisSession {
                 startReconnectGrace()
             } else if state != .connecting {
@@ -83,31 +68,39 @@ extension ChatStore {
             refreshActiveSessionsOnReconnect()
         case .chat(let event):
             apply(event)
-        case .authRejected:
-            handleAuthRejected()
+        case .authRejected(let scopeMismatch):
+            handleAuthRejected(scopeMismatch: scopeMismatch)
         }
     }
 
-    private func handleConnected() {
+    private func handleConnected(for connectedEndpoint: GatewayEndpoint?, attempt: UUID?) {
         hasConnectedThisSession = true
         endReconnectGrace()
         servedForegroundEpoch = activatedForegroundEpoch
         linkEpoch += 1
-        if let endpoint {
-            unblockCache(for: endpoint)
-            if cacheContext == nil {
-                let version = connectionVersion
-                Task { [weak self] in
-                    try? await self?.activateCache(for: endpoint, replacingCredentials: false, version: version)
-                }
+        guard let connectedEndpoint, endpoint == connectedEndpoint, credentialAttempt == attempt else {
+            refreshActiveSessionsOnReconnect()
+            return
+        }
+        clearNeedsSetup()
+        clearScopeUpgradeRequired(for: connectedEndpoint)
+        unblockCache(for: connectedEndpoint)
+        if cacheContext == nil {
+            let version = connectionVersion
+            Task { [weak self] in
+                guard let self, self.endpoint == connectedEndpoint, self.connectionVersion == version,
+                    self.credentialAttempt == attempt
+                else { return }
+                try? await self.activateCache(for: connectedEndpoint, replacingCredentials: false, version: version)
             }
         }
         refreshActiveSessionsOnReconnect()
     }
 
-    func recordAuthRejection(for rejectedEndpoint: GatewayEndpoint, attempt: UUID?) {
+    func recordAuthRejection(for rejectedEndpoint: GatewayEndpoint, attempt: UUID?, scopeMismatch: Bool = false) {
         if rejectedEndpoint.origin == endpoint?.origin, let attempt, attempt != credentialAttempt { return }
         blockCache(for: rejectedEndpoint)
+        if scopeMismatch { markScopeUpgradeRequired(for: rejectedEndpoint) }
     }
 
     func startReconnectGrace() {
@@ -137,9 +130,10 @@ extension ChatStore {
         setReconnectGrace(false)
     }
 
-    private func handleAuthRejected() {
+    private func handleAuthRejected(scopeMismatch: Bool) {
         if let rejectedEndpoint = endpoint {
             blockCache(for: rejectedEndpoint)
+            if scopeMismatch { markScopeUpgradeRequired(for: rejectedEndpoint) }
         }
         resetChats()
         requireSetup()

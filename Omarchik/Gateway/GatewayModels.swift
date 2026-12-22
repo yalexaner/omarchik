@@ -41,7 +41,7 @@ struct GatewayEndpoint: Equatable, Sendable {
 }
 
 enum ConnectionState: Equatable, Sendable {
-    case disconnected, connecting, pairingPending, connected
+    case disconnected, connecting, pairingPending, scopeUpgradeRequired, connected
     case failed(String)
 
     var label: String {
@@ -49,6 +49,7 @@ enum ConnectionState: Equatable, Sendable {
         case .disconnected: "Disconnected"
         case .connecting: "Connecting"
         case .pairingPending: "Pairing Pending"
+        case .scopeUpgradeRequired: "Scope Upgrade Required"
         case .connected: "Connected"
         case .failed(let reason): reason
         }
@@ -59,6 +60,7 @@ enum ConnectionState: Equatable, Sendable {
         case .disconnected: "disconnected"
         case .connecting: "connecting"
         case .pairingPending: "pairing_pending"
+        case .scopeUpgradeRequired: "scope_upgrade_required"
         case .connected: "connected"
         case .failed: "failed"
         }
@@ -67,7 +69,7 @@ enum ConnectionState: Equatable, Sendable {
 
 enum GatewayError: String, LocalizedError, Equatable {
     case invalidEndpoint, disconnected, timedOut, invalidResponse, unsupportedProtocol
-    case untrustedGateway, credentialsUnavailable, authentication, pairingRequired
+    case untrustedGateway, credentialsUnavailable, authentication, scopeMismatch, pairingRequired
     case frameTooLarge, startingUp, rateLimited, rejected
 
     var errorDescription: String? {
@@ -80,6 +82,9 @@ enum GatewayError: String, LocalizedError, Equatable {
         case .untrustedGateway: "The Gateway’s TLS certificate could not be verified."
         case .credentialsUnavailable: "Omarchik could not access its Keychain credentials."
         case .authentication: "The Gateway rejected the credentials. Check the token or re-pair."
+        case .scopeMismatch:
+            "This Gateway requires updated permissions. Enter your Gateway Token and tap Connect to upgrade "
+                + "without re-pairing."
         case .pairingRequired: "Approve this device on the Gateway, then tap Retry."
         case .frameTooLarge: "This message exceeds the Gateway’s size limit."
         case .startingUp: "The Gateway is still starting up."
@@ -93,6 +98,10 @@ enum GatewayError: String, LocalizedError, Equatable {
         case .timedOut, .disconnected, .startingUp, .rateLimited: true
         default: false
         }
+    }
+
+    var rejectsDeviceCredentials: Bool {
+        self == .authentication || self == .scopeMismatch
     }
 }
 
@@ -160,8 +169,16 @@ struct ResponseError: Decodable {
         return value.flatMap { $0 > 0 ? $0 : nil }
     }
 
+    var isExplicitAuthInvalid: Bool {
+        gatewayError == .authentication
+            && (details?.code == "AUTH_INVALID" || (details?.code == nil && code == "AUTH_INVALID"))
+    }
+
     var gatewayError: GatewayError {
-        switch details?.code ?? code {
+        if details?.code == "AUTH_SCOPE_MISMATCH" || code == "AUTH_SCOPE_MISMATCH" {
+            return .scopeMismatch
+        }
+        return switch details?.code ?? code {
         case "PAIRING_REQUIRED", "NOT_PAIRED": .pairingRequired
         case "PROTOCOL_MISMATCH", "UNSUPPORTED_PROTOCOL": .unsupportedProtocol
         case "AUTH_RATE_LIMITED": .rateLimited

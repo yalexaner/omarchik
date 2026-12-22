@@ -93,13 +93,17 @@ actor OfflineChatCache {
         do {
             try FileManager.default.removeItem(at: origin)
         } catch CocoaError.fileNoSuchFile {}
-        pendingExcludedByFolder = pendingExcludedByFolder.filter { !$0.key.path.hasPrefix(origin.path) }
-        active = nil
+        let originPrefix = origin.path.hasSuffix("/") ? origin.path : origin.path + "/"
+        let matchesOrigin: (URL) -> Bool = { $0.path == origin.path || $0.path.hasPrefix(originPrefix) }
+        pendingExcludedByFolder = pendingExcludedByFolder.filter { !matchesOrigin($0.key) }
         budget.invalidate()
-        excludedStamp = nil
-        excludedKeys.removeAll()
-        excludedLoadFailed = false
-        needsExcludedSweep = false
+        if let current = active, matchesOrigin(current.folder) {
+            active = nil
+            excludedStamp = nil
+            excludedKeys.removeAll()
+            excludedLoadFailed = false
+            needsExcludedSweep = false
+        }
     }
 
     func sessions(in context: Context) -> [ChatSession] {
