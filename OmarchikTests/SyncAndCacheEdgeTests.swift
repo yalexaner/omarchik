@@ -20,7 +20,9 @@ struct SyncAndCacheEdgeTests {
             harness.store.recordAuthRejection(for: sameOriginOtherPath, attempt: staleAttempt)
             #expect(harness.store.cacheContext != nil)
             harness.store.handleObservation(
-                GatewayObservation(endpoint: endpoint, update: .authRejected, attemptID: staleAttempt)
+                GatewayObservation(
+                    endpoint: endpoint, update: .authRejected(scopeMismatch: false), attemptID: staleAttempt
+                )
             )
             #expect(harness.store.needsSetup == false)
             #expect(harness.store.chat("s1").messages.map(\.id) == ["m-keep"])
@@ -29,7 +31,9 @@ struct SyncAndCacheEdgeTests {
             let currentAttempt = harness.store.credentialAttempt
             harness.store.recordAuthRejection(for: endpoint, attempt: currentAttempt)
             harness.store.handleObservation(
-                GatewayObservation(endpoint: endpoint, update: .authRejected, attemptID: currentAttempt)
+                GatewayObservation(
+                    endpoint: endpoint, update: .authRejected(scopeMismatch: false), attemptID: currentAttempt
+                )
             )
             #expect(harness.store.needsSetup == true)
             #expect(harness.store.chats.isEmpty)

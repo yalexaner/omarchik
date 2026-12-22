@@ -2,7 +2,7 @@ import Foundation
 
 actor GatewayClient {
     typealias SocketFactory = @Sendable (URL) -> any WebSocketTransport
-    typealias AuthRejectionRecorder = @Sendable (GatewayEndpoint, UUID?) async -> Void
+    typealias AuthRejectionRecorder = @Sendable (GatewayEndpoint, UUID?, Bool) async -> Void
 
     private struct Pending {
         let continuation: CheckedContinuation<Data, any Error>
@@ -17,12 +17,13 @@ actor GatewayClient {
         var lastFrame = ContinuousClock.now
         var challenged = false
         var ready = false
+        var authCredentialKind: AuthCredentialKind?
     }
 
-    private let credentials: any CredentialStore
+    let credentials: any CredentialStore
     private let makeSocket: SocketFactory
     private let diagnostics: any DiagnosticsSink
-    private let version: String
+    let version: String
     private let keepaliveInterval: Duration
     let probeFreshnessWindow: Duration
     let probeTimeout: Duration
@@ -41,7 +42,11 @@ actor GatewayClient {
     var generation = UUID()
     var endpoint: GatewayEndpoint?
     var credentialAttempt: UUID?
-    private var bootstrapToken: String?
+    var bootstrapToken: String?
+    var replacementPreparedOrigin: String?
+    var replacementRevertOrigin: String?
+    var failedPreHelloRevertOrigin: String?
+    var needsBootstrapMarkerCommit = false
     var state: ConnectionState = .disconnected
     private var policy = GatewayPolicy.fallback
     var sleepingBackoff = false
@@ -92,8 +97,7 @@ actor GatewayClient {
     }
 
     func hasDeviceToken(for endpoint: GatewayEndpoint) throws -> Bool {
-        try credentials.prepareInstall()
-        return try credentials.read(DeviceIdentity.tokenAccount(origin: endpoint.origin)) != nil
+        try eligibleDeviceToken(for: endpoint) != nil
     }
 
     func connect(to endpoint: GatewayEndpoint, token: String? = nil, attemptID: UUID? = nil) {
@@ -101,6 +105,23 @@ actor GatewayClient {
         bootstrapToken = token
         self.endpoint = endpoint
         credentialAttempt = attemptID
+        if let token, !token.isEmpty {
+            failedPreHelloRevertOrigin = nil
+            if replacementPreparedOrigin == endpoint.origin {
+                // Consume the store's one-use handoff so a later direct connect recomputes eligibility.
+                replacementPreparedOrigin = nil
+                needsBootstrapMarkerCommit = false
+            } else {
+                replacementPreparedOrigin = nil
+                replacementRevertOrigin = nil
+                needsBootstrapMarkerCommit = true
+            }
+        } else {
+            replacementPreparedOrigin = nil
+            replacementRevertOrigin = nil
+            needsBootstrapMarkerCommit = false
+            if failedPreHelloRevertOrigin != endpoint.origin { failedPreHelloRevertOrigin = nil }
+        }
         diagnostics.record(.host(endpoint.origin))
         restart()
     }
@@ -109,27 +130,45 @@ actor GatewayClient {
     func setAuthRejectionRecorder(_ recorder: AuthRejectionRecorder?) { authRejectionRecorder = recorder }
 
     func forget(_ endpoint: GatewayEndpoint) throws {
-        try credentials.prepareInstall()
-        try credentials.remove(DeviceIdentity.tokenAccount(origin: endpoint.origin))
-        clearConnection()
+        if let error = forgetCredentials(endpoint).error { throw error }
     }
 
-    func clearConnection() {
+    func forgetCredentials(_ endpoint: GatewayEndpoint) -> (tokenRemoved: Bool, error: (any Error)?) {
+        do {
+            try credentials.prepareInstall()
+            try credentials.remove(DeviceIdentity.tokenAccount(origin: endpoint.origin))
+        } catch {
+            return (false, error)
+        }
+        clearConnection()
+        do {
+            try credentials.remove(DeviceIdentity.pendingReplacementAccount(origin: endpoint.origin))
+            return (true, nil)
+        } catch {
+            return (true, error)
+        }
+    }
+
+    func clearConnection(preservingReplacementState: Bool = false) {
         authenticationRejectionID = nil
         credentialPurgeInProgress = false
         stop()
         self.endpoint = nil
         credentialAttempt = nil
         bootstrapToken = nil
+        needsBootstrapMarkerCommit = false
+        if !preservingReplacementState {
+            replacementPreparedOrigin = nil
+            replacementRevertOrigin = nil
+            failedPreHelloRevertOrigin = nil
+        }
         transition(.disconnected)
     }
 
     func historyImage(
         _ source: String, sessionKey: String, messageID: String, variant: GatewayImageVariant = .thumbnail
     ) async throws -> Data {
-        guard state == .connected, let endpoint,
-            let stored = try credentials.read(DeviceIdentity.tokenAccount(origin: endpoint.origin)),
-            let token = String(bytes: stored, encoding: .utf8), !token.isEmpty
+        guard state == .connected, let endpoint, let token = try eligibleDeviceToken(for: endpoint)
         else { throw GatewayError.disconnected }
         let version = generation
         let image = try await GatewayMedia.image(
@@ -205,14 +244,13 @@ actor GatewayClient {
         while !Task.isCancelled, self.generation == generation, !credentialPurgeInProgress {
             do {
                 try credentials.prepareInstall()
-                let account = DeviceIdentity.tokenAccount(origin: endpoint.origin)
-                let token = try authToken(account: account)
+                try prepareHandshakeCredentials(for: endpoint)
                 let socket = makeSocket(endpoint.url)
                 let link = Link(socket: socket)
                 self.link = link
                 transition(.connecting)
                 socket.open()
-                try await runLink(link, token: token, account: account)
+                try await runLink(link, endpoint: endpoint)
             } catch {
                 guard self.generation == generation, !Task.isCancelled else { return }
                 if link?.ready == true { backoff = 1 }
@@ -230,17 +268,9 @@ actor GatewayClient {
         }
     }
 
-    private func authToken(account: String) throws -> AuthToken {
-        if let bootstrapToken, !bootstrapToken.isEmpty { return .bootstrap(bootstrapToken) }
-        guard let bytes = try credentials.read(account),
-            let stored = String(bytes: bytes, encoding: .utf8), !stored.isEmpty
-        else { throw GatewayError.authentication }
-        return .device(stored)
-    }
-
-    private func runLink(_ link: Link, token: AuthToken, account: String) async throws {
+    private func runLink(_ link: Link, endpoint: GatewayEndpoint) async throws {
         try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { try await self.receive(link, token: token, account: account) }
+            group.addTask { try await self.receive(link, endpoint: endpoint) }
             group.addTask { try await self.watch(link.id) }
             let interval = keepaliveInterval
             group.addTask {
@@ -258,7 +288,7 @@ actor GatewayClient {
         }
     }
 
-    private func receive(_ running: Link, token: AuthToken, account: String) async throws {
+    private func receive(_ running: Link, endpoint: GatewayEndpoint) async throws {
         let decoder = JSONDecoder()
         while !Task.isCancelled {
             let data = try await running.socket.receive()
@@ -271,13 +301,13 @@ actor GatewayClient {
             if link?.ready == true {
                 try handleFrame(data, header: header, decoder: decoder)
             } else {
-                try await handshake(data, header: header, running: running, token: token, account: account)
+                try await handshake(data, header: header, running: running, endpoint: endpoint)
             }
         }
     }
 
     private func handshake(
-        _ data: Data, header: FrameHeader, running: Link, token: AuthToken, account: String
+        _ data: Data, header: FrameHeader, running: Link, endpoint: GatewayEndpoint
     ) async throws {
         let decoder = JSONDecoder()
         if header.type == .event, header.event == "connect.challenge", link?.challenged == false {
@@ -285,24 +315,22 @@ actor GatewayClient {
             guard !challenge.nonce.isEmpty else { throw GatewayError.invalidResponse }
             link?.challenged = true
             diagnostics.record(.handshake(.challenge))
-            let key = try DeviceIdentity.privateKey(in: credentials)
-            let payload = try DeviceIdentity.connect(challenge: challenge, token: token, key: key, version: version)
-            let request = try GatewayRequest.encode(id: running.connectID, method: .connect, params: payload)
-            try await running.socket.send(request)
+            try await sendConnectRequest(challenge: challenge, running: running, endpoint: endpoint)
             return
         }
         guard header.type == .res, header.id == running.connectID, link?.challenged == true else { return }
-        let hello = try await decodeHandshakeHello(data, decoder: decoder, running: running, token: token)
+        let credentialKind = link?.authCredentialKind ?? .device
+        let hello = try await decodeHandshakeHello(
+            data, decoder: decoder, running: running, credentialKind: credentialKind
+        )
         guard link?.id == running.id else { return }
         guard hello.type == "hello-ok", hello.protocol == AppMetadata.gatewayProtocolVersion else {
             throw GatewayError.unsupportedProtocol
         }
         guard hello.policy.maxPayload > 0, hello.policy.maxBufferedBytes > 0, hello.policy.tickIntervalMs > 0
         else { throw GatewayError.invalidResponse }
-        if let deviceToken = hello.auth?.deviceToken, !deviceToken.isEmpty {
-            try credentials.save(Data(deviceToken.utf8), account: account)
-            bootstrapToken = nil
-        }
+        try finalizeValidatedHello(hello, running: running, endpoint: endpoint, credentialKind: credentialKind)
+        guard link?.id == running.id else { return }
         policy = hello.policy
         running.socket.setReceiveLimit(policy.receiveLimit)
         link?.ready = true

@@ -170,7 +170,8 @@ struct GatewayLinkLifecycleTests {
         try await waitUntil { await client.state == .connected }
     }
 
-    @Test(.timeLimit(.minutes(1))) func sceneChangesDoNotReviveRejectionWhileRecorderIsPending() async throws {
+    @Test(.timeLimit(.minutes(1)), arguments: ["AUTH_TOKEN_MISMATCH", "AUTH_SCOPE_MISMATCH"])
+    func sceneChangesDoNotReviveRejectionWhileRecorderIsPending(code: String) async throws {
         let socket = ProbeSocket()
         let created = Mutex(0)
         let credentials = TestCredentials()
@@ -183,7 +184,7 @@ struct GatewayLinkLifecycleTests {
         }
         let entered = LatchedGate()
         let release = LatchedGate()
-        await client.setAuthRejectionRecorder { _, _ in
+        await client.setAuthRejectionRecorder { _, _, _ in
             entered.release()
             // The real recorder can finish after the receive task has been cancelled.
             await Task.detached { try? await release.wait() }.value
@@ -196,11 +197,14 @@ struct GatewayLinkLifecycleTests {
         var observations = await client.updates().makeAsyncIterator()
         await client.connect(to: endpoint)
         let request = try await challenge(socket)
-        socket.emit(#"{"type":"res","id":"\#(request.id)","ok":false,"error":{"code":"AUTH_TOKEN_MISMATCH"}}"#)
+        socket.emit(#"{"type":"res","id":"\#(request.id)","ok":false,"error":{"code":"\#(code)"}}"#)
         try await entered.wait()
         await client.setSceneActive(false, revision: 1)
         await client.setSceneActive(true, revision: 2)
         #expect(await client.hasTerminalConnectionState)
+        if code == "AUTH_SCOPE_MISMATCH" {
+            #expect(await client.state == .scopeUpgradeRequired)
+        }
         #expect(created.withLock { $0 } == 1)
         release.release()
 
@@ -231,7 +235,7 @@ struct GatewayLinkLifecycleTests {
         // Drive the real response handler while the runner is still waiting for its next frame.
         await #expect(throws: GatewayError.rateLimited) {
             _ = try await client.decodeHandshakeHello(
-                response, decoder: JSONDecoder(), running: link, token: .bootstrap("REDACTED_TEST_TOKEN")
+                response, decoder: JSONDecoder(), running: link, credentialKind: .bootstrap
             )
         }
         let deadline = try #require(await client.rateLimitedUntil)

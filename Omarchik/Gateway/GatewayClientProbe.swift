@@ -5,7 +5,7 @@ enum GatewayUpdate: Sendable {
     case probing(Bool)
     case foregroundAlive
     case chat(ChatEvent)
-    case authRejected
+    case authRejected(scopeMismatch: Bool)
 }
 
 struct GatewayObservation: Sendable {
@@ -66,7 +66,7 @@ extension GatewayClient {
             }
         case .disconnected:
             restart()
-        case .pairingPending, .failed:
+        case .pairingPending, .scopeUpgradeRequired, .failed:
             break
         }
     }
@@ -144,7 +144,7 @@ extension GatewayClient {
     }
 
     func decodeHandshakeHello(
-        _ data: Data, decoder: JSONDecoder, running: Link, token: AuthToken
+        _ data: Data, decoder: JSONDecoder, running: Link, credentialKind: AuthCredentialKind
     ) async throws -> Hello {
         guard link?.id == running.id else { throw GatewayError.disconnected }
         let response: ResponsePayload<Hello>
@@ -156,19 +156,33 @@ extension GatewayClient {
         do {
             return try response.value()
         } catch let failure as GatewayError {
-            recordTerminalFailure(failure)
-            if failure == .rateLimited { recordRetryDeadline(response.error?.retryDelayMs) }
-            if failure == .authentication, case .device = token { await recordAuthRejection(for: running) }
-            throw failure
+            var terminalFailure = failure
+            let explicitInvalid =
+                failure == .authentication && !response.succeeded && response.error?.isExplicitAuthInvalid == true
+            if credentialKind == .bootstrap, explicitInvalid, let endpoint {
+                do {
+                    try revertPreHelloReplacementIfEligible(for: endpoint)
+                } catch {
+                    terminalFailure = (error as? GatewayError) ?? .credentialsUnavailable
+                }
+            }
+            recordTerminalFailure(terminalFailure)
+            if terminalFailure == .rateLimited { recordRetryDeadline(response.error?.retryDelayMs) }
+            if terminalFailure.rejectsDeviceCredentials, credentialKind == .device {
+                let isScopeMismatch = terminalFailure == .scopeMismatch
+                if isScopeMismatch, let endpoint { markOriginPendingReplacement(endpoint) }
+                await recordAuthRejection(for: running, scopeMismatch: isScopeMismatch)
+            }
+            throw terminalFailure
         }
     }
 
-    private func recordAuthRejection(for running: Link) async {
+    private func recordAuthRejection(for running: Link, scopeMismatch: Bool) async {
         guard link?.id == running.id else { return }
         authenticationRejectionID = running.id
-        if let endpoint { await authRejectionRecorder?(endpoint, credentialAttempt) }
+        if let endpoint { await authRejectionRecorder?(endpoint, credentialAttempt, scopeMismatch) }
         guard authenticationRejectionID == running.id else { return }
         authenticationRejectionID = nil
-        emit(.authRejected)
+        emit(.authRejected(scopeMismatch: scopeMismatch))
     }
 }

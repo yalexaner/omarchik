@@ -78,6 +78,7 @@ enum DeviceIdentity {
     }
 
     static func tokenAccount(origin: String) -> String { "token:" + origin }
+    static func pendingReplacementAccount(origin: String) -> String { "pending-replacement:" + origin }
 
     static func connect(
         challenge: ConnectChallenge, token: AuthToken, key: Curve25519.Signing.PrivateKey, version: String
@@ -120,9 +121,21 @@ enum DeviceIdentity {
     }
 }
 
+enum AuthCredentialKind: Equatable, Sendable {
+    case bootstrap
+    case device
+}
+
 enum AuthToken: Encodable, Sendable {
     case bootstrap(String)
     case device(String)
+
+    var kind: AuthCredentialKind {
+        switch self {
+        case .bootstrap: .bootstrap
+        case .device: .device
+        }
+    }
 
     var value: String {
         switch self {
