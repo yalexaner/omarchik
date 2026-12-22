@@ -5,14 +5,18 @@ struct UserMessageView: View {
     var isConnected = true
     var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
+    var rowID = ""
+    var uiState: ChatTranscriptUIState?
 
     var body: some View {
         let parts = ChatMessageParts(message.content, messageID: message.id)
+        let stripKey = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "user-images")
         HStack {
             Spacer(minLength: 48)
             VStack(alignment: .trailing, spacing: 4) {
                 ChatImageStripView(
-                    images: parts.images, isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
+                    images: parts.images, isConnected: isConnected, loadImage: loadImage,
+                    onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
                 )
                 ForEach(Array(parts.otherBlocks.enumerated()), id: \.offset) { _, block in
                     if case .text(let text) = block, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -84,8 +88,17 @@ struct AssistantTurnView: View {
     var isConnected = true
     var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
-    @State private var liveExpanded = false
-    @State private var completedExpanded = false
+    var uiState: ChatTranscriptUIState?
+    @State private var localLiveExpanded = false
+    @State private var localCompletedExpanded = false
+
+    private var liveExpanded: Bool {
+        uiState?.isLiveExpanded(turnID: turn.id) ?? localLiveExpanded
+    }
+
+    private var completedExpanded: Bool {
+        uiState?.isCompletedExpanded(turnID: turn.id) ?? localCompletedExpanded
+    }
 
     var body: some View {
         let parts = ChatMessageParts(
@@ -93,14 +106,17 @@ struct AssistantTurnView: View {
             messageID: turn.finalMessage?.id, resolveRemoteID: turn.messageID(forRemoteImage:)
         )
         let prose = prose(from: parts.otherBlocks)
+        let stripKey = ChatTranscriptUIState.scopedKey(rowID: turn.id, child: "final-images")
         VStack(alignment: .leading, spacing: 10) {
             activityContent
             VStack(alignment: .leading, spacing: 4) {
                 ChatImageStripView(
-                    images: parts.images, isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
+                    images: parts.images, isConnected: isConnected, loadImage: loadImage,
+                    onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
                 )
                 ForEach(prose.indices, id: \.self) { index in
-                    ChatMarkdownView(text: prose[index])
+                    let mdKey = ChatTranscriptUIState.scopedKey(rowID: turn.id, child: "prose-\(index)")
+                    ChatMarkdownView(text: prose[index], stateKey: mdKey, uiState: uiState)
                 }
             }
             if turn.liveState?.isActive != true, AssistantTurnPresentation.isAborted(turn) {
@@ -117,16 +133,17 @@ struct AssistantTurnView: View {
             liveActivityHeader(live)
             if liveExpanded, AssistantTurnPresentation.canExpandLive(turn, live: live) {
                 TurnWorkTrailView(
-                    steps: turn.workSteps, liveActivity: AssistantTurnPresentation.visibleLiveActivity(in: live),
-                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
+                    rowID: turn.id, steps: turn.workSteps,
+                    liveActivity: AssistantTurnPresentation.visibleLiveActivity(in: live),
+                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage, uiState: uiState
                 )
             }
         } else if let summary = turn.summaryLabel {
             completedDisclosureHeader(summary)
             if completedExpanded {
                 TurnWorkTrailView(
-                    steps: turn.workSteps, liveActivity: [],
-                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
+                    rowID: turn.id, steps: turn.workSteps, liveActivity: [],
+                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage, uiState: uiState
                 )
             }
         }
@@ -146,7 +163,13 @@ struct AssistantTurnView: View {
         let canExpand = AssistantTurnPresentation.canExpandLive(turn, live: live)
         return Button {
             guard canExpand else { return }
-            withAnimation(.easeInOut(duration: 0.16)) { liveExpanded.toggle() }
+            withAnimation(.easeInOut(duration: 0.16)) {
+                if let uiState {
+                    uiState.toggleLiveExpanded(turnID: turn.id)
+                } else {
+                    localLiveExpanded.toggle()
+                }
+            }
         } label: {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
@@ -167,7 +190,13 @@ struct AssistantTurnView: View {
 
     private func completedDisclosureHeader(_ summary: String) -> some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.16)) { completedExpanded.toggle() }
+            withAnimation(.easeInOut(duration: 0.16)) {
+                if let uiState {
+                    uiState.toggleCompletedExpanded(turnID: turn.id)
+                } else {
+                    localCompletedExpanded.toggle()
+                }
+            }
         } label: {
             HStack(spacing: 4) {
                 Text(summary)
@@ -188,27 +217,37 @@ struct StandaloneMessageView: View {
     var isConnected = true
     var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
+    var rowID = ""
+    var uiState: ChatTranscriptUIState?
 
     var body: some View {
         let parts = ChatMessageParts(message.content, messageID: message.id)
+        let stripKey = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "standalone-images")
         VStack(alignment: .leading, spacing: 4) {
             ChatImageStripView(
-                images: parts.images, isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
+                images: parts.images, isConnected: isConnected, loadImage: loadImage,
+                onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
             )
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(parts.otherBlocks.enumerated()), id: \.offset) { _, block in
+                ForEach(Array(parts.otherBlocks.enumerated()), id: \.offset) { offset, block in
                     switch block {
                     case .text(let text):
                         if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            ChatMarkdownView(text: text)
+                            let mdKey =
+                                rowID.isEmpty
+                                ? nil
+                                : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "standalone-text-\(offset)")
+                            ChatMarkdownView(text: text, stateKey: mdKey, uiState: uiState)
                         }
                     case .thinking(let text):
                         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
                             Text(trimmed).font(.callout.italic()).foregroundStyle(.secondary).textSelection(.enabled)
                         }
-                    case .tool(let kind, _, let name, let detail):
-                        ExpandableToolRow(kind: kind, name: name, detail: detail)
+                    case .tool(let kind, let callID, let name, let detail):
+                        let child = "tool-\(kind.rawValue)-\(callID ?? "\(offset)-\(name)")"
+                        let toolKey = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: child)
+                        ExpandableToolRow(kind: kind, name: name, detail: detail, stateKey: toolKey, uiState: uiState)
                     default:
                         EmptyView()
                     }

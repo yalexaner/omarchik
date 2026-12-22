@@ -66,16 +66,23 @@ struct ChatImagePreviews {
     private var attachments: [Int: ChatImageAttachment] = [:]
     private var bytes: [Int: Data] = [:]
 
-    init(_ images: [ChatImageAttachment]) { update(images) }
+    init(_ images: [ChatImageAttachment] = []) { update(images) }
+
+    var isEmpty: Bool { attachments.isEmpty && bytes.isEmpty }
+    var storedAttachmentCount: Int { attachments.count }
 
     mutating func update(_ images: [ChatImageAttachment]) {
-        let next = Dictionary(uniqueKeysWithValues: images.map { ($0.id, $0) })
+        let remoteOnly = images.filter {
+            if case .remote = $0.content { return true }
+            return false
+        }
+        let next = Dictionary(uniqueKeysWithValues: remoteOnly.map { ($0.id, $0) })
         bytes = bytes.filter { next[$0.key] == attachments[$0.key] }
         attachments = next
     }
 
     mutating func store(_ preview: Data, for attachment: ChatImageAttachment) {
-        guard attachments[attachment.id] == attachment else { return }
+        guard case .remote = attachment.content, attachments[attachment.id] == attachment else { return }
         bytes[attachment.id] = preview
     }
 
@@ -91,17 +98,33 @@ struct ChatImageStripView: View {
     let isConnected: Bool
     let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
-    @State private var previews: ChatImagePreviews
+    let stateKey: String?
+    let uiState: ChatTranscriptUIState?
+    @State private var localPreviews: ChatImagePreviews
+    @State private var previewRevision = 0
+    @State private var mountedKey: String?
 
     init(
         images: [ChatImageAttachment], isConnected: Bool, loadImage: ChatImageFetch?,
-        onOpenImage: ((PresentedChatImage) -> Void)?
+        onOpenImage: ((PresentedChatImage) -> Void)?,
+        stateKey: String? = nil, uiState: ChatTranscriptUIState? = nil
     ) {
         self.images = images
         self.isConnected = isConnected
         self.loadImage = loadImage
         self.onOpenImage = onOpenImage
-        _previews = State(initialValue: ChatImagePreviews(images))
+        self.stateKey = stateKey
+        self.uiState = uiState
+        let useHoisted = stateKey != nil && uiState != nil
+        _localPreviews = State(initialValue: useHoisted ? ChatImagePreviews() : ChatImagePreviews(images))
+    }
+
+    private var activePreviews: ChatImagePreviews {
+        _ = previewRevision
+        if let stateKey, let uiState {
+            return uiState.imagePreviews(for: stateKey, images: images)
+        }
+        return localPreviews
     }
 
     var body: some View {
@@ -119,18 +142,53 @@ struct ChatImageStripView: View {
                 tile(image, inStrip: false)
             }
         }
-        .onChange(of: images, initial: true) { _, current in previews.update(current) }
+        .onAppear { syncMountedKey(stateKey) }
+        .onChange(of: stateKey) { _, next in syncMountedKey(next) }
+        .onDisappear { releaseMountedKey() }
+        .onChange(of: images, initial: true) { _, current in
+            if let stateKey, let uiState {
+                _ = uiState.imagePreviews(for: stateKey, images: current)
+            } else {
+                localPreviews.update(current)
+            }
+        }
+    }
+
+    private func syncMountedKey(_ next: String?) {
+        guard mountedKey != next else { return }
+        if let previous = mountedKey { uiState?.releaseImagePreviews(for: previous) }
+        if let next, let uiState {
+            uiState.retainImagePreviews(for: next)
+            mountedKey = next
+        } else {
+            mountedKey = nil
+        }
+    }
+
+    private func releaseMountedKey() {
+        guard let previous = mountedKey else { return }
+        uiState?.releaseImagePreviews(for: previous)
+        mountedKey = nil
     }
 
     private func tile(_ image: ChatImageAttachment, inStrip: Bool) -> some View {
-        ChatImageTile(
+        let previews = activePreviews
+        return ChatImageTile(
             attachment: image, preview: previews.preview(for: image), inStrip: inStrip,
             isConnected: isConnected, fetch: loadImage,
-            onPreview: { previews.store($0, for: image) },
+            onPreview: { data in
+                if let stateKey, let uiState {
+                    uiState.storeImagePreview(data, for: image, key: stateKey, images: images)
+                    previewRevision += 1
+                } else {
+                    localPreviews.store(data, for: image)
+                }
+            },
             onOpen: {
+                let current = activePreviews
                 var ready: [Int: Data] = [:]
                 for attachment in images {
-                    ready[attachment.id] = previews.preview(for: attachment)
+                    ready[attachment.id] = current.preview(for: attachment)
                 }
                 onOpenImage?(
                     PresentedChatImage(images: images, initialIndex: image.id, previews: ready, fetch: loadImage)

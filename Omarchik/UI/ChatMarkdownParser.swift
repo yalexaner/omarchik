@@ -1,10 +1,14 @@
 import Foundation
 import Markdown
 
-struct ChatMarkdownSource: Equatable, Sendable {
+struct ChatMarkdownSource: Hashable, Equatable, Sendable {
     let text: String
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.text.utf8.elementsEqual(rhs.text.utf8) }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(text.utf8.count)
+        for byte in text.utf8 { hasher.combine(byte) }
+    }
 
     func extends(_ source: Self) -> Bool { text.utf8.starts(with: source.text.utf8) }
 

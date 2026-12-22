@@ -1,11 +1,13 @@
 import SwiftUI
 
 struct TurnWorkTrailView: View {
+    var rowID = ""
     let steps: [TurnStep]
     let liveActivity: [ChatBlock]
     let isConnected: Bool
     let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
+    var uiState: ChatTranscriptUIState?
 
     private var visibleLiveActivity: [ChatBlock] {
         ChatTimelineBuilder.unmatchedLiveActivity(from: liveActivity, excluding: steps)
@@ -19,11 +21,11 @@ struct TurnWorkTrailView: View {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(steps) { step in
                     TurnStepRow(
-                        step: step, isConnected: isConnected,
-                        loadImage: loadImage, onOpenImage: onOpenImage
+                        rowID: rowID, step: step, isConnected: isConnected,
+                        loadImage: loadImage, onOpenImage: onOpenImage, uiState: uiState
                     )
                 }
-                ForEach(Array(visibleLiveActivity.enumerated()), id: \.offset) { _, block in
+                ForEach(Array(visibleLiveActivity.enumerated()), id: \.offset) { offset, block in
                     switch block {
                     case .thinking(let text):
                         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -33,8 +35,11 @@ struct TurnWorkTrailView: View {
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
                         }
-                    case .tool(let kind, _, let name, let detail):
-                        ExpandableToolRow(kind: kind, name: name, detail: detail)
+                    case .tool(let kind, let callID, let name, let detail):
+                        let key = ChatTurnWorkKeys.toolKey(
+                            rowID: rowID, kind: kind, callID: callID, name: name, fallback: "live-\(offset)"
+                        )
+                        ExpandableToolRow(kind: kind, name: name, detail: detail, stateKey: key, uiState: uiState)
                     default:
                         EmptyView()
                     }
@@ -48,10 +53,12 @@ struct TurnWorkTrailView: View {
 }
 
 private struct TurnStepRow: View {
+    let rowID: String
     let step: TurnStep
     let isConnected: Bool
     let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
+    let uiState: ChatTranscriptUIState?
 
     var body: some View {
         switch step {
@@ -60,18 +67,36 @@ private struct TurnStepRow: View {
                 .font(.callout.italic())
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
-        case .narration(_, let text):
-            ChatMarkdownView(text: text)
+        case .narration(let id, let text):
+            let key = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "narration-\(id)")
+            ChatMarkdownView(text: text, stateKey: key, uiState: uiState)
                 .font(.callout)
                 .foregroundStyle(.secondary)
-        case .tool(_, let kind, _, let name, let detail):
-            ExpandableToolRow(kind: kind, name: name, detail: detail)
-        case .images(_, let messageID, let blocks):
+        case .tool(let id, let kind, let callID, let name, let detail):
+            let key = ChatTurnWorkKeys.toolKey(
+                rowID: rowID, kind: kind, callID: callID, name: name, fallback: "step-\(id)"
+            )
+            ExpandableToolRow(kind: kind, name: name, detail: detail, stateKey: key, uiState: uiState)
+        case .images(let id, let messageID, let blocks):
+            let key = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "step-img-\(id)")
             ChatImageStripView(
                 images: ChatMessageParts(blocks, messageID: messageID).images,
-                isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage
+                isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage,
+                stateKey: key, uiState: uiState
             )
         }
+    }
+}
+
+enum ChatTurnWorkKeys {
+    static func toolKey(
+        rowID: String, kind: ToolBlockKind, callID: String?, name: String, fallback: String
+    ) -> String? {
+        guard !rowID.isEmpty else { return nil }
+        if let callID, !callID.isEmpty {
+            return ChatTranscriptUIState.scopedKey(rowID: rowID, child: "tool:\(kind.rawValue):\(callID)")
+        }
+        return ChatTranscriptUIState.scopedKey(rowID: rowID, child: "tool:\(kind.rawValue):anon:\(fallback):\(name)")
     }
 }
 
@@ -79,7 +104,14 @@ struct ExpandableToolRow: View {
     let kind: ToolBlockKind
     let name: String
     let detail: String?
-    @State private var expanded = false
+    var stateKey: String?
+    var uiState: ChatTranscriptUIState?
+    @State private var localExpanded = false
+
+    private var expanded: Bool {
+        if let stateKey, let uiState { return uiState.isToolExpanded(key: stateKey) }
+        return localExpanded
+    }
 
     private var iconName: String {
         kind == .call ? "wrench" : "checkmark.circle"
@@ -89,7 +121,13 @@ struct ExpandableToolRow: View {
         VStack(alignment: .leading, spacing: 4) {
             if let detail, !detail.isEmpty {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.16)) { expanded.toggle() }
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if let stateKey, let uiState {
+                            uiState.toggleToolExpanded(key: stateKey)
+                        } else {
+                            localExpanded.toggle()
+                        }
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: iconName)
