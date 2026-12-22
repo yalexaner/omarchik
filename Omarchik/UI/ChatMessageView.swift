@@ -8,26 +8,111 @@ struct UserMessageView: View {
     var rowID = ""
     var uiState: ChatTranscriptUIState?
 
+    @State private var localExpanded = false
+    @State private var isTruncated = false
+    @State private var clampedHeight: CGFloat = 0
+    @State private var fullHeight: CGFloat = 0
+    @State private var rowWidth: CGFloat = 0
+
+    private var isExpanded: Bool {
+        if !rowID.isEmpty, let uiState { return uiState.isUserBubbleExpanded(rowID: rowID) }
+        return localExpanded
+    }
+
     var body: some View {
         let parts = ChatMessageParts(message.content, messageID: message.id)
         let stripKey = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "user-images")
+        let consolidatedText = parts.otherBlocks.compactMap { block -> String? in
+            if case .text(let value) = block, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return value
+            }
+            return nil
+        }.joined(separator: "\n\n")
+        let bubbleMaxWidth = rowWidth > 0 ? rowWidth * 0.75 : 280
+
         HStack {
-            Spacer(minLength: 48)
+            Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 4) {
                 ChatImageStripView(
                     images: parts.images, isConnected: isConnected, loadImage: loadImage,
                     onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
                 )
-                ForEach(Array(parts.otherBlocks.enumerated()), id: \.offset) { _, block in
-                    if case .text(let text) = block, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(text)
-                            .textSelection(.enabled)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                            .background(.tint.opacity(0.14), in: .rect(cornerRadius: 18))
-                    }
+                if !consolidatedText.isEmpty {
+                    userTextBubble(consolidatedText, maxWidth: bubbleMaxWidth)
                 }
             }
+        }
+        .frame(maxWidth: .infinity, alignment: .trailing)
+        .onGeometryChange(for: CGFloat.self) {
+            $0.size.width
+        } action: { width in
+            if abs(rowWidth - width) >= 0.5 { rowWidth = width }
+        }
+    }
+
+    @ViewBuilder
+    private func userTextBubble(_ text: String, maxWidth: CGFloat) -> some View {
+        let collapsible = isTruncated || isExpanded
+        let bubble = VStack(alignment: .trailing, spacing: 4) {
+            Text(text)
+                .lineLimit(isExpanded ? nil : 4)
+                .textSelection(.enabled)
+                .onGeometryChange(for: CGFloat.self) {
+                    $0.size.height
+                } action: { height in
+                    if !isExpanded {
+                        clampedHeight = height
+                        updateTruncation()
+                    }
+                }
+                .background {
+                    Text(text)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .hidden()
+                        .accessibilityHidden(true)
+                        .onGeometryChange(for: CGFloat.self) {
+                            $0.size.height
+                        } action: { height in
+                            fullHeight = height
+                            updateTruncation()
+                        }
+                }
+            if collapsible {
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(.secondary.opacity(0.14), in: .rect(cornerRadius: 22, style: .continuous))
+        .contentShape(.rect(cornerRadius: 22, style: .continuous))
+        .frame(maxWidth: maxWidth, alignment: .trailing)
+
+        if collapsible {
+            bubble
+                .onTapGesture { toggleExpanded() }
+                .accessibilityAction(named: isExpanded ? "Collapse" : "Expand") { toggleExpanded() }
+                .accessibilityHint(isExpanded ? "Double tap to collapse" : "Double tap to expand")
+        } else {
+            bubble
+        }
+    }
+
+    private func updateTruncation() {
+        guard !isExpanded, clampedHeight > 0, fullHeight > 0 else { return }
+        let truncated = fullHeight > clampedHeight + 1
+        if isTruncated != truncated { isTruncated = truncated }
+    }
+
+    private func toggleExpanded() {
+        if !rowID.isEmpty, let uiState {
+            uiState.toggleUserBubbleExpanded(rowID: rowID)
+        } else {
+            localExpanded.toggle()
         }
     }
 }
@@ -113,9 +198,17 @@ struct AssistantTurnView: View {
                     images: parts.images, isConnected: isConnected, loadImage: loadImage,
                     onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
                 )
+                let streamContext = ChatMarkdownStreamContext(
+                    turnID: turn.liveState?.logicalID ?? turn.id,
+                    replaceRevision: turn.liveState?.replaceRevision ?? 0,
+                    isLive: turn.liveState?.isActive == true
+                )
                 ForEach(prose.indices, id: \.self) { index in
                     let mdKey = ChatTranscriptUIState.scopedKey(rowID: turn.id, child: "prose-\(index)")
-                    ChatMarkdownView(text: prose[index], stateKey: mdKey, uiState: uiState)
+                    ChatMarkdownView(
+                        text: prose[index], stateKey: mdKey, uiState: uiState,
+                        streamContext: index == prose.indices.last ? streamContext : nil
+                    )
                 }
             }
             if turn.liveState?.isActive != true, AssistantTurnPresentation.isAborted(turn) {
