@@ -46,7 +46,7 @@ struct ChatStoreLifecycleTests {
             harness.store.scheduleRefresh("s1", reconcileRun: true)
             // Late chat.send ACK arrives while terminal history refresh is still in flight.
             harness.replyJSON(id: sendReq.id, payload: #"{"runId":"\#(run)"}"#)
-            try await sendTask.value
+            _ = try await sendTask.value
 
             // Complete the in-flight terminal refresh; coalescer must not have cancelled it.
             harness.replyHistory(id: terminalHistory.id, messages: "[\(msg)]")
@@ -93,7 +93,7 @@ struct ChatStoreLifecycleTests {
 
             // ACK confirms a different server runId; logicalID stays draftID.
             harness.replyJSON(id: sendReq.id, payload: #"{"runId":"server-confirmed-run"}"#)
-            try await sendTask.value
+            _ = try await sendTask.value
             #expect(harness.store.chat("s1").run?.id == "server-confirmed-run")
             #expect(harness.store.chat("s1").run?.logicalID == draftID.uuidString)
 

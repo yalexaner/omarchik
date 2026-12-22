@@ -209,12 +209,22 @@ struct ChatComposerView: View {
     private func send() async {
         guard canSend, !importing, pendingPastes == 0, !store.chat(session.key).sending else { return }
         sendError = nil
+        let submittedDraftID = draftID
         do {
-            try await store.send(text: text, images: images, id: draftID, to: session.key)
-            text = ""
-            images = []
-            draftGeneration += 1
-            resetDraftID()
+            let outcome = try await store.send(text: text, images: images, id: submittedDraftID, to: session.key)
+            switch outcome {
+            case .accepted:
+                if draftID == submittedDraftID {
+                    text = ""
+                    images = []
+                    draftGeneration += 1
+                    resetDraftID()
+                }
+            case .ambiguous(let message):
+                sendError = message
+            case .staleConnection:
+                sendError = GatewayError.disconnected.localizedDescription
+            }
         } catch {
             sendError = error.localizedDescription
         }

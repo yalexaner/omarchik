@@ -30,6 +30,16 @@ extension GatewayClient {
         )
     }
 
+    func sendTracked(_ draft: OutgoingMessage, to key: String) async throws -> ChatSendResult {
+        try await requestTrackingDispatch(
+            .chatSend,
+            SendParameters(
+                sessionKey: key, message: draft.text, idempotencyKey: draft.id.uuidString,
+                attachments: draft.attachments.isEmpty ? nil : draft.attachments
+            )
+        )
+    }
+
     func abort(session key: String, runID: String, sessionScoped: Bool) async throws -> ChatAbortResult {
         if sessionScoped {
             let result: SessionAbortResult = try await request(.sessionsAbort, SessionAbortParameters(key: key))
@@ -44,6 +54,11 @@ enum HistoryPage: Codable, Equatable, Sendable {
     case older(String)
     case offset(Int)
     case delta(String)
+}
+
+struct ChatSendDispatchError: Error, Sendable {
+    let underlying: any Error
+    let dispatched: Bool
 }
 
 struct OutgoingMessage: Sendable {

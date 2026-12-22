@@ -299,7 +299,7 @@ struct RunMetadataAndReconciliationTests {
             let sendTask = Task { try await harness.store.send(text: "Next", images: [], id: draft, to: "s1") }
             let sendReq = try await harness.nextRequest(method: "chat.send")
             harness.replyJSON(id: sendReq.id, payload: #"{"runId":"r-next"}"#)
-            try await sendTask.value
+            _ = try await sendTask.value
             let postSend = try await harness.nextRequest(method: "chat.history")
             harness.replyJSON(id: postSend.id, payload: #"{"messages":[],"hasMore":true,"nextOffset":1}"#)
             try await harness.waitUntil { !harness.store.chat("s1").loading }

@@ -10,7 +10,11 @@ struct ChatView: View {
     var body: some View {
         let chat = store.chat(session.key)
         let timeline = ChatTimelineBuilder.build(
-            messages: chat.messages, activeRun: chat.run, finishedReplies: chat.finishedReplies
+            messages: chat.messages,
+            activeRun: chat.run,
+            finishedReplies: chat.finishedReplies,
+            localTurns: chat.localTurns,
+            localTurnIdentities: chat.localTurnIdentities
         )
         ChatTranscriptScrollView(hasMessages: !timeline.isEmpty) {
             await store.refreshChat(session.key)

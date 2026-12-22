@@ -77,7 +77,7 @@ struct ChatStoreCoalesceAndAbortTests {
             let send1 = Task { try await harness.store.send(text: "One", images: [], id: draft1, to: "s1") }
             let req1 = try await harness.nextRequest(method: "chat.send")
             harness.replyJSON(id: req1.id, payload: #"{"runId":"S1"}"#)
-            try await send1.value
+            _ = try await send1.value
             let postSend1 = try await harness.nextRequest(method: "chat.history")
             harness.replyHistory(id: postSend1.id, messages: "[]")
             try await harness.waitUntil { !harness.store.chat("s1").loading }
@@ -102,7 +102,7 @@ struct ChatStoreCoalesceAndAbortTests {
             harness.emitChat(session: "s1", runId: draft2.uuidString, seq: 1, state: "final", messageJSON: msg2)
             let term2 = try await harness.nextRequest(method: "chat.history")
             harness.replyJSON(id: req2.id, payload: #"{"runId":"S2"}"#)
-            try await send2.value
+            _ = try await send2.value
             harness.replyHistory(
                 id: term2.id, messages: "[\(msg1),\(msg2)]",
                 inFlightRun: #"{"runId":"S2","text":"ghost","sessionAbortable":false}"#
