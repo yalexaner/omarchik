@@ -34,7 +34,6 @@ extension ChatTranscriptViewController {
         let targetOffset: CGFloat
         let desiredBottomY: CGFloat
         let spacerHeight: CGFloat
-        let rowMaxY: CGFloat
     }
 
     struct QueuedSendIntent {
@@ -210,15 +209,15 @@ extension ChatTranscriptViewController {
         activeEntranceCell = nil
     }
 
-    func startLocalSendEntrance(rowID: String, travel: CGFloat, in listView: UICollectionView) {
+    func startLocalSendEntrance(rowID: String, in listView: UICollectionView) {
         cancelActiveEntranceAnimation()
         guard !reduceMotion,
             let path = dataSource?.indexPath(for: .row(scope: lastScopeKey, id: rowID)),
             let cell = listView.cellForItem(at: path)
         else { return }
-        cell.transform = CGAffineTransform(translationX: 0, y: max(48, travel))
-        cell.alpha = 0.01
-        let animator = UIViewPropertyAnimator(duration: 0.34, dampingRatio: 0.88) {
+        cell.transform = CGAffineTransform(translationX: 0, y: 28)
+        cell.alpha = 0.25
+        let animator = UIViewPropertyAnimator(duration: 0.26, dampingRatio: 0.90) {
             cell.transform = .identity
             cell.alpha = 1
         }
@@ -300,14 +299,13 @@ extension ChatTranscriptViewController {
             else { return }
             let finalTarget = self.measuredSendTarget(rowID: rowID, in: listView) ?? measured
             self.spacerAnchor = finalTarget.spacerHeight > 0 ? (rowID, finalTarget.desiredBottomY) : nil
-            let composerTravel = max(48, finalTarget.desiredBottomY - finalTarget.rowMaxY)
             if abs(listView.contentOffset.y - finalTarget.targetOffset) > 0.5 {
                 listView.setContentOffset(
                     CGPoint(x: listView.contentOffset.x, y: finalTarget.targetOffset), animated: false
                 )
             }
             listView.layoutIfNeeded()
-            self.startLocalSendEntrance(rowID: rowID, travel: composerTravel, in: listView)
+            self.startLocalSendEntrance(rowID: rowID, in: listView)
             self.activeCorrectionPasses = 2
             self.scheduleBoundedSendAlignment(attemptID: intent.attemptID, anchorRowID: rowID)
             self.updateReturnButtonVisibility()
@@ -332,8 +330,7 @@ extension ChatTranscriptViewController {
                 0
             }
         return SendTarget(
-            targetOffset: targetOffset, desiredBottomY: desiredBottomY,
-            spacerHeight: spacerHeight, rowMaxY: attrs.frame.maxY
+            targetOffset: targetOffset, desiredBottomY: desiredBottomY, spacerHeight: spacerHeight
         )
     }
 

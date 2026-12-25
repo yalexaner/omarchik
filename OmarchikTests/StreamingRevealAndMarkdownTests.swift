@@ -117,32 +117,65 @@ struct StreamingRevealAndMarkdownTests {
         )
 
         // Parentheses in link labels, balanced parens in destinations, and escaped parens do not falsely close links.
-        #expect(
-            StreamingMarkdownBuffer.filter("Call [f()](https://example.com", isLive: true, forceFlush: false)
-                == .init(visibleText: "Call ", hasWithheldTail: true, hasOpenToken: true)
+        let linkHold: (String) -> StreamingMarkdownBuffer.Output = {
+            .init(visibleText: $0, hasWithheldTail: true, hasOpenToken: true, isWithholdingLinkDestination: true)
+        }
+        let clean: (String) -> StreamingMarkdownBuffer.Output = {
+            .init(visibleText: $0, hasWithheldTail: false, hasOpenToken: false)
+        }
+        for (raw, visible) in [
+            ("Call [f()](https://example.com", "Call "),
+            ("See [wiki](https://en.example.org/A_(b)", "See "),
+            (#"See [esc](https://example.com/\)"#, "See ")
+        ] {
+            #expect(StreamingMarkdownBuffer.filter(raw, isLive: true, forceFlush: false) == linkHold(visible))
+        }
+        for complete in [
+            "Call [f()](https://example.com)",
+            "See [wiki](https://en.example.org/A_(b))",
+            #"See [esc](https://example.com/\))"#
+        ] {
+            #expect(StreamingMarkdownBuffer.filter(complete, isLive: true, forceFlush: false) == clean(complete))
+        }
+    }
+
+    @Test func streamingBufferWithholdsNestedAndQueryBracketLinks() {
+        let holdSee = StreamingMarkdownBuffer.Output(
+            visibleText: "See ", hasWithheldTail: true, hasOpenToken: true, isWithholdingLinkDestination: true
         )
-        let completeLabelParen = "Call [f()](https://example.com)"
+        // Nested brackets withhold from the outer `[` and release cleanly once closed.
         #expect(
-            StreamingMarkdownBuffer.filter(completeLabelParen, isLive: true, forceFlush: false)
-                == .init(visibleText: completeLabelParen, hasWithheldTail: false, hasOpenToken: false)
+            StreamingMarkdownBuffer.filter("See [[1]](https://example.com", isLive: true, forceFlush: false) == holdSee
+        )
+        let closedNested = "See [[1]](https://example.com) ok"
+        #expect(
+            StreamingMarkdownBuffer.filter(closedNested, isLive: true, forceFlush: false)
+                == .init(visibleText: closedNested, hasWithheldTail: false, hasOpenToken: false)
+        )
+
+        // Query brackets inside an active URL do not overwrite the link opener; completed URLs skip past `)`.
+        #expect(
+            StreamingMarkdownBuffer.filter("See [x](https://ex.com?filter[0]=1", isLive: true, forceFlush: false)
+                == holdSee
         )
         #expect(
-            StreamingMarkdownBuffer.filter("See [wiki](https://en.example.org/A_(b)", isLive: true, forceFlush: false)
+            StreamingMarkdownBuffer.filter(
+                "See [x](https://ex.com?filter[0]=1) and [y](https://ex.com", isLive: true, forceFlush: false
+            )
+                == .init(
+                    visibleText: "See [x](https://ex.com?filter[0]=1) and ", hasWithheldTail: true, hasOpenToken: true,
+                    isWithholdingLinkDestination: true
+                )
+        )
+
+        // Active URL inside an earlier open delimiter still reports link-destination hold; whitespace drops it.
+        #expect(
+            StreamingMarkdownBuffer.filter("See **bold [doc](https://example.com", isLive: true, forceFlush: false)
+                == holdSee
+        )
+        #expect(
+            StreamingMarkdownBuffer.filter("See [doc](not a url", isLive: true, forceFlush: false)
                 == .init(visibleText: "See ", hasWithheldTail: true, hasOpenToken: true)
-        )
-        let completeBalanced = "See [wiki](https://en.example.org/A_(b))"
-        #expect(
-            StreamingMarkdownBuffer.filter(completeBalanced, isLive: true, forceFlush: false)
-                == .init(visibleText: completeBalanced, hasWithheldTail: false, hasOpenToken: false)
-        )
-        #expect(
-            StreamingMarkdownBuffer.filter(#"See [esc](https://example.com/\)"#, isLive: true, forceFlush: false)
-                == .init(visibleText: "See ", hasWithheldTail: true, hasOpenToken: true)
-        )
-        let completeEscaped = #"See [esc](https://example.com/\))"#
-        #expect(
-            StreamingMarkdownBuffer.filter(completeEscaped, isLive: true, forceFlush: false)
-                == .init(visibleText: completeEscaped, hasWithheldTail: false, hasOpenToken: false)
         )
     }
 
@@ -250,28 +283,28 @@ struct StreamingRevealAndMarkdownTests {
 
     @MainActor
     @Test(.timeLimit(.minutes(1))) func presentationHandlesPostReplaceDeadlineAndTerminal() async throws {
-        let presentation = ChatMarkdownPresentation(flushDelay: .milliseconds(45))
+        let presentation = ChatMarkdownPresentation(flushDelay: .milliseconds(45), linkFlushDelay: .milliseconds(180))
         defer { presentation.cancel() }
         let liveR0 = ChatMarkdownStreamContext(turnID: "t1", replaceRevision: 0, isLive: true)
 
-        // 1. Continuous incomplete link flushes once and elements(for:) stays non-nil across appends.
-        presentation.submit(.init(text: "See [doc](https://a"), context: liveR0)
+        // 1. Regular unclosed inline delimiter flushes on flushDelay and stays monotonic across appends.
+        presentation.submit(.init(text: "See **wor"), context: liveR0)
         try await Task.sleep(for: .milliseconds(25))
-        let midSource = ChatMarkdownSource(text: "See [doc](https://ab")
+        let midSource = ChatMarkdownSource(text: "See **world")
         presentation.submit(midSource, context: liveR0)
         try await waitUntil { presentation.displayedSource == midSource }
         #expect(presentation.elements(for: midSource, context: liveR0) != nil)
-        let extSource = ChatMarkdownSource(text: "See [doc](https://abc")
+        let extSource = ChatMarkdownSource(text: "See **world!")
         presentation.submit(extSource, context: liveR0)
         try await waitUntil { presentation.displayedSource == extSource }
         #expect(presentation.elements(for: extSource, context: liveR0) != nil)
 
         // 2. Live replacement (r0 -> r1) preserves compatible prefix AND allows subsequent r1 appends before final.
         let liveR1 = ChatMarkdownStreamContext(turnID: "t1", replaceRevision: 1, isLive: true)
-        let repSource = ChatMarkdownSource(text: "See [doc](https://abc) ok")
+        let repSource = ChatMarkdownSource(text: "See **world!** ok")
         presentation.submit(repSource, context: liveR1)
         try await waitUntil { presentation.displayedSource == repSource }
-        let afterRep = ChatMarkdownSource(text: "See [doc](https://abc) ok more")
+        let afterRep = ChatMarkdownSource(text: "See **world!** ok more")
         presentation.submit(afterRep, context: liveR1)
         try await waitUntil { presentation.displayedSource == afterRep }
         #expect(!presentation.displayedIsSettled)
@@ -291,6 +324,36 @@ struct StreamingRevealAndMarkdownTests {
         presentation.submit(divergent, context: finalCtx)
         try await waitUntil { presentation.displayedIsSettled }
         #expect(presentation.displayedSource == divergent)
+    }
+
+    @MainActor
+    @Test(.timeLimit(.minutes(1))) func presentationHoldsLinkURLAndDowngradesToFlushDelay() async throws {
+        let live = ChatMarkdownStreamContext(turnID: "t-link", replaceRevision: 0, isLive: true)
+        let presentation = ChatMarkdownPresentation(flushDelay: .milliseconds(45), linkFlushDelay: .milliseconds(180))
+        defer { presentation.cancel() }
+
+        // Active URL deltas reset the idle-only linkFlushDelay timer past its initial window, then flush when idle.
+        let prefix = ChatMarkdownSource(text: "See ")
+        presentation.submit(.init(text: "See [doc](https://a"), context: live)
+        try await waitUntil { presentation.displayedSource == prefix }
+        for suffix in ["ab", "abc", "abcd"] {
+            try await Task.sleep(for: .milliseconds(80))
+            presentation.submit(.init(text: "See [doc](https://\(suffix)"), context: live)
+            #expect(presentation.displayedSource == prefix)
+        }
+        let stalled = ChatMarkdownSource(text: "See [doc](https://abcd")
+        try await waitUntil { presentation.displayedSource == stalled }
+
+        // Dropping link-destination hold while an earlier `**` stays open downgrades from 5 s back to 45 ms.
+        let downgrade = ChatMarkdownPresentation(flushDelay: .milliseconds(45), linkFlushDelay: .seconds(5))
+        defer { downgrade.cancel() }
+        downgrade.submit(.init(text: "See **bold [doc](https://a"), context: live)
+        try await waitUntil { downgrade.displayedSource == prefix }
+        let stillBold = ChatMarkdownSource(text: "See **bold [doc](https://a) still")
+        let started = ContinuousClock.now
+        downgrade.submit(stillBold, context: live)
+        try await waitUntil { downgrade.displayedSource == stillBold }
+        #expect(ContinuousClock.now - started < .seconds(2))
     }
 
     @MainActor
