@@ -24,7 +24,7 @@ struct ChatTranscriptCollectionView: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: ChatTranscriptViewController, context: Context) {
-        controller.apply(self)
+        controller.scheduleApply(self)
     }
 
     static func dismantleUIViewController(_ controller: ChatTranscriptViewController, coordinator: ()) {
@@ -53,9 +53,10 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     var lastItemIDs: [String] = []
     private var lastHasOlderPage = false
     var lastIsLoading = false
+    var lastShowsEmptyLoading = false
     var lastHistoryError: String?
     private var lastComposerInset: CGFloat = -1
-    private var lastJumpNonce = 0
+    var lastJumpNonce = 0
     var pendingJump: PendingJump?
     private var lastReportedReturnButton = false
     private var hasAppliedInitialSnapshot = false
@@ -65,6 +66,9 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     var isApplyingSnapshot = false
     var snapshotGeneration = 0
     var pendingConfig: ChatTranscriptCollectionView?
+    var scheduledConfig: ChatTranscriptCollectionView?
+    var scheduledApplyTask: Task<Void, Never>?
+    var nextPendingConfig: ChatTranscriptCollectionView? { scheduledConfig ?? pendingConfig }
     var reduceMotion = false
     var footerSpacerHeight: CGFloat = 0
     var spacerAnchor: (rowID: String, bottomY: CGFloat)?
@@ -115,21 +119,30 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         configureDataSource(for: listView)
         if let pending = pendingConfig {
             pendingConfig = nil
-            apply(pending)
+            if scheduledConfig == nil { apply(pending) }
+        }
+    }
+
+    func scheduleApply(_ config: ChatTranscriptCollectionView) {
+        guard !isTornDown else { return }
+        registerScrollIntents(from: config)
+        scheduledConfig = config
+        guard scheduledApplyTask == nil else { return }
+        scheduledApplyTask = Task { @MainActor [weak self] in
+            guard let self, !self.isTornDown, !Task.isCancelled else { return }
+            self.scheduledApplyTask = nil
+            guard let next = self.scheduledConfig else { return }
+            self.scheduledConfig = nil
+            self.apply(next)
         }
     }
 
     func apply(_ config: ChatTranscriptCollectionView) {
         guard !isTornDown else { return }
-        if config.jumpToBottomNonce != lastJumpNonce {
-            lastJumpNonce = config.jumpToBottomNonce
-            cancelQueuedSendIntent()
-            pendingJump = PendingJump(
-                nonce: config.jumpToBottomNonce, scopeKey: config.scopeKey,
-                interactionGeneration: scrollState.userInteractionGeneration
-            )
-        }
-        recordIncomingSendIntent(config.pendingLocalSendIntent, scopeKey: config.scopeKey)
+        scheduledApplyTask?.cancel()
+        scheduledApplyTask = nil
+        scheduledConfig = nil
+        registerScrollIntents(from: config)
         guard isViewLoaded, dataSource != nil, !isApplyingSnapshot else {
             pendingConfig = config
             return
@@ -156,7 +169,10 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         let hasOlderPage = config.chat.olderPage != nil
         let isLoading = config.chat.loading
         let historyError = config.chat.historyError
-        let emptyStateChanged = itemIDs.isEmpty && (lastIsLoading != isLoading || lastHistoryError != historyError)
+        let showsEmptyLoading = isLoading && (!config.chat.hasCompletedInitialLoad || historyError != nil)
+        let emptyStateChanged =
+            itemIDs.isEmpty
+            && (lastShowsEmptyLoading != showsEmptyLoading || lastHistoryError != historyError)
         let loadEarlierChanged = hasOlderPage && lastHasOlderPage && lastIsLoading != isLoading
         let structureChanged =
             !hasAppliedInitialSnapshot || scopeChanged
@@ -169,6 +185,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         lastItemIDs = itemIDs
         lastHasOlderPage = hasOlderPage
         lastIsLoading = isLoading
+        lastShowsEmptyLoading = showsEmptyLoading
         lastHistoryError = historyError
 
         if needsSnapshot {
@@ -193,12 +210,13 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
 
     func onSnapshotApplied() {
         guard !isTornDown else { return }
-        if pendingConfig == nil || pendingConfig?.scopeKey == lastScopeKey {
+        let nextConfig = nextPendingConfig
+        if nextConfig == nil || nextConfig?.scopeKey == lastScopeKey {
             reapplyPrependAnchorIfNeeded()
         }
-        if let pending = pendingConfig {
+        if let next = nextConfig {
             pendingConfig = nil
-            apply(pending)
+            apply(next)
             return
         }
         finishApplyAfterSnapshot()
@@ -206,27 +224,17 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
 
     func teardown() {
         isTornDown = true
-        refreshTask?.cancel()
-        recoveryTask?.cancel()
-        sendDispatchTask?.cancel()
-        refreshTask = nil
-        recoveryTask = nil
-        sendDispatchTask = nil
-        pendingConfig = nil
-        pendingJump = nil
-        queuedSendIntent = nil
+        for task in [refreshTask, recoveryTask, sendDispatchTask, scheduledApplyTask] { task?.cancel() }
+        (refreshTask, recoveryTask, sendDispatchTask, scheduledApplyTask) = (nil, nil, nil, nil)
+        (pendingConfig, scheduledConfig, pendingJump, queuedSendIntent) = (nil, nil, nil, nil)
         spacerAnchor = nil
         cancelActiveEntranceAnimation()
         prependAnchor = nil
         activeCorrectionPasses = 0
         scrollState.cancelOperation()
         collectionView?.onLayoutSubviews = nil
-        loadImage = nil
-        onOpenImage = nil
-        onLoadEarlier = nil
-        onRefresh = nil
-        onConsumeLocalSendIntent = nil
-        onReturnButtonVisibilityChange = nil
+        (loadImage, onOpenImage, onLoadEarlier, onRefresh) = (nil, nil, nil, nil)
+        (onConsumeLocalSendIntent, onReturnButtonVisibilityChange) = (nil, nil)
     }
 
     private func finishApplyAfterSnapshot() {
@@ -237,9 +245,10 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         attemptInitialOpenIfReady()
         if let jump = pendingJump {
             pendingJump = nil
-            if jump.scopeKey == lastScopeKey, jump.interactionGeneration == scrollState.userInteractionGeneration {
-                performJumpToBottom()
-            }
+            let canJump =
+                jump.scopeKey == lastScopeKey && !scrollState.isUserDragging
+                && jump.interactionGeneration == scrollState.userInteractionGeneration
+            if canJump { performJumpToBottom() }
         }
         clearSettledSpacerIfSafe()
         updateReturnButtonVisibility()
@@ -273,7 +282,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     }
 
     private func handleCollectionLayout() {
-        guard !isTornDown, !isApplyingSnapshot, pendingConfig == nil else { return }
+        guard !isTornDown, !isApplyingSnapshot, nextPendingConfig == nil else { return }
         reapplyPrependAnchorIfNeeded()
         if queuedSendIntent != nil { scheduleQueuedSendProcessing() }
         reapplyActiveOperationIfNeeded()
@@ -292,7 +301,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
 
     private func attemptInitialOpenIfReady() {
         guard hasCompletedInitialLoad, hasMeasuredComposerInset, !isApplyingSnapshot,
-            pendingConfig == nil, !lastItemIDs.isEmpty, let listView = collectionView
+            nextPendingConfig == nil, !lastItemIDs.isEmpty, let listView = collectionView
         else { return }
         let viewport = currentViewport(listView)
         guard viewport.isLaidOut, let generation = scrollState.beginInitialOpen() else { return }
