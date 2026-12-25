@@ -97,18 +97,13 @@ extension ChatTranscriptViewController {
         var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
         listConfig.showsSeparators = false
         listConfig.backgroundColor = .clear
-        return UICollectionViewCompositionalLayout { [weak self] _, environment in
+        return UICollectionViewCompositionalLayout { [weak self] sectionIndex, environment in
+            if self?.dataSource?.sectionIdentifier(for: sectionIndex) == .spacer {
+                return Self.makeSpacerSection(estimatedHeight: self?.footerSpacerHeight ?? 1)
+            }
             let section = NSCollectionLayoutSection.list(using: listConfig, layoutEnvironment: environment)
             section.interGroupSpacing = 18
             section.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)
-            let footerHeight = max(0.001, self?.footerSpacerHeight ?? 0)
-            let footerSize = NSCollectionLayoutSize(
-                widthDimension: .fractionalWidth(1.0), heightDimension: .absolute(footerHeight)
-            )
-            let footer = NSCollectionLayoutBoundarySupplementaryItem(
-                layoutSize: footerSize, elementKind: UICollectionView.elementKindSectionFooter, alignment: .bottom
-            )
-            section.boundarySupplementaryItems = [footer]
             return section
         }
     }
@@ -117,12 +112,7 @@ extension ChatTranscriptViewController {
         let rowReg = makeRowRegistration()
         let headerReg = makeHeaderRegistration()
         let emptyReg = makeEmptyRegistration()
-        let footerReg = UICollectionView.SupplementaryRegistration<UICollectionReusableView>(
-            elementKind: UICollectionView.elementKindSectionFooter
-        ) { view, _, _ in
-            view.backgroundColor = .clear
-            view.isUserInteractionEnabled = false
-        }
+        let spacerReg = makeSpacerRegistration()
         let source = UICollectionViewDiffableDataSource<Section, CellID>(
             collectionView: listView
         ) { [weak self] target, indexPath, cellID in
@@ -135,10 +125,11 @@ extension ChatTranscriptViewController {
                 return target.dequeueConfiguredReusableCell(using: emptyReg, for: indexPath, item: ())
             case .row(_, let rowID):
                 return target.dequeueConfiguredReusableCell(using: rowReg, for: indexPath, item: rowID)
+            case .spacer:
+                return target.dequeueConfiguredReusableCell(
+                    using: spacerReg, for: indexPath, item: self?.footerSpacerHeight ?? 0
+                )
             }
-        }
-        source.supplementaryViewProvider = { target, _, indexPath in
-            target.dequeueConfiguredReusableSupplementary(using: footerReg, for: indexPath)
         }
         dataSource = source
     }
@@ -190,6 +181,10 @@ extension ChatTranscriptViewController {
         reconfigureLoadEarlier: Bool, reconfigureEmptyState: Bool
     ) {
         guard let dataSource else { return }
+        if itemIDs.isEmpty {
+            footerSpacerHeight = 0
+            spacerAnchor = nil
+        }
         var snapshot = NSDiffableDataSourceSnapshot<Section, CellID>()
         snapshot.appendSections([.main])
         if hasOlderPage { snapshot.appendItems([.loadEarlier(scope: scopeKey)], toSection: .main) }
@@ -199,6 +194,15 @@ extension ChatTranscriptViewController {
             snapshot.appendItems(itemIDs.map { .row(scope: scopeKey, id: $0) }, toSection: .main)
         }
         let existing = Set(dataSource.snapshot().itemIdentifiers)
+        if footerSpacerHeight > 0, !itemIDs.isEmpty {
+            let spacerID = CellID.spacer(scope: scopeKey)
+            snapshot.appendSections([.spacer])
+            snapshot.appendItems([spacerID], toSection: .spacer)
+            if existing.contains(spacerID) {
+                updateMaterializedSpacerCell(scopeKey: scopeKey, height: footerSpacerHeight)
+                snapshot.reconfigureItems([spacerID])
+            }
+        }
         if reconfigureLoadEarlier, hasOlderPage, existing.contains(.loadEarlier(scope: scopeKey)) {
             snapshot.reconfigureItems([.loadEarlier(scope: scopeKey)])
         }
@@ -208,12 +212,14 @@ extension ChatTranscriptViewController {
         isApplyingSnapshot = true
         UIView.performWithoutAnimation {
             dataSource.apply(snapshot, animatingDifferences: false) { [weak self] in
-                guard let self, !self.isTornDown else { return }
-                self.isApplyingSnapshot = false
-                if self.pendingConfig == nil {
-                    self.collectionView?.layoutIfNeeded()
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isTornDown else { return }
+                    self.isApplyingSnapshot = false
+                    if self.pendingConfig == nil || self.pendingConfig?.scopeKey == self.lastScopeKey {
+                        self.collectionView?.layoutIfNeeded()
+                    }
+                    self.onSnapshotApplied()
                 }
-                self.onSnapshotApplied()
             }
         }
     }
@@ -286,7 +292,6 @@ extension ChatTranscriptViewController {
         let clamped = min(viewport.maximumOffsetY, max(viewport.minimumOffsetY, attrs.frame.minY - anchor.relativeMinY))
         if abs(listView.contentOffset.y - clamped) > 0.5 {
             listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: clamped), animated: false)
-            recordPreservedReadingOffset(in: listView)
         }
     }
 
@@ -301,14 +306,15 @@ extension ChatTranscriptViewController {
 
     func ensureLastRowAligned(in listView: UICollectionView) {
         let viewport = currentViewport(listView)
+        let isLongChat = viewport.targetOffsetForRealBottom > viewport.minimumOffsetY + 0.5
         let needsAlign =
-            !isLastRowMaterialized(in: listView)
-            || abs(listView.contentOffset.y - viewport.targetOffsetForRealBottom) > 1
+            abs(listView.contentOffset.y - viewport.targetOffsetForRealBottom) > 1
+            || (isLongChat && !isLastRowMaterialized(in: listView))
         guard needsAlign else { return }
         listView.setContentOffset(
             CGPoint(x: listView.contentOffset.x, y: viewport.targetOffsetForRealBottom), animated: false
         )
-        guard !isLastRowMaterialized(in: listView),
+        guard isLongChat, !isLastRowMaterialized(in: listView),
             let lastID = lastItemIDs.last,
             let lastPath = dataSource?.indexPath(for: .row(scope: lastScopeKey, id: lastID))
         else { return }
@@ -329,20 +335,24 @@ extension ChatTranscriptViewController {
     }
 
     func currentViewport(_ listView: UICollectionView) -> TranscriptViewport {
-        TranscriptViewport(
+        let laidOutSpacerHeight =
+            dataSource?.indexPath(for: .spacer(scope: lastScopeKey))
+            .flatMap { listView.layoutAttributesForItem(at: $0)?.frame.height } ?? 0
+        return TranscriptViewport(
             offsetY: listView.contentOffset.y,
             boundsHeight: listView.bounds.height,
             topInset: listView.adjustedContentInset.top,
             bottomInset: listView.adjustedContentInset.bottom,
             contentHeight: listView.contentSize.height,
-            footerSpacerHeight: footerSpacerHeight
+            footerSpacerHeight: laidOutSpacerHeight
         )
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         prependAnchor = nil
         pendingJump = nil
-        heldSendAnchor = nil
+        sendDispatchTask?.cancel()
+        sendDispatchTask = nil
         cancelQueuedSendIntent()
         cancelActiveEntranceAnimation()
         activeCorrectionPasses = 0
@@ -353,11 +363,6 @@ extension ChatTranscriptViewController {
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
         if !decelerate {
-            if scrollState.operation == .idle, let listView = collectionView {
-                recordPreservedReadingOffset(in: listView)
-                handleScrollProgress(in: listView)
-                collapseBlankSpacerViewportIfNeeded(in: listView)
-            }
             scrollState.endManualScroll()
             processQueuedSendIntentIfReady()
         }
@@ -365,11 +370,6 @@ extension ChatTranscriptViewController {
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        if scrollState.operation == .idle, let listView = collectionView {
-            recordPreservedReadingOffset(in: listView)
-            handleScrollProgress(in: listView)
-            collapseBlankSpacerViewportIfNeeded(in: listView)
-        }
         scrollState.endManualScroll()
         processQueuedSendIntentIfReady()
         updateReturnButtonVisibility()
@@ -390,7 +390,6 @@ extension ChatTranscriptViewController {
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        if let listView = collectionView { handleScrollProgress(in: listView) }
         updateReturnButtonVisibility()
     }
 }

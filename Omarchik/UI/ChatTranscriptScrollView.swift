@@ -23,27 +23,28 @@ struct ChatTranscriptScrollView: View {
     }
 
     var body: some View {
-        ChatTranscriptCollectionView(
-            scopeKey: scopeKey,
-            chat: chat,
-            isConnected: isConnected,
-            hasMeasuredComposerInset: hasMeasuredComposerInset,
-            composerInset: composerInset,
-            jumpToBottomNonce: jumpToBottomNonce,
-            pendingLocalSendIntent: pendingLocalSendIntent,
-            reduceMotion: reduceMotion,
-            uiState: uiState,
-            loadImage: loadImage,
-            onOpenImage: onOpenImage,
-            onLoadEarlier: onLoadEarlier,
-            onRefresh: refresh,
-            onConsumeLocalSendIntent: onConsumeLocalSendIntent,
-            onReturnButtonVisibilityChange: { visible in
-                if showReturnButton != visible { showReturnButton = visible }
-            }
-        )
-        .ignoresSafeArea(.container, edges: .vertical)
-        .overlay(alignment: .bottom) {
+        ZStack(alignment: .bottom) {
+            ChatTranscriptCollectionView(
+                scopeKey: scopeKey,
+                chat: chat,
+                isConnected: isConnected,
+                hasMeasuredComposerInset: hasMeasuredComposerInset,
+                composerInset: composerInset,
+                jumpToBottomNonce: jumpToBottomNonce,
+                pendingLocalSendIntent: pendingLocalSendIntent,
+                reduceMotion: reduceMotion,
+                uiState: uiState,
+                loadImage: loadImage,
+                onOpenImage: onOpenImage,
+                onLoadEarlier: onLoadEarlier,
+                onRefresh: refresh,
+                onConsumeLocalSendIntent: onConsumeLocalSendIntent,
+                onReturnButtonVisibilityChange: { visible in
+                    if showReturnButton != visible { showReturnButton = visible }
+                }
+            )
+            .ignoresSafeArea(.container, edges: .vertical)
+
             if showReturnButton, hasMessages {
                 Button {
                     jumpToBottomNonce += 1
@@ -60,7 +61,7 @@ struct ChatTranscriptScrollView: View {
                 .accessibilityLabel("Scroll to bottom")
                 .buttonStyle(.plain)
                 .glassEffect(.regular.interactive(), in: .capsule)
-                .padding(.bottom, composerInset + 12)
+                .padding(.bottom, 12)
                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.92)))
             }
         }

@@ -36,7 +36,7 @@ struct ChatMarkdownView: View {
         let submission = SubmissionKey(
             presentationID: ObjectIdentifier(activePresentation), source: source, context: streamContext
         )
-        Group {
+        VStack(alignment: .leading, spacing: 0) {
             if let elements {
                 ChatMarkdownElements(
                     elements: elements, uiState: uiState, presentation: activePresentation, isLive: isLive,
@@ -111,6 +111,7 @@ private struct ChatMarkdownElements: View {
                 )
             }
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -149,13 +150,15 @@ private struct ChatMarkdownElementView: View {
                 RoundedRectangle(cornerRadius: 1.5).fill(.separator).frame(width: 3)
             }
         case .list(let items):
-            ForEach(items) { item in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    listMarker(item).foregroundStyle(.secondary)
-                    ChatMarkdownElements(
-                        elements: item.blocks, uiState: uiState, presentation: presentation,
-                        isLive: isLive, resetToken: resetToken
-                    )
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(items) { item in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        listMarker(item).foregroundStyle(.secondary)
+                        ChatMarkdownElements(
+                            elements: item.blocks, uiState: uiState, presentation: presentation,
+                            isLive: isLive, resetToken: resetToken
+                        )
+                    }
                 }
             }
         case .rule:

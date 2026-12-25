@@ -346,4 +346,42 @@ struct ChatMarkdownTests {
         state.reset()
         #expect(state.markdownPresentation(for: keys[59]) !== active)
     }
+
+    @MainActor
+    @Test(.timeLimit(.minutes(1))) func assistantStreamContextKeepsStableTurnIDAcrossStreamFinish() async throws {
+        let liveTurn = AssistantTurn(
+            id: "local:d1:assistant", runId: "r1", workSteps: [], finalMessage: nil,
+            liveState: LiveTurnState(
+                runId: "r1", logicalID: "d1", phase: "streaming", text: "Hello **world**",
+                activityBlocks: [], endState: nil, replaceRevision: 0
+            ),
+            summaryLabel: nil
+        )
+        let settledTurn = AssistantTurn(
+            id: "local:d1:assistant", runId: "r1", workSteps: [],
+            finalMessage: ChatMessage(
+                role: "assistant", id: "a1", content: [.text("Hello **world**")], runId: "r1", stopReason: "stop"
+            ),
+            liveState: nil, summaryLabel: "Worked for 1s"
+        )
+        let liveContext = AssistantTurnPresentation.streamContext(for: liveTurn)
+        let settledContext = AssistantTurnPresentation.streamContext(for: settledTurn)
+        #expect(liveContext.turnID == "local:d1:assistant")
+        #expect(settledContext.turnID == "local:d1:assistant")
+        #expect(liveContext.isLive && !settledContext.isLive)
+
+        let presentation = ChatMarkdownPresentation()
+        defer { presentation.cancel() }
+        let source = ChatMarkdownSource(text: "Hello **world**")
+        presentation.submit(source, context: liveContext)
+        try await waitUntil { !presentation.elements.isEmpty }
+        let liveElements = presentation.elements
+
+        presentation.submit(source, context: settledContext)
+        #expect(presentation.resetToken == 0)
+        #expect(presentation.elements == liveElements)
+        try await waitUntil { presentation.displayedIsSettled }
+        #expect(presentation.resetToken == 0)
+        #expect(!presentation.elements.isEmpty)
+    }
 }

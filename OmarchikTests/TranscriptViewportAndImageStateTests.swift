@@ -1,25 +1,45 @@
 import Foundation
+import SwiftUI
 import Testing
+import UIKit
 
 @testable import Omarchik
 
+@Suite(.serialized)
 struct TranscriptViewportAndImageStateTests {
-    @Test func viewportPastLastRowCatchesTwelvePointBottomPaddingGap() {
-        // Section bottom padding is 12 pt: realContentEndY = 1000, last row ends at 988.
-        let inPadding = TranscriptViewport(
-            offsetY: 995, boundsHeight: 600, topInset: 0, bottomInset: 0,
-            contentHeight: 1_595, footerSpacerHeight: 595
+    @Test func settledSpacerClearRequiresRealContentPastAnchorAndZeroOffsetShift() {
+        // Short reply (realContentEndY = 300 < anchorBottomY = 780) keeps spacer intact.
+        let shortReply = TranscriptViewport(
+            offsetY: 0, boundsHeight: 874, topInset: 116, bottomInset: 94,
+            contentHeight: 780, footerSpacerHeight: 480
         )
-        #expect(inPadding.realContentEndY == 1_000)
-        #expect(inPadding.distanceFromRealBottom == 0)
-        #expect(inPadding.isPastLastRow(lastRowMaxY: 988, hasVisibleRealRow: false))
-        #expect(inPadding.isPastLastRow(lastRowMaxY: 988, hasVisibleRealRow: true))
+        #expect(shortReply.realContentEndY == 300)
+        #expect(shortReply.distanceFromRealBottom == 0)
+        #expect(!TranscriptFooterGeometry.shouldClearSpacerOnSettle(anchorBottomY: 780, viewport: shortReply))
 
-        let showingRow = TranscriptViewport(
-            offsetY: 980, boundsHeight: 600, topInset: 0, bottomInset: 0,
-            contentHeight: 1_595, footerSpacerHeight: 595
+        // Long reply where user scrolled down into the spacer (unobscuredBottomY = 1_100 > realContentEndY = 1_000)
+        // must NOT clear, avoiding an upward offset clamp.
+        let scrolledIntoSpacer = TranscriptViewport(
+            offsetY: 320, boundsHeight: 874, topInset: 116, bottomInset: 94,
+            contentHeight: 1_480, footerSpacerHeight: 480
         )
-        #expect(!showingRow.isPastLastRow(lastRowMaxY: 988, hasVisibleRealRow: true))
+        #expect(scrolledIntoSpacer.realContentEndY == 1_000)
+        #expect(scrolledIntoSpacer.unobscuredBottomY == 1_100)
+        #expect(!TranscriptFooterGeometry.shouldClearSpacerOnSettle(anchorBottomY: 780, viewport: scrolledIntoSpacer))
+
+        // Long reply parked at anchor (realContentEndY = 1_000 >= 780, unobscuredBottomY = 780 <= 1_000) clears safely.
+        let safeToClear = TranscriptViewport(
+            offsetY: 0, boundsHeight: 874, topInset: 116, bottomInset: 94,
+            contentHeight: 1_480, footerSpacerHeight: 480
+        )
+        #expect(TranscriptFooterGeometry.shouldClearSpacerOnSettle(anchorBottomY: 780, viewport: safeToClear))
+        #expect(!TranscriptFooterGeometry.shouldClearSpacerOnSettle(anchorBottomY: nil, viewport: safeToClear))
+
+        let noSpacer = TranscriptViewport(
+            offsetY: 0, boundsHeight: 874, topInset: 116, bottomInset: 94,
+            contentHeight: 1_000, footerSpacerHeight: 0
+        )
+        #expect(!TranscriptFooterGeometry.shouldClearSpacerOnSettle(anchorBottomY: 780, viewport: noSpacer))
     }
 
     @MainActor
@@ -54,6 +74,232 @@ struct TranscriptViewportAndImageStateTests {
                 })
         } else {
             Issue.record("Expected echoed user row")
+        }
+    }
+
+    @MainActor
+    @Test func spacerSnapshotPendingConfigLaysOutCompletionAndDropsStaleScope() async throws {
+        let state = ChatTranscriptUIState()
+        let (controller, window) = makeController(state: state)
+        defer { tearDown(controller, window: window) }
+        let listView = try #require(controller.collectionView)
+
+        var chat = Chat()
+        chat.hasCompletedInitialLoad = true
+        chat.messages = [
+            ChatMessage(role: "user", id: "u1", content: [.text("Turn one")]),
+            ChatMessage(role: "assistant", id: "a1", content: [.text("Reply one")], runId: "r1", stopReason: "stop")
+        ]
+        let turn2 = LocalUserTurn(draftID: "d2", text: "Turn two", imagePreviews: [])
+        chat.upsertLocalTurn(turn2)
+        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat))
+        try await awaitSettled(controller)
+
+        // 1) beginLocalSendAnchor with same-scope pendingConfig keeps spacer layout and anchor bottom accurate.
+        let intent2 = LocalSendIntent(
+            sessionKey: "s1", attemptID: turn2.attemptID, draftID: turn2.draftID,
+            userPresentationID: turn2.presentationID
+        )
+        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat, intent: intent2))
+        #expect(controller.isApplyingSnapshot)
+        var sendingChat = chat
+        sendingChat.sending = true
+        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: sendingChat, intent: intent2))
+        #expect(controller.pendingConfig?.scopeKey == "c1::s1")
+        try await awaitSettled(controller)
+        #expect(controller.footerSpacerHeight > 0 && controller.spacerAnchor != nil)
+
+        // 2) performJumpToBottom with same-scope pendingConfig lays out deleted spacer before computing offset.
+        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: sendingChat, jumpNonce: 1))
+        #expect(controller.isApplyingSnapshot)
+        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat, jumpNonce: 1))
+        #expect(controller.pendingConfig?.scopeKey == "c1::s1")
+        try await awaitSettled(controller)
+        let afterJump = controller.currentViewport(listView)
+        #expect(controller.footerSpacerHeight == 0)
+        #expect(abs(listView.contentOffset.y - afterJump.targetOffsetForRealBottom) <= 1.0)
+
+        // 3) Scope switch during applySpacerSnapshot drops stale completion and switches scope cleanly.
+        var staleCompletionRan = false
+        controller.applySpacerSnapshot(height: 240) { staleCompletionRan = true }
+        #expect(controller.isApplyingSnapshot)
+        var otherChat = Chat()
+        otherChat.hasCompletedInitialLoad = true
+        otherChat.messages = [ChatMessage(role: "user", id: "o1", content: [.text("Other session")])]
+        controller.apply(makeConfig(scope: "c1::s2", state: state, chat: otherChat, jumpNonce: 1))
+        #expect(controller.pendingConfig?.scopeKey == "c1::s2")
+        try await awaitSettled(controller)
+        #expect(!staleCompletionRan && controller.lastScopeKey == "c1::s2")
+    }
+
+    @MainActor
+    @Test func cancelledSendDispatchTaskDoesNotClearReplacementOrProcessIntent() async throws {
+        let state = ChatTranscriptUIState()
+        let (controller, window) = makeController(state: state)
+        defer { tearDown(controller, window: window) }
+
+        var chat = Chat()
+        chat.hasCompletedInitialLoad = true
+        chat.messages = [ChatMessage(role: "user", id: "o1", content: [.text("Session")])]
+        controller.apply(makeConfig(scope: "c1::s2", state: state, chat: chat))
+        try await awaitSettled(controller)
+
+        let orphanIntent = LocalSendIntent(
+            sessionKey: "s2", attemptID: UUID(), draftID: "orphan", userPresentationID: "missing-row"
+        )
+        controller.queuedSendIntent = ChatTranscriptViewController.QueuedSendIntent(
+            intent: orphanIntent, scopeKey: "c1::s2",
+            interactionGeneration: controller.scrollState.userInteractionGeneration
+        )
+        controller.scheduleQueuedSendProcessing()
+        let cancelledTask = try #require(controller.sendDispatchTask)
+        cancelledTask.cancel()
+        controller.sendDispatchTask = nil
+        let replacementTask = Task<Void, Never> { _ = try? await Task.sleep(for: .seconds(10)) }
+        controller.sendDispatchTask = replacementTask
+        await cancelledTask.value
+        #expect(controller.sendDispatchTask != nil)
+        #expect(controller.queuedSendIntent?.intent.attemptID == orphanIntent.attemptID)
+        replacementTask.cancel()
+        controller.sendDispatchTask = nil
+        controller.queuedSendIntent = nil
+    }
+
+    @MainActor
+    @Test(.timeLimit(.minutes(1))) func markdownViewMountsLiveDeltaWithoutBranchUnmount() async throws {
+        let uiState = ChatTranscriptUIState()
+        let key = ChatTranscriptUIState.scopedKey(rowID: "row-live", child: "body")
+        let presentation = uiState.markdownPresentation(for: key)
+        let ctx = ChatMarkdownStreamContext(turnID: "turn-1", replaceRevision: 0, isLive: true)
+        let host = UIHostingController(
+            rootView: ChatMarkdownView(text: "Hello **wor", stateKey: key, uiState: uiState, streamContext: ctx)
+        )
+        let window = attachToWindow(host)
+        defer {
+            window?.isHidden = true
+            window?.rootViewController = nil
+            presentation.cancel()
+        }
+
+        // First live delta triggers .onAppear even when elements == nil && isLive == true.
+        try await waitUntil { presentation.displayedSource != nil }
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        // Branch switch (nil -> [ChatMarkdownElement]) must NOT fire unmount (flush timer survives & stays retained).
+        try await waitUntil { presentation.displayedSource == ChatMarkdownSource(text: "Hello **wor") }
+        for idx in 0..<60 {
+            _ = uiState.markdownPresentation(for: "idle-\(idx)")
+        }
+        #expect(uiState.markdownPresentation(for: key) === presentation)
+    }
+
+    @MainActor
+    @Test func rolledBackTurnTwoAfterIdleAlignmentClearsPhantomSpacer() async throws {
+        let state = ChatTranscriptUIState()
+        let (controller, window) = makeController(state: state)
+        defer { tearDown(controller, window: window) }
+        let listView = try #require(controller.collectionView)
+        var chat = makeMultiTurnChat(turns: 1)
+        let turn2 = LocalUserTurn(draftID: "d2", text: "Turn two", imagePreviews: [])
+        chat.upsertLocalTurn(turn2)
+        let intent2 = LocalSendIntent(
+            sessionKey: "s1", attemptID: turn2.attemptID, draftID: "d2", userPresentationID: turn2.presentationID
+        )
+        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat, intent: intent2))
+        try await awaitSettled(controller)
+        #expect(controller.scrollState.operation == .idle)
+        #expect(controller.footerSpacerHeight > 0 && controller.spacerAnchor?.rowID == turn2.presentationID)
+
+        chat.removeLocalTurn(draftID: turn2.draftID)
+        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat))
+        try await awaitSettled(controller)
+        #expect(controller.footerSpacerHeight == 0 && controller.spacerAnchor == nil)
+        #expect(controller.dataSource?.snapshot().sectionIdentifiers == [.main])
+        #expect(abs(listView.contentOffset.y - (-listView.adjustedContentInset.top)) <= 1.0)
+    }
+
+    private func makeMultiTurnChat(turns: Int) -> Chat {
+        var chat = Chat()
+        chat.hasCompletedInitialLoad = true
+        chat.messages = (1...turns).flatMap { idx in
+            [
+                ChatMessage(role: "user", id: "u\(idx)", content: [.text("Prompt \(idx)\n2\n3\n4\n5\n6")]),
+                ChatMessage(
+                    role: "assistant", id: "t\(idx)",
+                    content: [.tool(kind: .call, callID: "c\(idx)", name: "search", detail: "detail \(idx)")],
+                    runId: "r\(idx)", stopReason: "toolUse"
+                ),
+                ChatMessage(
+                    role: "assistant", id: "a\(idx)", content: [.text("Reply \(idx) with body text.")],
+                    runId: "r\(idx)", recordTimestampMs: Double(idx * 2_000), stopReason: "stop"
+                )
+            ]
+        }
+        return chat
+    }
+
+    @MainActor
+    private func makeConfig(
+        scope: String, state: ChatTranscriptUIState, chat: Chat,
+        jumpNonce: Int = 0, intent: LocalSendIntent? = nil
+    ) -> ChatTranscriptCollectionView {
+        ChatTranscriptCollectionView(
+            scopeKey: scope, chat: chat, isConnected: true,
+            hasMeasuredComposerInset: true, composerInset: 60,
+            jumpToBottomNonce: jumpNonce, pendingLocalSendIntent: intent, reduceMotion: true, uiState: state,
+            loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {},
+            onRefresh: {}, onConsumeLocalSendIntent: { _ in }, onReturnButtonVisibilityChange: { _ in }
+        )
+    }
+
+    @MainActor
+    private func makeController(state: ChatTranscriptUIState) -> (ChatTranscriptViewController, UIWindow?) {
+        let controller = ChatTranscriptViewController(uiState: state)
+        let window = attachToWindow(controller)
+        return (controller, window)
+    }
+
+    @MainActor
+    private func attachToWindow(_ controller: UIViewController) -> UIWindow? {
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
+            window.rootViewController = controller
+            window.isHidden = false
+            controller.view.layoutIfNeeded()
+            return window
+        }
+        controller.loadViewIfNeeded()
+        controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
+        controller.view.layoutIfNeeded()
+        return nil
+    }
+
+    @MainActor
+    private func tearDown(_ controller: ChatTranscriptViewController, window: UIWindow?) {
+        controller.teardown()
+        window?.isHidden = true
+        window?.rootViewController = nil
+    }
+
+    @MainActor
+    private func awaitSettled(_ controller: ChatTranscriptViewController) async throws {
+        for _ in 0..<80 {
+            let idle = !controller.isApplyingSnapshot && controller.scrollState.operation == .idle
+            if idle, controller.pendingConfig == nil, controller.sendDispatchTask == nil { return }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        Issue.record("Timed out awaiting settled transcript")
+        throw GatewayError.timedOut
+    }
+
+    @MainActor
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !condition() {
+            if ContinuousClock.now >= deadline { throw GatewayError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
         }
     }
 }
