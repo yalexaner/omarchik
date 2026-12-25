@@ -1,4 +1,10 @@
 import SwiftUI
+import UIKit
+
+private struct SelectableTextItem: Identifiable {
+    let id = UUID()
+    let text: String
+}
 
 struct ChatView: View {
     let session: ChatSession
@@ -6,6 +12,7 @@ struct ChatView: View {
     let diagnostics: any DiagnosticsSink
 
     @State private var presentedImage: PresentedChatImage?
+    @State private var selectableText: SelectableTextItem?
     @State private var uiState = ChatTranscriptUIState()
     @State private var measuredComposerHeight: CGFloat?
 
@@ -29,6 +36,7 @@ struct ChatView: View {
                 try await store.image(source, sessionKey: session.key, messageID: messageID, variant: variant)
             },
             onOpenImage: { presentedImage = $0 },
+            onSelectText: { selectableText = SelectableTextItem(text: $0) },
             onLoadEarlier: { Task { await store.loadOlderMessages(session.key) } },
             refresh: { await store.refreshChat(session.key) },
             onConsumeLocalSendIntent: { store.consumeLocalSendIntent($0) }
@@ -59,5 +67,32 @@ struct ChatView: View {
         .task(id: session.key) { await store.open(session.key) }
         .onDisappear { store.close(session.key) }
         .fullScreenCover(item: $presentedImage) { FullScreenChatImage(image: $0) }
+        .sheet(item: $selectableText) { SelectTextSheet(text: $0.text) }
+    }
+}
+
+private struct SelectTextSheet: View {
+    let text: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .navigationTitle("Select Text")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Copy") { UIPasteboard.general.string = text }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
     }
 }

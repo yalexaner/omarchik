@@ -7,6 +7,7 @@ struct TurnWorkTrailView: View {
     let isConnected: Bool
     let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
+    var onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void = { $0() }
     var uiState: ChatTranscriptUIState?
 
     private var visibleLiveActivity: [ChatBlock] {
@@ -22,7 +23,8 @@ struct TurnWorkTrailView: View {
                 ForEach(steps) { step in
                     TurnStepRow(
                         rowID: rowID, step: step, isConnected: isConnected,
-                        loadImage: loadImage, onOpenImage: onOpenImage, uiState: uiState
+                        loadImage: loadImage, onOpenImage: onOpenImage,
+                        onAnimatedRowResize: onAnimatedRowResize, uiState: uiState
                     )
                 }
                 ForEach(Array(visibleLiveActivity.enumerated()), id: \.offset) { offset, block in
@@ -39,7 +41,10 @@ struct TurnWorkTrailView: View {
                         let key = ChatTurnWorkKeys.toolKey(
                             rowID: rowID, kind: kind, callID: callID, name: name, fallback: "live-\(offset)"
                         )
-                        ExpandableToolRow(kind: kind, name: name, detail: detail, stateKey: key, uiState: uiState)
+                        ExpandableToolRow(
+                            kind: kind, name: name, detail: detail, stateKey: key,
+                            uiState: uiState, onAnimatedRowResize: onAnimatedRowResize
+                        )
                     default:
                         EmptyView()
                     }
@@ -58,6 +63,7 @@ private struct TurnStepRow: View {
     let isConnected: Bool
     let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
+    let onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void
     let uiState: ChatTranscriptUIState?
 
     var body: some View {
@@ -76,7 +82,10 @@ private struct TurnStepRow: View {
             let key = ChatTurnWorkKeys.toolKey(
                 rowID: rowID, kind: kind, callID: callID, name: name, fallback: "step-\(id)"
             )
-            ExpandableToolRow(kind: kind, name: name, detail: detail, stateKey: key, uiState: uiState)
+            ExpandableToolRow(
+                kind: kind, name: name, detail: detail, stateKey: key,
+                uiState: uiState, onAnimatedRowResize: onAnimatedRowResize
+            )
         case .images(let id, let messageID, let blocks):
             let key = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "step-img-\(id)")
             ChatImageStripView(
@@ -106,6 +115,7 @@ struct ExpandableToolRow: View {
     let detail: String?
     var stateKey: String?
     var uiState: ChatTranscriptUIState?
+    var onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void = { $0() }
     @State private var localExpanded = false
 
     private var expanded: Bool {
@@ -121,7 +131,7 @@ struct ExpandableToolRow: View {
         VStack(alignment: .leading, spacing: 4) {
             if let detail, !detail.isEmpty {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
+                    onAnimatedRowResize {
                         if let stateKey, let uiState {
                             uiState.toggleToolExpanded(key: stateKey)
                         } else {
