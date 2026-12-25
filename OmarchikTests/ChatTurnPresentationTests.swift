@@ -303,6 +303,54 @@ struct ChatTurnPresentationTests {
         #expect(merged.deliveryMirror == DeliveryMirror(kind: "channel-final"))
     }
 
+    @MainActor
+    @Test func userBubbleAndDisclosureStateTransitionsAndCallbackDefaults() throws {
+        let uiState = ChatTranscriptUIState()
+        let user = ChatMessage(role: "user", id: "u1", content: [.text("Long prompt\nLine 2\nLine 3\nLine 4\nLine 5")])
+        let tool = ChatMessage(
+            role: "assistant", id: "t1", content: [.tool(kind: .call, callID: "c1", name: "web", detail: "query")],
+            runId: "r1", stopReason: "toolUse"
+        )
+        let reply = ChatMessage(role: "assistant", id: "a1", content: [.text("Done")], runId: "r1", stopReason: "stop")
+        var chat = Chat()
+        chat.messages = [user, tool, reply]
+        let ids = uiState.syncTimeline(scopeKey: "s1", chat: chat, isConnected: true)
+        let userID = ids[0]
+        let turnID = ids[1]
+        let toolKey = try #require(
+            ChatTurnWorkKeys.toolKey(
+                rowID: turnID, kind: .call, callID: "c1", name: "web", fallback: "s1"
+            )
+        )
+
+        #expect(!uiState.isUserBubbleExpanded(rowID: userID))
+        uiState.toggleUserBubbleExpanded(rowID: userID)
+        #expect(uiState.isUserBubbleExpanded(rowID: userID))
+        uiState.toggleUserBubbleExpanded(rowID: userID)
+        #expect(!uiState.isUserBubbleExpanded(rowID: userID))
+
+        uiState.toggleCompletedExpanded(turnID: turnID)
+        #expect(uiState.isCompletedExpanded(turnID: turnID))
+        uiState.toggleToolExpanded(key: toolKey)
+        #expect(uiState.isToolExpanded(key: toolKey))
+
+        // Verify views accept default onAnimatedRowResize and custom callbacks cleanly.
+        var selectedText: String?
+        let userView = UserMessageView(
+            message: user, onSelectText: { selectedText = $0 }, rowID: userID, uiState: uiState
+        )
+        userView.onSelectText?("Long prompt")
+        #expect(selectedText == "Long prompt")
+        var resized = false
+        userView.onAnimatedRowResize { resized = true }
+        #expect(resized)
+
+        let standaloneView = StandaloneMessageView(message: tool, rowID: "st1", uiState: uiState)
+        var standaloneResized = false
+        standaloneView.onAnimatedRowResize { standaloneResized = true }
+        #expect(standaloneResized)
+    }
+
     @Test func resolveFinalIgnoresOperationalNoticeOverlay() {
         let notice = ChatMessage(
             role: "assistant", id: "n1", content: [.text("Model switched.")],

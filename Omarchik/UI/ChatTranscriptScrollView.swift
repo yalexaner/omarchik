@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct ChatTranscriptScrollView: View {
     let scopeKey: String
@@ -10,6 +11,7 @@ struct ChatTranscriptScrollView: View {
     let uiState: ChatTranscriptUIState
     let loadImage: ChatImageFetch
     let onOpenImage: (PresentedChatImage) -> Void
+    var onSelectText: (String) -> Void = { _ in }
     let onLoadEarlier: () -> Void
     let refresh: @Sendable () async -> Void
     let onConsumeLocalSendIntent: (UUID) -> Void
@@ -36,6 +38,7 @@ struct ChatTranscriptScrollView: View {
                 uiState: uiState,
                 loadImage: loadImage,
                 onOpenImage: onOpenImage,
+                onSelectText: onSelectText,
                 onLoadEarlier: onLoadEarlier,
                 onRefresh: refresh,
                 onConsumeLocalSendIntent: onConsumeLocalSendIntent,
@@ -68,6 +71,28 @@ struct ChatTranscriptScrollView: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showReturnButton)
     }
 }
+@MainActor
+struct TranscriptEmptyStateView: View {
+    let isLoading: Bool
+    let historyError: String?
+    let onRetry: () -> Void
+
+    var body: some View {
+        if isLoading {
+            ProgressView().frame(maxWidth: .infinity).padding(.vertical, 32)
+        } else if let historyError {
+            ContentUnavailableView {
+                Label("Couldn’t load the conversation", systemImage: "exclamationmark.bubble")
+            } description: {
+                Text(historyError)
+            } actions: {
+                Button("Try Again", action: onRetry)
+            }
+        } else {
+            ContentUnavailableView("Start the conversation", systemImage: "text.bubble")
+        }
+    }
+}
 
 extension ChatTranscriptViewController {
     func registerScrollIntents(from config: ChatTranscriptCollectionView) {
@@ -81,5 +106,46 @@ extension ChatTranscriptViewController {
             )
         }
         recordIncomingSendIntent(config.pendingLocalSendIntent, scopeKey: config.scopeKey)
+    }
+
+    func animateRowResize(rowID: CellID, mutation: @escaping @MainActor () -> Void) {
+        guard !isTornDown, !isApplyingSnapshot, let listView = collectionView, listView.window != nil else {
+            mutation()
+            return
+        }
+        if reduceMotion {
+            mutation()
+        } else {
+            withAnimation(.snappy(duration: 0.24)) {
+                mutation()
+            }
+        }
+        guard let indexPath = dataSource?.indexPath(for: rowID) else { return }
+        if let cell = listView.cellForItem(at: indexPath) {
+            cell.contentView.setNeedsLayout()
+            cell.contentView.layoutIfNeeded()
+            cell.invalidateIntrinsicContentSize()
+        }
+        if reduceMotion {
+            UIView.performWithoutAnimation {
+                listView.performBatchUpdates(nil)
+            }
+            updateReturnButtonVisibility()
+        } else {
+            UIView.animate(
+                withDuration: 0.24,
+                delay: 0,
+                usingSpringWithDamping: 0.92,
+                initialSpringVelocity: 0,
+                options: [.beginFromCurrentState, .allowUserInteraction]
+            ) {
+                listView.performBatchUpdates(nil)
+            } completion: { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isTornDown else { return }
+                    self.updateReturnButtonVisibility()
+                }
+            }
+        }
     }
 }

@@ -17,10 +17,15 @@ struct TranscriptHostedRow: View {
     let uiState: ChatTranscriptUIState
     let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
+    let onSelectText: ((String) -> Void)?
+    let onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void
 
     var body: some View {
         if let box = uiState.box(for: rowID) {
-            TranscriptObservedRow(box: box, uiState: uiState, loadImage: loadImage, onOpenImage: onOpenImage)
+            TranscriptObservedRow(
+                box: box, uiState: uiState, loadImage: loadImage, onOpenImage: onOpenImage,
+                onSelectText: onSelectText, onAnimatedRowResize: onAnimatedRowResize
+            )
         }
     }
 }
@@ -31,6 +36,8 @@ private struct TranscriptObservedRow: View {
     let uiState: ChatTranscriptUIState
     let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
+    let onSelectText: ((String) -> Void)?
+    let onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void
 
     var body: some View {
         switch box.item {
@@ -38,43 +45,22 @@ private struct TranscriptObservedRow: View {
             UserMessageView(
                 message: message, isConnected: box.isConnected,
                 loadImage: loadImage, onOpenImage: onOpenImage,
+                onSelectText: onSelectText, onAnimatedRowResize: onAnimatedRowResize,
                 rowID: id, uiState: uiState
             )
+            .id(id)
         case .assistantTurn(let turn):
             AssistantTurnView(
                 turn: turn, isConnected: box.isConnected,
                 loadImage: loadImage, onOpenImage: onOpenImage,
-                uiState: uiState
+                onAnimatedRowResize: onAnimatedRowResize, uiState: uiState
             )
         case .standalone(let id, let message):
             StandaloneMessageView(
                 message: message, isConnected: box.isConnected,
                 loadImage: loadImage, onOpenImage: onOpenImage,
-                rowID: id, uiState: uiState
+                onAnimatedRowResize: onAnimatedRowResize, rowID: id, uiState: uiState
             )
-        }
-    }
-}
-
-@MainActor
-struct TranscriptEmptyStateView: View {
-    let isLoading: Bool
-    let historyError: String?
-    let onRetry: () -> Void
-
-    var body: some View {
-        if isLoading {
-            ProgressView().frame(maxWidth: .infinity).padding(.vertical, 32)
-        } else if let historyError {
-            ContentUnavailableView {
-                Label("Couldn’t load the conversation", systemImage: "exclamationmark.bubble")
-            } description: {
-                Text(historyError)
-            } actions: {
-                Button("Try Again", action: onRetry)
-            }
-        } else {
-            ContentUnavailableView("Start the conversation", systemImage: "text.bubble")
         }
     }
 }
@@ -123,8 +109,8 @@ extension ChatTranscriptViewController {
                 )
             case .emptyState:
                 return target.dequeueConfiguredReusableCell(using: emptyReg, for: indexPath, item: ())
-            case .row(_, let rowID):
-                return target.dequeueConfiguredReusableCell(using: rowReg, for: indexPath, item: rowID)
+            case .row:
+                return target.dequeueConfiguredReusableCell(using: rowReg, for: indexPath, item: cellID)
             case .spacer:
                 return target.dequeueConfiguredReusableCell(
                     using: spacerReg, for: indexPath, item: self?.footerSpacerHeight ?? 0
@@ -134,14 +120,22 @@ extension ChatTranscriptViewController {
         dataSource = source
     }
 
-    private func makeRowRegistration() -> UICollectionView.CellRegistration<UICollectionViewCell, String> {
-        UICollectionView.CellRegistration { [weak self] cell, _, rowID in
-            guard let self else { return }
+    private func makeRowRegistration() -> UICollectionView.CellRegistration<UICollectionViewCell, CellID> {
+        UICollectionView.CellRegistration { [weak self] cell, _, cellID in
+            guard let self, case .row(_, let rowID) = cellID else { return }
             cell.backgroundConfiguration = .clear()
             cell.contentConfiguration = UIHostingConfiguration {
                 TranscriptHostedRow(
                     rowID: rowID, uiState: self.uiState,
-                    loadImage: self.loadImage, onOpenImage: self.onOpenImage
+                    loadImage: self.loadImage, onOpenImage: self.onOpenImage,
+                    onSelectText: { [weak self] text in self?.onSelectText?(text) },
+                    onAnimatedRowResize: { [weak self] mutation in
+                        guard let self else {
+                            mutation()
+                            return
+                        }
+                        self.animateRowResize(rowID: cellID, mutation: mutation)
+                    }
                 )
             }
             .margins(.all, 0)
