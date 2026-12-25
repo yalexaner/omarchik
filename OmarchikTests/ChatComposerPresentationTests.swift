@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Synchronization
 import Testing
 import UIKit
@@ -56,6 +57,59 @@ struct ChatComposerPresentationTests {
                 for: .offline("A very long server error description that must not overflow the toolbar")
             ) == "Offline"
         )
+    }
+
+    @MainActor
+    @Test func pasteableTextViewKeepsEditableAndBlocksMutationsWhenSending() {
+        var draft = "Hello"
+        var pasteStarts = 0
+        let binding = Binding(get: { draft }, set: { draft = $0 })
+        let makeRepresentable: (Bool) -> PasteableTextView = { acceptsEdits in
+            PasteableTextView(
+                text: binding,
+                acceptsEdits: acceptsEdits,
+                maximumImages: 8,
+                onPasteStart: {
+                    pasteStarts += 1
+                    return 0
+                },
+                onImages: { _, _, _, _ in }
+            )
+        }
+
+        let view = ImagePasteTextView()
+        let locked = makeRepresentable(false)
+        let coordinator = locked.makeCoordinator()
+        view.delegate = coordinator
+        locked.applyConfiguration(to: view)
+
+        #expect(view.isEditable == true && view.acceptsEdits == false && view.text == "Hello")
+        #expect(!coordinator.textView(view, shouldChangeTextIn: NSRange(location: 5, length: 0), replacementText: "!"))
+        #expect(!view.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+        #expect(!view.canPerformAction(#selector(UIResponderStandardEditActions.cut(_:)), withSender: nil))
+        #expect(!view.canPerformAction(#selector(UIResponderStandardEditActions.delete(_:)), withSender: nil))
+
+        view.selectedRange = NSRange(location: 0, length: 5)
+        view.cut(nil)
+        view.delete(nil)
+        view.paste(nil)
+        #expect(view.text == "Hello" && draft == "Hello" && pasteStarts == 0)
+
+        // Non-keyboard mutations (undo, Writing Tools) are reverted back to parent.text when !acceptsEdits.
+        view.text = "Mutated"
+        coordinator.textViewDidChange(view)
+        #expect(view.text == "Hello" && draft == "Hello")
+
+        // Re-enabling acceptsEdits restores normal editing and paste availability.
+        let unlocked = makeRepresentable(true)
+        coordinator.parent = unlocked
+        unlocked.applyConfiguration(to: view)
+        #expect(view.isEditable == true && view.acceptsEdits == true)
+        #expect(coordinator.textView(view, shouldChangeTextIn: NSRange(location: 5, length: 0), replacementText: "!"))
+        #expect(view.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
+        view.text = "Hello!"
+        coordinator.textViewDidChange(view)
+        #expect(draft == "Hello!")
     }
 
     @MainActor

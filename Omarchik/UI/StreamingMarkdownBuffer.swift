@@ -5,11 +5,18 @@ enum StreamingMarkdownBuffer {
         let visibleText: String
         let hasWithheldTail: Bool
         let hasOpenToken: Bool
+        let isWithholdingLinkDestination: Bool
 
-        init(visibleText: String, hasWithheldTail: Bool, hasOpenToken: Bool? = nil) {
+        init(
+            visibleText: String,
+            hasWithheldTail: Bool,
+            hasOpenToken: Bool? = nil,
+            isWithholdingLinkDestination: Bool = false
+        ) {
             self.visibleText = visibleText
             self.hasWithheldTail = hasWithheldTail
             self.hasOpenToken = hasOpenToken ?? hasWithheldTail
+            self.isWithholdingLinkDestination = isWithholdingLinkDestination
         }
     }
 
@@ -25,10 +32,10 @@ enum StreamingMarkdownBuffer {
         }
         let joined = paragraphLines.map(String.init).joined(separator: "\n")
         let slice = joined[...]
-        guard let cutIndex = earliestUnclosedInlineIndex(in: slice) else {
+        guard let unclosed = earliestUnclosedInlineIndex(in: slice) else {
             return Output(visibleText: text, hasWithheldTail: false, hasOpenToken: false)
         }
-        let cutOffset = slice.distance(from: slice.startIndex, to: cutIndex)
+        let cutOffset = slice.distance(from: slice.startIndex, to: unclosed.index)
         guard let sourceCut = mapParagraphOffset(cutOffset, in: paragraphLines) else {
             return Output(visibleText: text, hasWithheldTail: false, hasOpenToken: false)
         }
@@ -36,7 +43,10 @@ enum StreamingMarkdownBuffer {
         if candidate.utf8.count < minVisibleUTF8 {
             return Output(visibleText: text, hasWithheldTail: false, hasOpenToken: true)
         }
-        return Output(visibleText: candidate, hasWithheldTail: true, hasOpenToken: true)
+        return Output(
+            visibleText: candidate, hasWithheldTail: true, hasOpenToken: true,
+            isWithholdingLinkDestination: unclosed.isLinkDestination
+        )
     }
 
     private enum FenceLineAction {
@@ -180,19 +190,23 @@ enum StreamingMarkdownBuffer {
         return nonSpace.allSatisfy { $0 == first }
     }
 
-    private static func earliestUnclosedInlineIndex(in line: Substring) -> Substring.Index? {
+    private static func earliestUnclosedInlineIndex(
+        in line: Substring
+    ) -> (index: Substring.Index, isLinkDestination: Bool)? {
         let (codeSpans, unclosedCodeStart) = scanBacktickSpans(in: line)
         var earliest = unclosedCodeStart
         let excluded = unclosedCodeStart.map { codeSpans + [$0..<line.endIndex] } ?? codeSpans
-        if let linkStart = unclosedLinkIndex(in: line, excluding: excluded) {
-            if earliest.map({ linkStart < $0 }) ?? true { earliest = linkStart }
+        let unclosedLink = unclosedLinkIndex(in: line, excluding: excluded)
+        if let linkStart = unclosedLink?.index, earliest.map({ linkStart < $0 }) ?? true {
+            earliest = linkStart
         }
         for token in ["**", "~~", "*"] {
             if let tokenStart = unclosedDelimiterStart(token: token, in: line, excluding: excluded) {
                 if earliest.map({ tokenStart < $0 }) ?? true { earliest = tokenStart }
             }
         }
-        return earliest
+        guard let earliest else { return nil }
+        return (earliest, unclosedLink?.isDestination == true)
     }
 
     private static func scanBacktickSpans(
@@ -239,58 +253,53 @@ enum StreamingMarkdownBuffer {
 
     private static func unclosedLinkIndex(
         in line: Substring, excluding excluded: [Range<Substring.Index>]
-    ) -> Substring.Index? {
-        var candidate: Substring.Index?
+    ) -> (index: Substring.Index, isDestination: Bool)? {
+        var openBrackets: [Substring.Index] = []
         var idx = line.startIndex
         var spanIdx = 0
         while idx < line.endIndex {
-            while spanIdx < excluded.count, excluded[spanIdx].upperBound <= idx { spanIdx += 1 }
-            if spanIdx < excluded.count, excluded[spanIdx].lowerBound <= idx {
-                idx = excluded[spanIdx].upperBound
-                spanIdx += 1
+            if advancePastExcludedOrEscape(in: line, idx: &idx, excluded: excluded, spanIdx: &spanIdx) {
                 continue
             }
-            if line[idx] == "\\" {
-                idx = line.index(after: idx)
-                if idx < line.endIndex { idx = line.index(after: idx) }
-                continue
+            let char = line[idx]
+            if char == "[" {
+                openBrackets.append(idx)
+            } else if char == "]", let openBracket = openBrackets.popLast() {
+                let afterBracket = line.index(after: idx)
+                if afterBracket < line.endIndex, line[afterBracket] == "(" {
+                    let destStart = line.index(after: afterBracket)
+                    if let closeParen = closingParenIndex(in: line, from: destStart) {
+                        idx = line.index(after: closeParen)
+                        continue
+                    }
+                    let isDestination = !line[destStart...].contains(where: \.isWhitespace)
+                    return (openBrackets.first ?? openBracket, isDestination)
+                }
             }
-            if line[idx] == "[" { candidate = idx }
             idx = line.index(after: idx)
         }
-        guard let openBracket = candidate else { return nil }
-        guard let closeBracket = findClosingBracket(in: line, from: line.index(after: openBracket), excluding: excluded)
-        else { return openBracket }
-        let afterBracket = line.index(after: closeBracket)
-        guard afterBracket < line.endIndex, line[afterBracket] == "(" else { return nil }
-        let destStart = line.index(after: afterBracket)
-        return hasCompleteLinkDestination(in: line, from: destStart) ? nil : openBracket
+        return openBrackets.first.map { ($0, false) }
     }
 
-    private static func findClosingBracket(
-        in line: Substring, from start: Substring.Index, excluding excluded: [Range<Substring.Index>]
-    ) -> Substring.Index? {
-        var idx = start
-        var spanIdx = 0
-        while idx < line.endIndex {
-            while spanIdx < excluded.count, excluded[spanIdx].upperBound <= idx { spanIdx += 1 }
-            if spanIdx < excluded.count, excluded[spanIdx].lowerBound <= idx {
-                idx = excluded[spanIdx].upperBound
-                spanIdx += 1
-                continue
-            }
-            if line[idx] == "\\" {
-                idx = line.index(after: idx)
-                if idx < line.endIndex { idx = line.index(after: idx) }
-                continue
-            }
-            if line[idx] == "]" { return idx }
-            idx = line.index(after: idx)
+    private static func advancePastExcludedOrEscape(
+        in line: Substring, idx: inout Substring.Index,
+        excluded: [Range<Substring.Index>], spanIdx: inout Int
+    ) -> Bool {
+        while spanIdx < excluded.count, excluded[spanIdx].upperBound <= idx { spanIdx += 1 }
+        if spanIdx < excluded.count, excluded[spanIdx].lowerBound <= idx {
+            idx = excluded[spanIdx].upperBound
+            spanIdx += 1
+            return true
         }
-        return nil
+        if line[idx] == "\\" {
+            idx = line.index(after: idx)
+            if idx < line.endIndex { idx = line.index(after: idx) }
+            return true
+        }
+        return false
     }
 
-    private static func hasCompleteLinkDestination(in line: Substring, from start: Substring.Index) -> Bool {
+    private static func closingParenIndex(in line: Substring, from start: Substring.Index) -> Substring.Index? {
         var depth = 1
         var idx = start
         while idx < line.endIndex {
@@ -304,11 +313,11 @@ enum StreamingMarkdownBuffer {
                 depth += 1
             } else if char == ")" {
                 depth -= 1
-                if depth == 0 { return true }
+                if depth == 0 { return idx }
             }
             idx = line.index(after: idx)
         }
-        return false
+        return nil
     }
 
     private static func unclosedDelimiterStart(
@@ -318,15 +327,7 @@ enum StreamingMarkdownBuffer {
         var idx = line.startIndex
         var spanIdx = 0
         while idx < line.endIndex {
-            while spanIdx < excluded.count, excluded[spanIdx].upperBound <= idx { spanIdx += 1 }
-            if spanIdx < excluded.count, excluded[spanIdx].lowerBound <= idx {
-                idx = excluded[spanIdx].upperBound
-                spanIdx += 1
-                continue
-            }
-            if line[idx] == "\\" {
-                idx = line.index(after: idx)
-                if idx < line.endIndex { idx = line.index(after: idx) }
+            if advancePastExcludedOrEscape(in: line, idx: &idx, excluded: excluded, spanIdx: &spanIdx) {
                 continue
             }
             if line[idx...].hasPrefix(token) {

@@ -340,7 +340,7 @@ struct TranscriptAnchorTests {
             }
         )
         try await awaitSettled(controller, count: { consumed.count }, target: 1)
-        #expect(controller.activeEntranceAnimator != nil)
+        #expect(controller.activeEntranceAnimator?.duration == 0.26)
         controller.scrollViewWillBeginDragging(listView)
         #expect(controller.activeEntranceAnimator == nil)
     }
