@@ -276,6 +276,41 @@ struct ChatHistory: Decodable, Sendable {
     }
 }
 
+struct DeliveryMirror: Codable, Equatable, Sendable {
+    let kind: String?
+    let final: Bool?
+    let phase: String?
+    let fromModel: String?
+    let toModel: String?
+    let reason: String?
+
+    init(
+        kind: String? = nil, final: Bool? = nil, phase: String? = nil,
+        fromModel: String? = nil, toModel: String? = nil, reason: String? = nil
+    ) {
+        self.kind = kind
+        self.final = final
+        self.phase = phase
+        self.fromModel = fromModel
+        self.toModel = toModel
+        self.reason = reason
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind, final, phase, fromModel, toModel, reason
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try? values.decodeIfPresent(String.self, forKey: .kind)
+        final = try? values.decodeIfPresent(Bool.self, forKey: .final)
+        phase = try? values.decodeIfPresent(String.self, forKey: .phase)
+        fromModel = try? values.decodeIfPresent(String.self, forKey: .fromModel)
+        toModel = try? values.decodeIfPresent(String.self, forKey: .toModel)
+        reason = try? values.decodeIfPresent(String.self, forKey: .reason)
+    }
+}
+
 struct ChatEvent: Decodable, Sendable {
     let sessionKey, runId: String
     let seq: Int
@@ -285,6 +320,27 @@ struct ChatEvent: Decodable, Sendable {
     let message: ChatMessage?
 
     enum State: String, Decodable, Sendable { case status, delta, final, aborted, error }
+}
+
+struct SessionMessageEvent: Decodable, Sendable {
+    let sessionKey: String
+    let message: ChatMessage
+
+    private enum CodingKeys: String, CodingKey { case sessionKey, key, message }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let primary = try? values.decodeIfPresent(String.self, forKey: .sessionKey)
+        let fallback = try? values.decodeIfPresent(String.self, forKey: .key)
+        guard let sessionKey = [primary, fallback].compactMap(\.self).first(where: { !$0.isEmpty }) else {
+            throw DecodingError.keyNotFound(
+                CodingKeys.sessionKey,
+                DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Missing session key")
+            )
+        }
+        self.sessionKey = sessionKey
+        self.message = try values.decode(ChatMessage.self, forKey: .message)
+    }
 }
 
 struct ChatSendResult: Decodable, Sendable { let runId: String? }

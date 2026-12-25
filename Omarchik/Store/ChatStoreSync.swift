@@ -50,16 +50,7 @@ extension ChatStore {
     func handle(_ update: GatewayUpdate, endpoint observedEndpoint: GatewayEndpoint? = nil, attempt: UUID? = nil) {
         switch update {
         case .connection(let state, let policy):
-            let previous = connectionState
-            setConnectionState(state, policy: policy)
-            if state != .connected { setProbing(false) }
-            if state == .connected {
-                handleConnected(for: observedEndpoint ?? endpoint, attempt: attempt)
-            } else if state == .connecting, previous == .connected, hasConnectedThisSession {
-                startReconnectGrace()
-            } else if state != .connecting {
-                endReconnectGrace()
-            }
+            handleConnectionUpdate(state, policy: policy, endpoint: observedEndpoint, attempt: attempt)
         case .probing(let active):
             setProbing(active)
         case .foregroundAlive:
@@ -68,8 +59,25 @@ extension ChatStore {
             refreshActiveSessionsOnReconnect()
         case .chat(let event):
             apply(event)
+        case .sessionMessage(let sessionKey, let message):
+            applySessionMessage(sessionKey: sessionKey, message: message)
         case .authRejected(let scopeMismatch):
             handleAuthRejected(scopeMismatch: scopeMismatch)
+        }
+    }
+
+    private func handleConnectionUpdate(
+        _ state: ConnectionState, policy: GatewayPolicy, endpoint observedEndpoint: GatewayEndpoint?, attempt: UUID?
+    ) {
+        let previous = connectionState
+        setConnectionState(state, policy: policy)
+        if state != .connected { setProbing(false) }
+        if state == .connected {
+            handleConnected(for: observedEndpoint ?? endpoint, attempt: attempt)
+        } else if state == .connecting, previous == .connected, hasConnectedThisSession {
+            startReconnectGrace()
+        } else if state != .connecting {
+            endReconnectGrace()
         }
     }
 
@@ -203,7 +211,7 @@ extension ChatStore {
         let hasInferred = chats[key]?.matchesInferredEndedRun(event.runId) == true
         guard selectedKey == key || chats[key]?.run != nil || hasInferred else { return }
         var chat = chat(key)
-        if chat.matchesCompletedRun(event.runId) { return }
+        if handleNoticeOrCompletedEvent(event, in: chat) { return }
         if let ended = chat.inferredEndedRun(matching: event.runId) {
             applyDelayedTerminal(event, for: ended, in: &chat, key: key)
             return
@@ -234,10 +242,53 @@ extension ChatStore {
         if stream.isTerminal { scheduleRefresh(key, includeSessions: true, reconcileRun: true) }
     }
 
+    private func handleNoticeOrCompletedEvent(_ event: ChatEvent, in chat: Chat) -> Bool {
+        let key = event.sessionKey
+        if let notice = event.message, notice.isOperationalNotice {
+            let matchesActiveRun = chat.run.map { $0.id == event.runId || $0.logicalID == event.runId } == true
+            if matchesActiveRun || shouldRefreshNotice(notice, key: key, chat: chat, runID: event.runId) {
+                scheduleRefresh(key, includeSessions: false, reconcileRun: false)
+            }
+            return true
+        }
+        guard chat.matchesCompletedRun(event.runId) else { return false }
+        if event.state == .final, shouldRefreshTrailingFinal(for: key, chat: chat, runID: event.runId) {
+            scheduleRefresh(key, includeSessions: false, reconcileRun: false)
+        }
+        return true
+    }
+
+    private func applySessionMessage(sessionKey: String, message: ChatMessage) {
+        guard message.isOperationalNotice, selectedKey == sessionKey || chats[sessionKey]?.run != nil else { return }
+        scheduleRefresh(sessionKey, includeSessions: false, reconcileRun: false)
+    }
+
+    private func shouldRefreshTrailingFinal(for key: String, chat: Chat, runID: String) -> Bool {
+        let entries = chat.candidateRunIDs(for: runID).map { "\(key)\u{1F}\($0)" }
+        guard !entries.contains(where: trailingFinalRefreshedRuns.contains) else { return false }
+        trailingFinalRefreshedRuns.append(contentsOf: entries)
+        if trailingFinalRefreshedRuns.count > 64 {
+            trailingFinalRefreshedRuns.removeFirst(trailingFinalRefreshedRuns.count - 64)
+        }
+        return true
+    }
+
+    private func shouldRefreshNotice(_ notice: ChatMessage, key: String, chat: Chat, runID: String) -> Bool {
+        let id = [notice.id, notice.idempotencyKey].compactMap { $0 }.first { !$0.isEmpty }
+        let token =
+            id.map { "\($0)\u{1F}\(notice.deliveryMirror?.phase ?? "")" }
+            ?? "\(notice.deliveryMirror?.kind ?? ""):\(notice.content)"
+        let entries = chat.candidateRunIDs(for: runID).map { "\(key)\u{1F}\($0)\u{1F}\(token)" }
+        guard !entries.contains(where: refreshedNoticeKeys.contains) else { return false }
+        refreshedNoticeKeys.append(contentsOf: entries)
+        if refreshedNoticeKeys.count > 64 { refreshedNoticeKeys.removeFirst(refreshedNoticeKeys.count - 64) }
+        return true
+    }
+
     private func applyDelayedTerminal(
         _ event: ChatEvent, for ended: InferredEndedRun, in chat: inout Chat, key: String
     ) {
-        guard event.seq > ended.sequence else { return }
+        guard event.seq > ended.sequence, event.message?.isOperationalNotice != true else { return }
         switch event.state {
         case .final, .aborted, .error:
             break

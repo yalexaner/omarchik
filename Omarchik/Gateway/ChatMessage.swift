@@ -11,6 +11,9 @@ struct ChatMessage: Codable, Equatable, Sendable {
     let stopReason: String?
     let customType: String?
     let display: Bool?
+    let provider: String?
+    let model: String?
+    let deliveryMirror: DeliveryMirror?
 
     init(
         role: String,
@@ -22,7 +25,10 @@ struct ChatMessage: Codable, Equatable, Sendable {
         recordTimestampMs: Double? = nil,
         stopReason: String? = nil,
         customType: String? = nil,
-        display: Bool? = nil
+        display: Bool? = nil,
+        provider: String? = nil,
+        model: String? = nil,
+        deliveryMirror: DeliveryMirror? = nil
     ) {
         self.role = role
         self.id = id
@@ -34,11 +40,16 @@ struct ChatMessage: Codable, Equatable, Sendable {
         self.stopReason = stopReason
         self.customType = customType
         self.display = display
+        self.provider = provider
+        self.model = model
+        self.deliveryMirror = deliveryMirror
     }
 
     private enum CodingKeys: String, CodingKey {
         case role, id, messageId, content, timestamp, text, message, idempotencyKey
         case runId, recordTimestampMs, stopReason, customType, display
+        case provider, model
+        case deliveryMirror = "openclawDeliveryMirror"
         case toolName, toolCallId, toolCall, toolResult, details
         case metadata = "__openclaw"
     }
@@ -100,6 +111,9 @@ struct ChatMessage: Codable, Equatable, Sendable {
         let stopReason = try? values.decode(String.self, forKey: .stopReason)
         let customType = try? values.decode(String.self, forKey: .customType)
         let display = try? values.decode(Bool.self, forKey: .display)
+        let provider = try? values.decode(String.self, forKey: .provider)
+        let model = try? values.decode(String.self, forKey: .model)
+        let deliveryMirror = try? values.decode(DeliveryMirror.self, forKey: .deliveryMirror)
 
         var blocks = Self.decodeContent(
             from: values, role: role, customType: customType, display: allowPlaceholder ? display : nil
@@ -108,7 +122,8 @@ struct ChatMessage: Codable, Equatable, Sendable {
         return Self(
             role: role, id: id, content: blocks, timestamp: timestamp,
             idempotencyKey: idempotencyKey, runId: runId, recordTimestampMs: recordTimestampMs,
-            stopReason: stopReason, customType: customType, display: display
+            stopReason: stopReason, customType: customType, display: display,
+            provider: provider, model: model, deliveryMirror: deliveryMirror
         )
     }
 
@@ -124,6 +139,34 @@ struct ChatMessage: Codable, Equatable, Sendable {
         try values.encodeIfPresent(stopReason, forKey: .stopReason)
         try values.encodeIfPresent(customType, forKey: .customType)
         try values.encodeIfPresent(display, forKey: .display)
+        try values.encodeIfPresent(provider, forKey: .provider)
+        try values.encodeIfPresent(model, forKey: .model)
+        try values.encodeIfPresent(deliveryMirror, forKey: .deliveryMirror)
+    }
+
+    func replacingContent(_ content: [ChatBlock]) -> Self {
+        Self(
+            role: role, id: id, content: content, timestamp: timestamp,
+            idempotencyKey: idempotencyKey, runId: runId, recordTimestampMs: recordTimestampMs,
+            stopReason: stopReason, customType: customType, display: display,
+            provider: provider, model: model, deliveryMirror: deliveryMirror
+        )
+    }
+
+    private static let legacyNoticePrefixes = [
+        "model-fallback:", "model-fallback-restored:", "skill-workshop-notice:",
+        "main-session-restart-recovery:", "restart-sentinel-notice:",
+        "update-run-finished:", "media-completion-retained:"
+    ]
+
+    var isOperationalNotice: Bool {
+        guard role == "assistant" else { return false }
+        if let mirror = deliveryMirror {
+            if mirror.kind == "model-fallback" || mirror.kind == "plugin-notice" { return true }
+            return mirror.kind == "message-tool-source-reply" && mirror.final != true
+        }
+        guard provider == "openclaw", model == "delivery-mirror", let key = idempotencyKey else { return false }
+        return Self.legacyNoticePrefixes.contains(where: key.hasPrefix) || key.hasSuffix(":undelivered")
     }
 
     var isVisibleInTranscript: Bool {
@@ -134,7 +177,7 @@ struct ChatMessage: Codable, Equatable, Sendable {
     }
 
     func isAuthoritativeTerminal(for endState: ChatEvent.State) -> Bool {
-        guard role == "assistant", stopReason != "toolUse" else { return false }
+        guard role == "assistant", !isOperationalNotice, stopReason != "toolUse" else { return false }
         switch endState {
         case .final:
             if stopReason == "stop" { return true }
@@ -254,7 +297,10 @@ struct ChatMessage: Codable, Equatable, Sendable {
             recordTimestampMs: inner.recordTimestampMs ?? outerRecMs,
             stopReason: inner.stopReason ?? (try? values.decode(String.self, forKey: .stopReason)),
             customType: mergedCustomType,
-            display: mergedDisplay
+            display: mergedDisplay,
+            provider: inner.provider ?? (try? values.decode(String.self, forKey: .provider)),
+            model: inner.model ?? (try? values.decode(String.self, forKey: .model)),
+            deliveryMirror: inner.deliveryMirror ?? (try? values.decode(DeliveryMirror.self, forKey: .deliveryMirror))
         )
     }
 

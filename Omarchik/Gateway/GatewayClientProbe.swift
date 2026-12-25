@@ -5,6 +5,7 @@ enum GatewayUpdate: Sendable {
     case probing(Bool)
     case foregroundAlive
     case chat(ChatEvent)
+    case sessionMessage(sessionKey: String, message: ChatMessage)
     case authRejected(scopeMismatch: Bool)
 }
 

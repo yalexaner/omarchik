@@ -34,14 +34,14 @@ extension ChatTimelineBuildState {
             }
         }
 
-        for (index, row) in draft.rows.enumerated() {
+        for (index, row) in draft.rows.enumerated() where !row.isOperationalNotice {
             let isWork = index != finalIndex
             append(
                 row.content, includeNonFinalContent: isWork,
                 images: isWork ? row.visibleImageBlocks : [], messageID: row.id
             )
         }
-        if let overlayFinal = draft.overlayFinal {
+        if let overlayFinal = draft.overlayFinal, !overlayFinal.isOperationalNotice {
             let filtered = ChatTimelineBuilder.unmatchedOverlayBlocks(from: overlayFinal.content, excluding: steps)
             append(filtered, includeNonFinalContent: false)
         }
@@ -50,5 +50,33 @@ extension ChatTimelineBuildState {
             append(missing, includeNonFinalContent: false)
         }
         return steps
+    }
+
+    static func collectNotices(from draft: TurnDraft) -> [ChatMessage] {
+        draft.rows.filter(\.isOperationalNotice)
+    }
+
+    static func stripWorkBlocks(from msg: ChatMessage) -> ChatMessage {
+        msg.replacingContent(
+            msg.content.filter { block in
+                switch block {
+                case .thinking, .tool: false
+                default: true
+                }
+            }
+        )
+    }
+
+    mutating func appendNoticeToExistingTurn(_ message: ChatMessage, runId: String) -> Bool {
+        guard
+            let index = entries.lastIndex(where: { entry in
+                if case .turn(let draft) = entry { return draft.runId == runId }
+                return false
+            }),
+            case .turn(var draft) = entries[index]
+        else { return false }
+        draft.rows.append(message)
+        entries[index] = .turn(draft)
+        return true
     }
 }

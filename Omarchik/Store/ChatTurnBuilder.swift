@@ -69,6 +69,9 @@ struct ChatTimelineBuildState {
         }
         if let runId = message.runId, !runId.isEmpty {
             ingestRunMessage(message, runId: runId)
+        } else if message.isOperationalNotice {
+            flushOpenGroup()
+            entries.append(.standalone(message: message))
         } else if isToolOrNested {
             ingestLegacyToolMessage(message)
         } else {
@@ -80,6 +83,11 @@ struct ChatTimelineBuildState {
         if var group = openGroup, group.runId == runId {
             group.rows.append(message)
             openGroup = group
+        } else if message.isOperationalNotice {
+            if !appendNoticeToExistingTurn(message, runId: runId) {
+                flushOpenGroup()
+                entries.append(.standalone(message: message))
+            }
         } else {
             flushOpenGroup()
             openGroup = TurnDraft(runId: runId, rows: [message], precedingUser: lastUnbrokenUser)
@@ -312,17 +320,21 @@ struct ChatTimelineBuildState {
     }
 
     private static func closesLegacyTurn(_ message: ChatMessage) -> Bool {
-        message.isAuthoritativeTerminal(for: .final)
+        guard !message.isOperationalNotice else { return false }
+        return message.isAuthoritativeTerminal(for: .final)
             || (message.role == "assistant" && (message.stopReason == "aborted" || message.stopReason == "error"))
     }
 
     private static func findFinalMessage(in rows: [ChatMessage]) -> Int? {
-        if let stopIndex = rows.lastIndex(where: { $0.role == "assistant" && $0.stopReason == "stop" }) {
+        if let stopIndex = rows.lastIndex(where: {
+            $0.role == "assistant" && !$0.isOperationalNotice && $0.stopReason == "stop"
+        }) {
             return stopIndex
         }
         return rows.lastIndex { row in
-            row.isAuthoritativeTerminal(for: .final)
-                || (row.role == "assistant" && (row.stopReason == "aborted" || row.stopReason == "error"))
+            !row.isOperationalNotice
+                && (row.isAuthoritativeTerminal(for: .final)
+                    || (row.role == "assistant" && (row.stopReason == "aborted" || row.stopReason == "error")))
         }
     }
 
@@ -331,6 +343,7 @@ struct ChatTimelineBuildState {
             rows: draft.rows, historyFinal: findFinalMessage(in: draft.rows), overlayFinal: draft.overlayFinal
         )
         let steps = collectSteps(id: id, from: draft, finalIndex: resolved.finalIndex)
+        let notices = collectNotices(from: draft)
         let cleanedFinal = resolved.rawFinal.map(stripWorkBlocks(from:))
         let isLive = draft.liveState?.isActive == true
         let summary =
@@ -338,23 +351,8 @@ struct ChatTimelineBuildState {
             ? nil : summaryLabel(finalMessage: cleanedFinal, matchedUser: matchedUser, steps: steps)
         return AssistantTurn(
             id: id, runId: draft.runId, workSteps: steps, finalMessage: cleanedFinal,
-            liveState: draft.liveState, summaryLabel: summary,
+            liveState: draft.liveState, summaryLabel: summary, notices: notices,
             finalRemoteImageMessageIDs: resolved.remoteImageMessageIDs
-        )
-    }
-
-    private static func stripWorkBlocks(from msg: ChatMessage) -> ChatMessage {
-        let stripped = msg.content.filter { block in
-            switch block {
-            case .thinking, .tool: false
-            default: true
-            }
-        }
-        return ChatMessage(
-            role: msg.role, id: msg.id, content: stripped,
-            timestamp: msg.timestamp, idempotencyKey: msg.idempotencyKey,
-            runId: msg.runId, recordTimestampMs: msg.recordTimestampMs,
-            stopReason: msg.stopReason, customType: msg.customType, display: msg.display
         )
     }
 

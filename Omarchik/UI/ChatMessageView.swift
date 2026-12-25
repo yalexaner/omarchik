@@ -216,6 +216,9 @@ struct AssistantTurnView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            ForEach(Array(turn.notices.enumerated()), id: \.offset) { _, notice in
+                OperationalNoticeBanner(message: notice)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -313,40 +316,49 @@ struct StandaloneMessageView: View {
     var uiState: ChatTranscriptUIState?
 
     var body: some View {
-        let parts = ChatMessageParts(message.content, messageID: message.id)
-        let stripKey = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "standalone-images")
-        VStack(alignment: .leading, spacing: 4) {
-            ChatImageStripView(
-                images: parts.images, isConnected: isConnected, loadImage: loadImage,
-                onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
-            )
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(parts.otherBlocks.enumerated()), id: \.offset) { offset, block in
-                    switch block {
-                    case .text(let text):
-                        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            let mdKey =
-                                rowID.isEmpty
-                                ? nil
-                                : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "standalone-text-\(offset)")
-                            ChatMarkdownView(text: text, stateKey: mdKey, uiState: uiState)
+        if message.isOperationalNotice {
+            OperationalNoticeBanner(message: message)
+        } else {
+            let parts = ChatMessageParts(message.content, messageID: message.id)
+            let stripKey =
+                rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "standalone-images")
+            VStack(alignment: .leading, spacing: 4) {
+                ChatImageStripView(
+                    images: parts.images, isConnected: isConnected, loadImage: loadImage,
+                    onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
+                )
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(parts.otherBlocks.enumerated()), id: \.offset) { offset, block in
+                        switch block {
+                        case .text(let text):
+                            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                let mdKey =
+                                    rowID.isEmpty
+                                    ? nil
+                                    : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "standalone-text-\(offset)")
+                                ChatMarkdownView(text: text, stateKey: mdKey, uiState: uiState)
+                            }
+                        case .thinking(let text):
+                            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmed.isEmpty {
+                                Text(trimmed).font(.callout.italic()).foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
+                        case .tool(let kind, let callID, let name, let detail):
+                            let child = "tool-\(kind.rawValue)-\(callID ?? "\(offset)-\(name)")"
+                            let toolKey =
+                                rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: child)
+                            ExpandableToolRow(
+                                kind: kind, name: name, detail: detail, stateKey: toolKey, uiState: uiState
+                            )
+                        default:
+                            EmptyView()
                         }
-                    case .thinking(let text):
-                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !trimmed.isEmpty {
-                            Text(trimmed).font(.callout.italic()).foregroundStyle(.secondary).textSelection(.enabled)
-                        }
-                    case .tool(let kind, let callID, let name, let detail):
-                        let child = "tool-\(kind.rawValue)-\(callID ?? "\(offset)-\(name)")"
-                        let toolKey = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: child)
-                        ExpandableToolRow(kind: kind, name: name, detail: detail, stateKey: toolKey, uiState: uiState)
-                    default:
-                        EmptyView()
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 

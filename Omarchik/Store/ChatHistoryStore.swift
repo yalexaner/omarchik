@@ -330,6 +330,7 @@ extension ChatStore {
     }
 
     private static func isTerminal(_ msg: ChatMessage, matching candidates: Set<String>) -> Bool {
+        guard !msg.isOperationalNotice else { return false }
         let terminal =
             msg.isAuthoritativeTerminal(for: .final)
             || (msg.role == "assistant" && (msg.stopReason == "aborted" || msg.stopReason == "error"))
