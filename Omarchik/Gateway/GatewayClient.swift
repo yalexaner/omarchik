@@ -310,6 +310,10 @@ actor GatewayClient {
         if header.event == "chat", let chat = try? decoder.decode(EventPayload<ChatEvent>.self, from: data).payload {
             diagnostics.record(.chat(chat.state, sequence: chat.seq, bytes: data.count))
             emit(.chat(chat))
+        } else if header.event == "session.message" {
+            if let event = try? decoder.decode(EventPayload<SessionMessageEvent>.self, from: data).payload {
+                emit(.sessionMessage(sessionKey: event.sessionKey, message: event.message))
+            }
         }
         if header.event == "shutdown" { throw GatewayError.disconnected }
     }

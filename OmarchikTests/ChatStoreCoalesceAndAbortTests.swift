@@ -149,4 +149,167 @@ struct ChatStoreCoalesceAndAbortTests {
             #expect(harness.store.chat("s1").displayedError != nil)
         }
     }
+
+    @Test(.timeLimit(.minutes(1))) func trailingFinalAndNoticeSessionMessageRefreshSafely() async throws {
+        try await StoreHarness.withConnected { harness in
+            let openTask = Task { await harness.store.open("s1") }
+            let initial = try await harness.nextRequest(method: "chat.history")
+            harness.replyHistory(id: initial.id, messages: "[]")
+            await openTask.value
+
+            let replyJSON = """
+                {"role":"assistant","id":"m9","stopReason":"stop","__openclaw":{"runId":"r1"},
+                "content":[{"type":"text","text":"Answer"}]}
+                """
+            let noticeJSON = """
+                {"role":"assistant","id":"m10","provider":"openclaw","model":"delivery-mirror","stopReason":"stop",
+                "openclawDeliveryMirror":{"kind":"model-fallback","fromModel":"A","toModel":"B","reason":"auth"},
+                "__openclaw":{"runId":"r1"},"content":[{"type":"text","text":"Model switched from A to B (auth)."}]}
+                """
+            harness.emitChat(session: "s1", runId: "r1", seq: 1, state: "final", messageJSON: replyJSON)
+            let firstTerminal = try await harness.nextRequest(method: "chat.history")
+            harness.replyHistory(id: firstTerminal.id, messages: "[\(replyJSON)]")
+            try await harness.waitUntil { !harness.store.chat("s1").loading }
+            let countAfterFirst = harness.historyRequestCount
+
+            // Trailing final for completed run triggers at most one coalesced refresh.
+            harness.emitChat(session: "s1", runId: "r1", seq: 2, state: "final")
+            let trailingReq = try await harness.nextRequest(method: "chat.history")
+            harness.emitChat(session: "s1", runId: "r1", seq: 3, state: "final")
+            harness.replyHistory(id: trailingReq.id, messages: "[\(replyJSON),\(noticeJSON)]")
+            try await harness.waitUntil {
+                harness.store.chat("s1").messages.count == 2 && !harness.store.chat("s1").loading
+            }
+            #expect(harness.historyRequestCount == countAfterFirst + 1)
+
+            // Malformed session.message fails closed without dropping the WebSocket; non-notice does not refresh.
+            harness.currentSocket.emit(#"{"type":"event","event":"session.message","payload":{"bad":true}}"#)
+            harness.currentSocket.emit(
+                #"{"type":"event","event":"session.message","payload":{"sessionKey":"s1","message":\#(replyJSON)}}"#
+            )
+            // Operational session.message with `key` envelope triggers refresh on the still-live socket.
+            harness.currentSocket.emit(
+                #"{"type":"event","event":"session.message","payload":{"key":"s1","message":\#(noticeJSON)}}"#
+            )
+            let sessionMsgReq = try await harness.nextRequest(method: "chat.history")
+            harness.replyHistory(id: sessionMsgReq.id, messages: "[\(replyJSON),\(noticeJSON)]")
+            try await harness.waitUntil { !harness.store.chat("s1").loading }
+            #expect(harness.historyRequestCount == countAfterFirst + 2)
+            #expect(harness.store.connectionState == .connected)
+
+            harness.store.resetChats()
+            #expect(harness.store.trailingFinalRefreshedRuns.isEmpty)
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func operationalNoticeEventsRefreshWithoutCorruptingRuns() async throws {
+        try await StoreHarness.withConnected { harness in
+            let openTask = Task { await harness.store.open("s1") }
+            let initial = try await harness.nextRequest(method: "chat.history")
+            harness.replyHistory(id: initial.id, messages: "[]")
+            await openTask.value
+
+            let noticeJSON = """
+                {"role":"assistant","id":"n-standalone","provider":"openclaw","model":"delivery-mirror",
+                "stopReason":"stop","openclawDeliveryMirror":{"kind":"model-fallback","fromModel":"A","toModel":"B"},
+                "__openclaw":{"runId":"r-notice"},"content":[{"type":"text","text":"Switched."}]}
+                """
+            let countBefore = harness.historyRequestCount
+            // Standalone notice on a distinct runId refreshes once without creating a finishedReply or completing run.
+            harness.emitChat(session: "s1", runId: "r-notice", seq: 1, state: "final", messageJSON: noticeJSON)
+            let noticeReq = try await harness.nextRequest(method: "chat.history")
+            harness.emitChat(session: "s1", runId: "r-notice", seq: 2, state: "final", messageJSON: noticeJSON)
+            harness.replyHistory(id: noticeReq.id, messages: "[\(noticeJSON)]")
+            try await harness.waitUntil { !harness.store.chat("s1").loading }
+            #expect(harness.historyRequestCount == countBefore + 1)
+            #expect(harness.store.chat("s1").run == nil)
+            #expect(harness.store.chat("s1").finishedReplies.isEmpty)
+            #expect(!harness.store.chat("s1").matchesCompletedRun("r-notice"))
+
+            // Mid-run notice on an active runId refreshes without terminating the run or dropping later deltas/final.
+            harness.emitChat(session: "s1", runId: "r-live", seq: 1, state: "delta", deltaText: "Part 1")
+            try await harness.waitUntil { harness.store.chat("s1").run?.text == "Part 1" }
+            let retryNoticeJSON = """
+                {"role":"assistant","id":"n-retry","provider":"openclaw","model":"delivery-mirror","stopReason":"stop",
+                "openclawDeliveryMirror":{"kind":"model-fallback","phase":"retry"},
+                "__openclaw":{"runId":"r-live"},"content":[{"type":"text","text":"Retrying."}]}
+                """
+            harness.emitChat(session: "s1", runId: "r-live", seq: 2, state: "final", messageJSON: retryNoticeJSON)
+            let midReq = try await harness.nextRequest(method: "chat.history")
+            #expect(harness.store.chat("s1").run?.id == "r-live")
+            #expect(harness.store.chat("s1").finishedReplies.isEmpty)
+            #expect(!harness.store.chat("s1").matchesCompletedRun("r-live"))
+            harness.replyHistory(id: midReq.id, messages: "[\(noticeJSON),\(retryNoticeJSON)]")
+            try await harness.waitUntil { !harness.store.chat("s1").loading }
+
+            let finalJSON = """
+                {"role":"assistant","id":"m-final","stopReason":"stop","__openclaw":{"runId":"r-live"},
+                "content":[{"type":"text","text":"Part 1 + 2"}]}
+                """
+            harness.emitChat(session: "s1", runId: "r-live", seq: 3, state: "delta", deltaText: " + 2")
+            try await harness.waitUntil { harness.store.chat("s1").run?.text == "Part 1 + 2" }
+            harness.emitChat(session: "s1", runId: "r-live", seq: 4, state: "final", messageJSON: finalJSON)
+            let doneReq = try await harness.nextRequest(method: "chat.history")
+            harness.replyHistory(id: doneReq.id, messages: "[\(noticeJSON),\(retryNoticeJSON),\(finalJSON)]")
+            try await harness.waitUntil {
+                harness.store.chat("s1").finishedReplies.isEmpty && !harness.store.chat("s1").loading
+            }
+            #expect(harness.store.chat("s1").matchesCompletedRun("r-live"))
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func noticeRefreshIsIndependentOfTrailingFinalAndDistinctNoticeIDs() async throws {
+        try await StoreHarness.withConnected { harness in
+            let openTask = Task { await harness.store.open("s1") }
+            let initial = try await harness.nextRequest(method: "chat.history")
+            harness.replyHistory(id: initial.id, messages: "[]")
+            await openTask.value
+
+            let replyJSON = """
+                {"role":"assistant","id":"m1","stopReason":"stop","__openclaw":{"runId":"r1"},
+                "content":[{"type":"text","text":"Done"}]}
+                """
+            let notice1JSON = """
+                {"role":"assistant","id":"n1","provider":"openclaw","model":"delivery-mirror","stopReason":"stop",
+                "openclawDeliveryMirror":{"kind":"model-fallback","phase":"retry"},
+                "__openclaw":{"runId":"r1"},"content":[{"type":"text","text":"Fallback retry."}]}
+                """
+            let notice2JSON = """
+                {"role":"assistant","id":"n2","provider":"openclaw","model":"delivery-mirror","stopReason":"stop",
+                "openclawDeliveryMirror":{"kind":"model-fallback","phase":"restored"},
+                "__openclaw":{"runId":"r1"},"content":[{"type":"text","text":"Fallback restored."}]}
+                """
+
+            harness.emitChat(session: "s1", runId: "r1", seq: 1, state: "final", messageJSON: replyJSON)
+            let termReq = try await harness.nextRequest(method: "chat.history")
+            harness.replyHistory(id: termReq.id, messages: "[\(replyJSON)]")
+            try await harness.waitUntil { !harness.store.chat("s1").loading }
+            let countBase = harness.historyRequestCount
+
+            // 1) Trailing final consumes trailingFinalRefreshedRuns for r1.
+            harness.emitChat(session: "s1", runId: "r1", seq: 2, state: "final")
+            let trailingReq = try await harness.nextRequest(method: "chat.history")
+            harness.replyHistory(id: trailingReq.id, messages: "[\(replyJSON)]")
+            try await harness.waitUntil { !harness.store.chat("s1").loading }
+            #expect(harness.historyRequestCount == countBase + 1)
+
+            // 2) Subsequent operational notice n1 on the same runId still refreshes; duplicate n1 is deduplicated.
+            harness.emitChat(session: "s1", runId: "r1", seq: 3, state: "final", messageJSON: notice1JSON)
+            let notice1Req = try await harness.nextRequest(method: "chat.history")
+            harness.emitChat(session: "s1", runId: "r1", seq: 4, state: "final", messageJSON: notice1JSON)
+            harness.replyHistory(id: notice1Req.id, messages: "[\(replyJSON),\(notice1JSON)]")
+            try await harness.waitUntil { !harness.store.chat("s1").loading }
+            #expect(harness.historyRequestCount == countBase + 2)
+
+            // 3) Second distinct notice n2 on the same runId also refreshes.
+            harness.emitChat(session: "s1", runId: "r1", seq: 5, state: "final", messageJSON: notice2JSON)
+            let notice2Req = try await harness.nextRequest(method: "chat.history")
+            harness.replyHistory(id: notice2Req.id, messages: "[\(replyJSON),\(notice1JSON),\(notice2JSON)]")
+            try await harness.waitUntil { !harness.store.chat("s1").loading }
+            #expect(harness.historyRequestCount == countBase + 3)
+
+            harness.store.resetChats()
+            #expect(harness.store.refreshedNoticeKeys.isEmpty)
+        }
+    }
 }

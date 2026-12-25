@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 struct CachedTranscript: Codable, Sendable {
-    static let currentSchemaVersion = 2
+    static let currentSchemaVersion = 3
 
     let messages: [ChatMessage]
     let deltaCursor: String?

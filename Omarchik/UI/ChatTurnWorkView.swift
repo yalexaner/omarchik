@@ -158,3 +158,53 @@ struct ExpandableToolRow: View {
         }
     }
 }
+
+struct OperationalNoticeBanner: View {
+    let message: ChatMessage
+
+    private var noticeText: String {
+        message.content.compactMap { block -> String? in
+            if case .text(let value) = block {
+                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+            return nil
+        }.joined(separator: "\n\n")
+    }
+
+    private var iconName: String {
+        let isFallback =
+            message.deliveryMirror?.kind == "model-fallback"
+            || message.idempotencyKey?.hasPrefix("model-fallback") == true
+        return isFallback ? "arrow.trianglehead.2.clockwise" : "info.circle"
+    }
+
+    var body: some View {
+        if !noticeText.isEmpty {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: iconName)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.orange)
+                    .padding(.top, 1)
+                    .accessibilityHidden(true)
+                Text(noticeText)
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(
+                Color.orange.opacity(0.12),
+                in: .rect(cornerRadius: 12, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Color.orange.opacity(0.32), lineWidth: 1)
+            )
+            .accessibilityElement(children: .combine)
+        }
+    }
+}
