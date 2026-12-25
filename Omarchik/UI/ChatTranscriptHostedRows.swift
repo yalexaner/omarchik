@@ -167,7 +167,7 @@ extension ChatTranscriptViewController {
             cell.backgroundConfiguration = .clear()
             cell.contentConfiguration = UIHostingConfiguration {
                 TranscriptEmptyStateView(
-                    isLoading: self.lastIsLoading,
+                    isLoading: self.lastShowsEmptyLoading,
                     historyError: self.lastHistoryError,
                     onRetry: { [weak self] in self?.triggerRefresh() }
                 )
@@ -215,7 +215,7 @@ extension ChatTranscriptViewController {
                 Task { @MainActor [weak self] in
                     guard let self, !self.isTornDown else { return }
                     self.isApplyingSnapshot = false
-                    if self.pendingConfig == nil || self.pendingConfig?.scopeKey == self.lastScopeKey {
+                    if self.nextPendingConfig == nil || self.nextPendingConfig?.scopeKey == self.lastScopeKey {
                         self.collectionView?.layoutIfNeeded()
                     }
                     self.onSnapshotApplied()

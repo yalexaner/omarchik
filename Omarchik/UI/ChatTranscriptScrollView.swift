@@ -68,3 +68,18 @@ struct ChatTranscriptScrollView: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showReturnButton)
     }
 }
+
+extension ChatTranscriptViewController {
+    func registerScrollIntents(from config: ChatTranscriptCollectionView) {
+        onConsumeLocalSendIntent = config.onConsumeLocalSendIntent
+        if config.jumpToBottomNonce != lastJumpNonce {
+            lastJumpNonce = config.jumpToBottomNonce
+            cancelQueuedSendIntent()
+            pendingJump = PendingJump(
+                nonce: config.jumpToBottomNonce, scopeKey: config.scopeKey,
+                interactionGeneration: scrollState.userInteractionGeneration
+            )
+        }
+        recordIncomingSendIntent(config.pendingLocalSendIntent, scopeKey: config.scopeKey)
+    }
+}
