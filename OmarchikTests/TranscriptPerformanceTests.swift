@@ -203,55 +203,19 @@ struct TranscriptPerformanceTests {
         controller.teardown()
     }
 
-    @Test func footerGeometryHandlesSendToTopShrinkSafeFloorAndProgressiveRetirement() {
-        // Short first send at top of viewport.
-        let target = TranscriptFooterGeometry.sendToTopTargetOffset(anchorMinY: 12, topInset: 116)
-        #expect(target == -116)
-        let desiredBottom = target + 874 - 94
+    @Test func footerGeometryComputesSendToTopTargetAndSpacerHeight() {
+        // Turn 1 send at top of viewport resolves to minimumOffsetY (-topInset).
+        let turn1Target = TranscriptFooterGeometry.sendToTopTargetOffset(anchorMinY: 12, topInset: 116)
+        #expect(turn1Target == -116)
+
+        // Turn 2+ send below prior turns computes exact trailing spacer for desiredUnobscuredBottomY.
+        let turn2Target = TranscriptFooterGeometry.sendToTopTargetOffset(anchorMinY: 220, topInset: 116)
+        #expect(turn2Target == 92)
+        let desiredBottom = turn2Target + 874 - 94
         #expect(
-            TranscriptFooterGeometry.spacerHeight(desiredUnobscuredBottomY: desiredBottom, realContentEndY: 100) == 564)
-        // Streaming grows 1:1, short final holds remaining spacer.
+            TranscriptFooterGeometry.spacerHeight(desiredUnobscuredBottomY: desiredBottom, realContentEndY: 300) == 572)
         #expect(
-            TranscriptFooterGeometry.spacerHeight(desiredUnobscuredBottomY: desiredBottom, realContentEndY: 220) == 444)
-
-        // Zero-spacer shrink with already-clamped offset: preserved 220 (bottom 1000), realEnd 1100 -> 900,
-        // UIKit clamped offset to 120 => grows 100 pt spacer from 0 and restores offset 220.
-        let zeroSpacerShrunk = TranscriptViewport(
-            offsetY: 120, boundsHeight: 874, topInset: 116, bottomInset: 94,
-            contentHeight: 900, footerSpacerHeight: 0
-        )
-        let zeroAdj = TranscriptFooterGeometry.shrinkSafeAdjustment(
-            preservedOffsetY: 220, viewport: zeroSpacerShrunk
-        )
-        #expect(zeroAdj.spacerHeight == 100)
-        #expect(zeroAdj.restoredOffsetY == 220)
-
-        // Existing-spacer shrink: unobscured bottom 1000, realEnd shrinks 700 -> 600 => spacer grows 300 -> 400.
-        let shrunkVP = TranscriptViewport(
-            offsetY: 220, boundsHeight: 874, topInset: 116, bottomInset: 94,
-            contentHeight: 900, footerSpacerHeight: 300
-        )
-        let adj = TranscriptFooterGeometry.shrinkSafeAdjustment(preservedOffsetY: 220, viewport: shrunkVP)
-        #expect(adj.spacerHeight == 400)
-
-        // Progressive retirement on deliberate upward scroll toward history (offsetY drops 220 -> 70).
-        let scrolledUp = TranscriptViewport(
-            offsetY: 70, boundsHeight: 874, topInset: 116, bottomInset: 94,
-            contentHeight: 1_000, footerSpacerHeight: 300
-        )
-        #expect(TranscriptFooterGeometry.retiredSpacerOnScroll(viewport: scrolledUp) == 150)
-
-        // Scrolling further up retires spacer to 0; downward bounce past max never grows spacer.
-        let farUp = TranscriptViewport(
-            offsetY: -100, boundsHeight: 874, topInset: 116, bottomInset: 94,
-            contentHeight: 850, footerSpacerHeight: 150
-        )
-        #expect(TranscriptFooterGeometry.retiredSpacerOnScroll(viewport: farUp) == 0)
-        let bounced = TranscriptViewport(
-            offsetY: 400, boundsHeight: 874, topInset: 116, bottomInset: 94,
-            contentHeight: 1_000, footerSpacerHeight: 300
-        )
-        #expect(TranscriptFooterGeometry.retiredSpacerOnScroll(viewport: bounced) == 300)
+            TranscriptFooterGeometry.spacerHeight(desiredUnobscuredBottomY: desiredBottom, realContentEndY: 900) == 0)
     }
 
     @Test(arguments: [false, true])

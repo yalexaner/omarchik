@@ -34,12 +34,13 @@ struct ChatTranscriptCollectionView: UIViewControllerRepresentable {
 
 @MainActor
 final class ChatTranscriptViewController: UIViewController, UICollectionViewDelegate {
-    enum Section: Hashable, Sendable { case main }
+    enum Section: Hashable, Sendable { case main, spacer }
 
     enum CellID: Hashable, Sendable {
         case loadEarlier(scope: String)
         case emptyState(scope: String)
         case row(scope: String, id: String)
+        case spacer(scope: String)
     }
 
     let uiState: ChatTranscriptUIState
@@ -66,11 +67,11 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     var pendingConfig: ChatTranscriptCollectionView?
     var reduceMotion = false
     var footerSpacerHeight: CGFloat = 0
-    var isUpdatingFooterLayout = false
-    var preservedReadingOffsetY: CGFloat?
+    var spacerAnchor: (rowID: String, bottomY: CGFloat)?
+    var hasActiveRunOrSend = false
     var queuedSendIntent: QueuedSendIntent?
     var lastConsumedSendAttemptID: UUID?
-    var heldSendAnchor: HeldSendAnchor?
+    var sendDispatchTask: Task<Void, Never>?
     var activeEntranceAnimator: UIViewPropertyAnimator?
     weak var activeEntranceCell: UICollectionViewCell?
     var prependAnchor: PrependAnchor?
@@ -100,6 +101,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         listView.backgroundColor = .clear
         listView.keyboardDismissMode = .interactive
         listView.alwaysBounceVertical = true
+        listView.selfSizingInvalidation = .enabledIncludingConstraints
         listView.delegate = self
         listView.topEdgeEffect.style = .soft
         listView.bottomEdgeEffect.style = .soft
@@ -132,6 +134,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
             pendingConfig = config
             return
         }
+        pendingConfig = nil
         loadImage = config.loadImage
         onOpenImage = config.onOpenImage
         onLoadEarlier = config.onLoadEarlier
@@ -140,6 +143,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         onReturnButtonVisibilityChange = config.onReturnButtonVisibilityChange
         hasCompletedInitialLoad = config.chat.hasCompletedInitialLoad
         hasMeasuredComposerInset = config.hasMeasuredComposerInset
+        hasActiveRunOrSend = config.chat.run != nil || config.chat.sending
         reduceMotion = config.reduceMotion
         let itemIDs = uiState.syncTimeline(
             scopeKey: config.scopeKey, chat: config.chat, isConnected: config.isConnected)
@@ -189,7 +193,9 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
 
     func onSnapshotApplied() {
         guard !isTornDown else { return }
-        reapplyPrependAnchorIfNeeded()
+        if pendingConfig == nil || pendingConfig?.scopeKey == lastScopeKey {
+            reapplyPrependAnchorIfNeeded()
+        }
         if let pending = pendingConfig {
             pendingConfig = nil
             apply(pending)
@@ -202,13 +208,14 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         isTornDown = true
         refreshTask?.cancel()
         recoveryTask?.cancel()
+        sendDispatchTask?.cancel()
         refreshTask = nil
         recoveryTask = nil
+        sendDispatchTask = nil
         pendingConfig = nil
         pendingJump = nil
         queuedSendIntent = nil
-        heldSendAnchor = nil
-        preservedReadingOffsetY = nil
+        spacerAnchor = nil
         cancelActiveEntranceAnimation()
         prependAnchor = nil
         activeCorrectionPasses = 0
@@ -234,6 +241,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
                 performJumpToBottom()
             }
         }
+        clearSettledSpacerIfSafe()
         updateReturnButtonVisibility()
     }
 
@@ -249,9 +257,10 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         lastScopeKey = scopeKey
         lastItemIDs = []
         prependAnchor = nil
-        heldSendAnchor = nil
-        preservedReadingOffsetY = nil
-        if let listView = collectionView { setFooterSpacerHeight(0, in: listView) }
+        footerSpacerHeight = 0
+        spacerAnchor = nil
+        sendDispatchTask?.cancel()
+        sendDispatchTask = nil
         if pendingJump?.scopeKey != scopeKey { pendingJump = nil }
         if queuedSendIntent?.scopeKey != scopeKey { cancelQueuedSendIntent() }
         cancelActiveEntranceAnimation()
@@ -264,15 +273,21 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     }
 
     private func handleCollectionLayout() {
-        guard !isTornDown, !isUpdatingFooterLayout, !isApplyingSnapshot, pendingConfig == nil,
-            let listView = collectionView
-        else { return }
+        guard !isTornDown, !isApplyingSnapshot, pendingConfig == nil else { return }
         reapplyPrependAnchorIfNeeded()
-        reconcileFooterSpacerOnLayout(in: listView)
-        processQueuedSendIntentIfReady()
+        if queuedSendIntent != nil { scheduleQueuedSendProcessing() }
         reapplyActiveOperationIfNeeded()
         attemptInitialOpenIfReady()
         updateReturnButtonVisibility()
+    }
+
+    func scheduleQueuedSendProcessing() {
+        guard queuedSendIntent != nil, sendDispatchTask == nil else { return }
+        sendDispatchTask = Task { @MainActor [weak self] in
+            guard let self, !self.isTornDown, !Task.isCancelled else { return }
+            self.sendDispatchTask = nil
+            self.processQueuedSendIntentIfReady()
+        }
     }
 
     private func attemptInitialOpenIfReady() {
@@ -282,9 +297,10 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         let viewport = currentViewport(listView)
         guard viewport.isLaidOut, let generation = scrollState.beginInitialOpen() else { return }
         prependAnchor = nil
-        listView.setContentOffset(
-            CGPoint(x: listView.contentOffset.x, y: viewport.targetOffsetForRealBottom), animated: false
-        )
+        let targetOffset = viewport.targetOffsetForRealBottom
+        if abs(listView.contentOffset.y - targetOffset) > 0.5 {
+            listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: targetOffset), animated: false)
+        }
         activeCorrectionPasses = 3
         scheduleBoundedBottomCorrection(operation: .initialOpen(generation: generation))
     }
@@ -293,25 +309,15 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         guard activeCorrectionPasses > 0, let listView = collectionView, !scrollState.isUserDragging else { return }
         switch scrollState.operation {
         case .initialOpen, .jumpToBottom:
-            ensureLastRowAligned(in: listView)
-            activeCorrectionPasses -= 1
-            if activeCorrectionPasses == 0 {
-                if case .initialOpen(let gen) = scrollState.operation {
-                    scrollState.completeInitialOpen(generation: gen)
-                    recordPreservedReadingOffset(in: listView)
-                }
-                if case .jumpToBottom(let gen) = scrollState.operation {
-                    scrollState.completeJumpToBottom(generation: gen)
-                    recordPreservedReadingOffset(in: listView)
-                }
+            let viewport = currentViewport(listView)
+            if abs(listView.contentOffset.y - viewport.targetOffsetForRealBottom) > 1 {
+                listView.setContentOffset(
+                    CGPoint(x: listView.contentOffset.x, y: viewport.targetOffsetForRealBottom), animated: false
+                )
             }
-        case .localSend(let attemptID, _):
-            alignActiveLocalSendIfNeeded(in: listView)
             activeCorrectionPasses -= 1
-            if activeCorrectionPasses == 0 {
-                scrollState.completeLocalSend(attemptID: attemptID)
-                recordPreservedReadingOffset(in: listView)
-            }
+        case .localSend:
+            break
         case .idle:
             activeCorrectionPasses = 0
         }
@@ -341,26 +347,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
             self.activeCorrectionPasses = 0
             if case .initialOpen(let gen) = operation { self.scrollState.completeInitialOpen(generation: gen) }
             if case .jumpToBottom(let gen) = operation { self.scrollState.completeJumpToBottom(generation: gen) }
-            if let listView = self.collectionView { self.recordPreservedReadingOffset(in: listView) }
             self.updateReturnButtonVisibility()
-        }
-    }
-
-    private func performJumpToBottom() {
-        guard let listView = collectionView, !lastItemIDs.isEmpty else { return }
-        prependAnchor = nil
-        heldSendAnchor = nil
-        preservedReadingOffsetY = nil
-        setFooterSpacerHeight(0, in: listView)
-        let generation = scrollState.beginJumpToBottom()
-        reportReturnButton(false)
-        let viewport = currentViewport(listView)
-        listView.setContentOffset(
-            CGPoint(x: listView.contentOffset.x, y: viewport.targetOffsetForRealBottom), animated: !reduceMotion
-        )
-        if reduceMotion {
-            activeCorrectionPasses = 2
-            scheduleBoundedBottomCorrection(operation: .jumpToBottom(generation: generation))
         }
     }
 
@@ -384,7 +371,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         reportReturnButton(scrollState.showReturnButton)
     }
 
-    private func reportReturnButton(_ visible: Bool) {
+    func reportReturnButton(_ visible: Bool) {
         guard visible != lastReportedReturnButton else { return }
         lastReportedReturnButton = visible
         Task { @MainActor [weak self] in

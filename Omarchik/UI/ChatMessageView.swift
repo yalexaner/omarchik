@@ -149,6 +149,14 @@ enum AssistantTurnPresentation {
         !turn.workSteps.isEmpty || !visibleLiveActivity(in: live).isEmpty
     }
 
+    static func streamContext(for turn: AssistantTurn) -> ChatMarkdownStreamContext {
+        ChatMarkdownStreamContext(
+            turnID: turn.id,
+            replaceRevision: turn.liveState?.replaceRevision ?? 0,
+            isLive: turn.liveState?.isActive == true
+        )
+    }
+
     static func liveSummaryText(_ live: LiveTurnState) -> String {
         if let latest = visibleLiveActivity(in: live).last {
             switch latest {
@@ -198,11 +206,7 @@ struct AssistantTurnView: View {
                     images: parts.images, isConnected: isConnected, loadImage: loadImage,
                     onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
                 )
-                let streamContext = ChatMarkdownStreamContext(
-                    turnID: turn.liveState?.logicalID ?? turn.id,
-                    replaceRevision: turn.liveState?.replaceRevision ?? 0,
-                    isLive: turn.liveState?.isActive == true
-                )
+                let streamContext = AssistantTurnPresentation.streamContext(for: turn)
                 ForEach(prose.indices, id: \.self) { index in
                     let mdKey = ChatTranscriptUIState.scopedKey(rowID: turn.id, child: "prose-\(index)")
                     ChatMarkdownView(
@@ -221,6 +225,7 @@ struct AssistantTurnView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder private var activityContent: some View {
