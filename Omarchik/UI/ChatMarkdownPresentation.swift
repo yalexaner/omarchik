@@ -37,12 +37,14 @@ final class ChatMarkdownPresentation {
     @ObservationIgnored private var deferredFirstPrefix = false
     @ObservationIgnored private var flushedMinUTF8 = 0
     @ObservationIgnored private var flushTask: Task<Void, Never>?
+    @ObservationIgnored private var flushTaskIsLink = false
     @ObservationIgnored private var cachedFiltered: (key: FilteredCacheKey, output: StreamingMarkdownBuffer.Output)?
     @ObservationIgnored private var revealClocks: [ChatMarkdownElement.ElementID: StreamingRevealClock] = [:]
 
     @ObservationIgnored private var requested: ParseRequest?
     @ObservationIgnored private var worker: Task<Void, Never>?
     private let flushDelay: Duration
+    private let linkFlushDelay: Duration
     private let parse:
         @Sendable (
             ChatMarkdownSource, Bool, (ChatMarkdownSource, [ChatMarkdownElement])?
@@ -50,14 +52,20 @@ final class ChatMarkdownPresentation {
 
     init(
         flushDelay: Duration = .milliseconds(180),
+        linkFlushDelay: Duration = .milliseconds(1_500),
         parse: @escaping @Sendable (ChatMarkdownSource) async -> [ChatMarkdownElement]
     ) {
         self.flushDelay = flushDelay
+        self.linkFlushDelay = linkFlushDelay
         self.parse = { source, _, _ in await parse(source) }
     }
 
-    init(flushDelay: Duration = .milliseconds(180)) {
+    init(
+        flushDelay: Duration = .milliseconds(180),
+        linkFlushDelay: Duration = .milliseconds(1_500)
+    ) {
         self.flushDelay = flushDelay
+        self.linkFlushDelay = linkFlushDelay
         self.parse = { source, authoritative, previous in
             await ChatMarkdownParser.shared.parse(source, authoritative: authoritative, previous: previous)
         }
@@ -97,6 +105,7 @@ final class ChatMarkdownPresentation {
             ?? false
         let isSettled = context?.isLive == false || (lastContext?.isLive == true && context == nil)
         let forceFullParse = context == nil || isSettled || turnChanged || replaceChanged
+        let rawChanged = latestRawSource != source
         lastContext = context
         latestRawSource = source
 
@@ -116,7 +125,9 @@ final class ChatMarkdownPresentation {
             displayedIsSettled = false
         }
 
-        updateFlushSchedule(filtered: filtered, isSettled: isSettled, isLive: context?.isLive == true)
+        updateFlushSchedule(
+            filtered: filtered, isSettled: isSettled, isLive: context?.isLive == true, rawChanged: rawChanged
+        )
         let effectiveForceFull = forceFullParse || (requested?.forceFullParse == true)
         if target == displayedSource, !isSettled || displayedIsSettled, !effectiveForceFull, requested == nil {
             latestSource = target
@@ -159,12 +170,24 @@ final class ChatMarkdownPresentation {
         cancelFlushTimer()
     }
 
-    private func updateFlushSchedule(filtered: StreamingMarkdownBuffer.Output, isSettled: Bool, isLive: Bool) {
+    private func updateFlushSchedule(
+        filtered: StreamingMarkdownBuffer.Output, isSettled: Bool, isLive: Bool, rawChanged: Bool
+    ) {
         if isSettled || !isLive || !filtered.hasOpenToken {
             cancelFlushTimer()
             flushedMinUTF8 = 0
-        } else if filtered.hasWithheldTail, flushTask == nil {
-            scheduleFlushTimer(lineage: lineage)
+        } else if filtered.hasWithheldTail {
+            if filtered.isWithholdingLinkDestination {
+                if flushTask == nil || !flushTaskIsLink || rawChanged {
+                    cancelFlushTimer()
+                    scheduleFlushTimer(lineage: lineage, isLink: true)
+                }
+            } else if flushTask == nil || flushTaskIsLink {
+                cancelFlushTimer()
+                scheduleFlushTimer(lineage: lineage, isLink: false)
+            }
+        } else if flushTask != nil {
+            cancelFlushTimer()
         }
     }
 
@@ -183,14 +206,16 @@ final class ChatMarkdownPresentation {
         return output
     }
 
-    private func scheduleFlushTimer(lineage expectedLineage: Int) {
-        let delay = flushDelay
+    private func scheduleFlushTimer(lineage expectedLineage: Int, isLink: Bool) {
+        let delay = isLink ? linkFlushDelay : flushDelay
+        flushTaskIsLink = isLink
         flushTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: delay) } catch { return }
             guard let self, !Task.isCancelled, self.lineage == expectedLineage,
                 self.lastContext?.isLive == true, let raw = self.latestRawSource
             else { return }
             self.flushTask = nil
+            self.flushTaskIsLink = false
             self.flushedMinUTF8 = max(self.flushedMinUTF8, raw.text.utf8.count)
             self.submit(raw, context: self.lastContext)
         }
@@ -199,6 +224,7 @@ final class ChatMarkdownPresentation {
     private func cancelFlushTimer() {
         flushTask?.cancel()
         flushTask = nil
+        flushTaskIsLink = false
     }
 
     private func render() async {

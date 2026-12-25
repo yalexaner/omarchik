@@ -72,7 +72,7 @@ struct ChatComposerView: View {
     private func messageField(_ chat: Chat) -> some View {
         PasteableTextView(
             text: Binding(get: { text }, set: { updateText($0, sending: chat.sending) }),
-            isEditable: !chat.sending,
+            acceptsEdits: !chat.sending,
             maximumImages: maximumDraftImages,
             onPasteStart: {
                 pendingPastes += 1
@@ -97,7 +97,6 @@ struct ChatComposerView: View {
                     .accessibilityHidden(true)
             }
         }
-        .disabled(chat.sending)
     }
 
     @ViewBuilder private func composerNotice(_ chat: Chat) -> some View {
