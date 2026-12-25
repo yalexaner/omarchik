@@ -33,15 +33,6 @@ struct TranscriptViewport: Equatable, Sendable {
     var maximumOffsetY: CGFloat { max(minimumOffsetY, contentHeight - (boundsHeight - bottomInset)) }
     var targetOffsetForRealBottom: CGFloat { max(minimumOffsetY, realContentEndY - (boundsHeight - bottomInset)) }
     var isLaidOut: Bool { boundsHeight > 1 && contentHeight > 0 }
-
-    func isPastLastRow(lastRowMaxY: CGFloat?, hasVisibleRealRow: Bool) -> Bool {
-        guard isLaidOut else { return false }
-        let viewportTopY = offsetY + topInset
-        if let lastRowMaxY {
-            return viewportTopY >= lastRowMaxY - 1 || !hasVisibleRealRow
-        }
-        return !hasVisibleRealRow || viewportTopY >= realContentEndY - 1
-    }
 }
 
 enum TranscriptFooterGeometry {
@@ -56,29 +47,12 @@ enum TranscriptFooterGeometry {
         return max(0, desiredUnobscuredBottomY - realContentEndY)
     }
 
-    static func shrinkSafeAdjustment(
-        preservedOffsetY: CGFloat?,
+    static func shouldClearSpacerOnSettle(
+        anchorBottomY: CGFloat?,
         viewport: TranscriptViewport
-    ) -> (spacerHeight: CGFloat, restoredOffsetY: CGFloat?) {
-        guard viewport.realContentEndY > 0, let preservedOffsetY else {
-            return (viewport.footerSpacerHeight, nil)
-        }
-        let clampedPreserved = max(viewport.minimumOffsetY, preservedOffsetY)
-        let desiredBottomY = clampedPreserved + viewport.boundsHeight - viewport.bottomInset
-        let requiredSpacer = max(0, desiredBottomY - viewport.realContentEndY)
-        let nextSpacer =
-            requiredSpacer > viewport.footerSpacerHeight
-            ? requiredSpacer
-            : min(viewport.footerSpacerHeight, requiredSpacer)
-        let restore = abs(viewport.offsetY - clampedPreserved) > 0.5 && nextSpacer > 0 ? clampedPreserved : nil
-        return (nextSpacer, restore)
-    }
-
-    static func retiredSpacerOnScroll(viewport: TranscriptViewport) -> CGFloat {
-        guard viewport.footerSpacerHeight > 0, viewport.realContentEndY > 0 else { return 0 }
-        let clampedOffset = min(viewport.maximumOffsetY, max(viewport.minimumOffsetY, viewport.offsetY))
-        let unobscuredBottomY = clampedOffset + viewport.boundsHeight - viewport.bottomInset
-        return min(viewport.footerSpacerHeight, max(0, unobscuredBottomY - viewport.realContentEndY))
+    ) -> Bool {
+        guard viewport.isLaidOut, viewport.footerSpacerHeight > 0, let anchorBottomY else { return false }
+        return viewport.realContentEndY >= anchorBottomY && viewport.unobscuredBottomY <= viewport.realContentEndY
     }
 }
 
