@@ -65,6 +65,7 @@ struct AssistantTurn: Identifiable, Equatable, Sendable {
     let finalMessage: ChatMessage?
     let liveState: LiveTurnState?
     let summaryLabel: String?
+    var notices: [ChatMessage] = []
     var finalRemoteImageMessageIDs: [String: String?] = [:]
 
     func messageID(forRemoteImage source: String) -> String? {
@@ -170,6 +171,7 @@ enum ChatTimelineBuilder {
     static func resolveFinal(
         rows: [ChatMessage], historyFinal: Int?, overlayFinal: ChatMessage?
     ) -> ResolvedFinal {
+        let overlayFinal = overlayFinal?.isOperationalNotice == true ? nil : overlayFinal
         if let overlay = overlayFinal, let idx = historyFinal {
             let row = rows[idx]
             let historyImages = row.visibleImageBlocks
@@ -219,7 +221,10 @@ enum ChatTimelineBuilder {
             recordTimestampMs: historyRow.recordTimestampMs ?? overlay.recordTimestampMs,
             stopReason: historyRow.stopReason ?? overlay.stopReason,
             customType: historyRow.customType ?? overlay.customType,
-            display: historyRow.display ?? overlay.display
+            display: historyRow.display ?? overlay.display,
+            provider: historyRow.provider ?? overlay.provider,
+            model: historyRow.model ?? overlay.model,
+            deliveryMirror: historyRow.deliveryMirror ?? overlay.deliveryMirror
         )
         return (message, remoteImageMessageIDs)
     }

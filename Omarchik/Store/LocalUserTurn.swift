@@ -247,7 +247,7 @@ extension Chat {
     }
 
     static func isTerminalAssistant(_ message: ChatMessage, allowLegacyUnstopped: Bool = false) -> Bool {
-        guard message.role == "assistant" else { return false }
+        guard message.role == "assistant", !message.isOperationalNotice else { return false }
         if message.stopReason == "aborted" || message.stopReason == "error" { return true }
         if message.stopReason == nil {
             return allowLegacyUnstopped && message.isAuthoritativeTerminal(for: .final)

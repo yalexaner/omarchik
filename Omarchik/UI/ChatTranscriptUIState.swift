@@ -257,7 +257,7 @@ final class ChatTranscriptUIState {
         let patched = AssistantTurn(
             id: turn.id, runId: turn.runId, workSteps: turn.workSteps,
             finalMessage: turn.finalMessage, liveState: updatedLive,
-            summaryLabel: turn.summaryLabel,
+            summaryLabel: turn.summaryLabel, notices: turn.notices,
             finalRemoteImageMessageIDs: turn.finalRemoteImageMessageIDs
         )
         box.item = .assistantTurn(patched)

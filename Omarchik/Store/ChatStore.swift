@@ -50,6 +50,8 @@ final class ChatStore {
     @ObservationIgnored var openGeneration = 0
     @ObservationIgnored var refreshTasks: [String: RefreshTask] = [:]
     @ObservationIgnored var pendingRefreshIntents: [String: RefreshIntent] = [:]
+    @ObservationIgnored var trailingFinalRefreshedRuns: [String] = []
+    @ObservationIgnored var refreshedNoticeKeys: [String] = []
     @ObservationIgnored var scheduledSessionsRefreshCount = 0
     @ObservationIgnored var incognitoKeys: Set<String> = []
     @ObservationIgnored var replacingCredentials = false
@@ -288,6 +290,8 @@ final class ChatStore {
         for entry in refreshTasks.values { entry.task.cancel() }
         refreshTasks.removeAll()
         pendingRefreshIntents.removeAll()
+        trailingFinalRefreshedRuns.removeAll()
+        refreshedNoticeKeys.removeAll()
         incognitoKeys.removeAll()
         hasLoadedServerSessions = false
         endReconnectGrace()

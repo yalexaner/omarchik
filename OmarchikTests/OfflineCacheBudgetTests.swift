@@ -129,4 +129,42 @@ struct OfflineCacheBudgetTests {
         let image = await cache.thumbnail(source: source, sessionKey: "newly-private", messageID: "m", in: context)
         #expect(image == nil)
     }
+
+    @Test func schemaVersionThreeForcesV2ReplacementAndPreservesDeliveryMirror() async throws {
+        #expect(CachedTranscript.currentSchemaVersion == 3)
+        let notice = ChatMessage(
+            role: "assistant", id: "seq10", content: [.text("Model switched.")],
+            idempotencyKey: "model-fallback:1", runId: "r1", stopReason: "stop",
+            provider: "openclaw", model: "delivery-mirror",
+            deliveryMirror: DeliveryMirror(kind: "model-fallback", fromModel: "A", toModel: "B", reason: "auth")
+        )
+
+        var v2Chat = Chat()
+        let v2Snapshot = CachedTranscript(
+            messages: [notice], deltaCursor: "d2", olderPage: .older("o2"), schemaVersion: 2
+        )
+        v2Chat.applyCachedBaseline(v2Snapshot)
+        #expect(v2Chat.forceReplaceWindow == true)
+        #expect(v2Chat.deltaCursor == nil)
+        #expect(v2Chat.olderPage == nil)
+
+        let root = FileManager.default.temporaryDirectory.appending(path: "cache-v3-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let cache = OfflineChatCache(root: root)
+        let ctx = try await cache.activate(try GatewayEndpoint("wss://example.com"), replacingCredentials: false)
+        await cache.storeTranscript(
+            CachedTranscript(messages: [notice], deltaCursor: "d3", olderPage: .older("o3")),
+            for: "s-v3", in: ctx
+        )
+        let loaded = try #require(await cache.transcript(for: "s-v3", in: ctx))
+        #expect(loaded.schemaVersion == 3)
+        #expect(loaded.messages == [notice])
+        #expect(loaded.messages.first?.isOperationalNotice == true)
+
+        var v3Chat = Chat()
+        v3Chat.applyCachedBaseline(loaded)
+        #expect(v3Chat.forceReplaceWindow == false)
+        #expect(v3Chat.deltaCursor == "d3")
+        #expect(v3Chat.olderPage == .older("o3"))
+    }
 }
