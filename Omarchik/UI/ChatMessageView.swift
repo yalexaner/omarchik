@@ -1,10 +1,13 @@
 import SwiftUI
+import UIKit
 
 struct UserMessageView: View {
     let message: ChatMessage
     var isConnected = true
     var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
+    var onSelectText: ((String) -> Void)?
+    var onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void = { $0() }
     var rowID = ""
     var uiState: ChatTranscriptUIState?
 
@@ -53,28 +56,54 @@ struct UserMessageView: View {
     @ViewBuilder
     private func userTextBubble(_ text: String, maxWidth: CGFloat) -> some View {
         let collapsible = isTruncated || isExpanded
-        let bubble = VStack(alignment: .trailing, spacing: 4) {
+        let bubble = userBubbleContent(text, collapsible: collapsible)
+
+        Group {
+            if collapsible {
+                Button {
+                    toggleExpanded()
+                } label: {
+                    bubble
+                }
+                .buttonStyle(.plain)
+                .accessibilityAction(named: isExpanded ? "Collapse" : "Expand") { toggleExpanded() }
+                .accessibilityHint(isExpanded ? "Double tap to collapse" : "Double tap to expand")
+            } else {
+                bubble
+            }
+        }
+        .contentShape(.contextMenuPreview, .rect(cornerRadius: 22, style: .continuous))
+        .contextMenu {
+            Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = text }
+            if let onSelectText {
+                Button("Select Text", systemImage: "text.cursor") { onSelectText(text) }
+            }
+        }
+        .frame(maxWidth: maxWidth, alignment: .trailing)
+    }
+
+    private func userBubbleContent(_ text: String, collapsible: Bool) -> some View {
+        VStack(alignment: .trailing, spacing: 4) {
             Text(text)
                 .lineLimit(isExpanded ? nil : 4)
-                .textSelection(.enabled)
+                .multilineTextAlignment(.leading)
                 .onGeometryChange(for: CGFloat.self) {
                     $0.size.height
                 } action: { height in
-                    if !isExpanded {
-                        clampedHeight = height
-                        updateTruncation()
-                    }
+                    if isExpanded { fullHeight = height } else { clampedHeight = height }
+                    updateTruncation()
                 }
                 .background {
                     Text(text)
-                        .lineLimit(nil)
+                        .lineLimit(isExpanded ? 4 : nil)
+                        .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                         .hidden()
                         .accessibilityHidden(true)
                         .onGeometryChange(for: CGFloat.self) {
                             $0.size.height
                         } action: { height in
-                            fullHeight = height
+                            if isExpanded { clampedHeight = height } else { fullHeight = height }
                             updateTruncation()
                         }
                 }
@@ -90,29 +119,21 @@ struct UserMessageView: View {
         .padding(.vertical, 10)
         .background(.secondary.opacity(0.14), in: .rect(cornerRadius: 22, style: .continuous))
         .contentShape(.rect(cornerRadius: 22, style: .continuous))
-        .frame(maxWidth: maxWidth, alignment: .trailing)
-
-        if collapsible {
-            bubble
-                .onTapGesture { toggleExpanded() }
-                .accessibilityAction(named: isExpanded ? "Collapse" : "Expand") { toggleExpanded() }
-                .accessibilityHint(isExpanded ? "Double tap to collapse" : "Double tap to expand")
-        } else {
-            bubble
-        }
     }
 
     private func updateTruncation() {
-        guard !isExpanded, clampedHeight > 0, fullHeight > 0 else { return }
+        guard clampedHeight > 0, fullHeight > 0 else { return }
         let truncated = fullHeight > clampedHeight + 1
         if isTruncated != truncated { isTruncated = truncated }
     }
 
     private func toggleExpanded() {
-        if !rowID.isEmpty, let uiState {
-            uiState.toggleUserBubbleExpanded(rowID: rowID)
-        } else {
-            localExpanded.toggle()
+        onAnimatedRowResize {
+            if !rowID.isEmpty, let uiState {
+                uiState.toggleUserBubbleExpanded(rowID: rowID)
+            } else {
+                localExpanded.toggle()
+            }
         }
     }
 }
@@ -180,6 +201,7 @@ struct AssistantTurnView: View {
     var isConnected = true
     var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
+    var onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void = { $0() }
     var uiState: ChatTranscriptUIState?
     @State private var localLiveExpanded = false
     @State private var localCompletedExpanded = false
@@ -235,7 +257,8 @@ struct AssistantTurnView: View {
                 TurnWorkTrailView(
                     rowID: turn.id, steps: turn.workSteps,
                     liveActivity: AssistantTurnPresentation.visibleLiveActivity(in: live),
-                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage, uiState: uiState
+                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage,
+                    onAnimatedRowResize: onAnimatedRowResize, uiState: uiState
                 )
             }
         } else if let summary = turn.summaryLabel {
@@ -243,7 +266,8 @@ struct AssistantTurnView: View {
             if completedExpanded {
                 TurnWorkTrailView(
                     rowID: turn.id, steps: turn.workSteps, liveActivity: [],
-                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage, uiState: uiState
+                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage,
+                    onAnimatedRowResize: onAnimatedRowResize, uiState: uiState
                 )
             }
         }
@@ -263,7 +287,7 @@ struct AssistantTurnView: View {
         let canExpand = AssistantTurnPresentation.canExpandLive(turn, live: live)
         return Button {
             guard canExpand else { return }
-            withAnimation(.easeInOut(duration: 0.16)) {
+            onAnimatedRowResize {
                 if let uiState {
                     uiState.toggleLiveExpanded(turnID: turn.id)
                 } else {
@@ -290,7 +314,7 @@ struct AssistantTurnView: View {
 
     private func completedDisclosureHeader(_ summary: String) -> some View {
         Button {
-            withAnimation(.easeInOut(duration: 0.16)) {
+            onAnimatedRowResize {
                 if let uiState {
                     uiState.toggleCompletedExpanded(turnID: turn.id)
                 } else {
@@ -317,6 +341,7 @@ struct StandaloneMessageView: View {
     var isConnected = true
     var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
+    var onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void = { $0() }
     var rowID = ""
     var uiState: ChatTranscriptUIState?
 
@@ -354,7 +379,8 @@ struct StandaloneMessageView: View {
                             let toolKey =
                                 rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: child)
                             ExpandableToolRow(
-                                kind: kind, name: name, detail: detail, stateKey: toolKey, uiState: uiState
+                                kind: kind, name: name, detail: detail, stateKey: toolKey,
+                                uiState: uiState, onAnimatedRowResize: onAnimatedRowResize
                             )
                         default:
                             EmptyView()
@@ -363,32 +389,6 @@ struct StandaloneMessageView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        }
-    }
-}
-
-struct Thumbnail: View {
-    let data: Data
-    let pixels: Int
-    @State private var preview: CGImage?
-
-    private struct Key: Equatable {
-        let data: Data
-        let pixels: Int
-    }
-
-    var body: some View {
-        Group {
-            if let preview {
-                Image(decorative: preview, scale: 1).resizable().accessibilityLabel("Attached image")
-            } else {
-                Image(systemName: "photo").foregroundStyle(.secondary)
-            }
-        }
-        .task(id: Key(data: data, pixels: pixels)) {
-            preview = nil
-            let image = await ChatThumbnailCache.shared.image(data, pixels: pixels)
-            if !Task.isCancelled { preview = image }
         }
     }
 }

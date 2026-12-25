@@ -14,6 +14,7 @@ struct ChatTranscriptCollectionView: UIViewControllerRepresentable {
     let uiState: ChatTranscriptUIState
     let loadImage: ChatImageFetch
     let onOpenImage: (PresentedChatImage) -> Void
+    var onSelectText: (String) -> Void = { _ in }
     let onLoadEarlier: () -> Void
     let onRefresh: @Sendable () async -> Void
     let onConsumeLocalSendIntent: (UUID) -> Void
@@ -84,6 +85,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     var recoveryTask: Task<Void, Never>?
     var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
+    var onSelectText: ((String) -> Void)?
     var onLoadEarlier: (() -> Void)?
     private var onRefresh: (@Sendable () async -> Void)?
     var onConsumeLocalSendIntent: ((UUID) -> Void)?
@@ -148,12 +150,11 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
             return
         }
         pendingConfig = nil
-        loadImage = config.loadImage
-        onOpenImage = config.onOpenImage
-        onLoadEarlier = config.onLoadEarlier
-        onRefresh = config.onRefresh
-        onConsumeLocalSendIntent = config.onConsumeLocalSendIntent
-        onReturnButtonVisibilityChange = config.onReturnButtonVisibilityChange
+        (loadImage, onOpenImage, onSelectText) = (config.loadImage, config.onOpenImage, config.onSelectText)
+        (onLoadEarlier, onRefresh) = (config.onLoadEarlier, config.onRefresh)
+        (onConsumeLocalSendIntent, onReturnButtonVisibilityChange) = (
+            config.onConsumeLocalSendIntent, config.onReturnButtonVisibilityChange
+        )
         hasCompletedInitialLoad = config.chat.hasCompletedInitialLoad
         hasMeasuredComposerInset = config.hasMeasuredComposerInset
         hasActiveRunOrSend = config.chat.run != nil || config.chat.sending
@@ -233,8 +234,8 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         activeCorrectionPasses = 0
         scrollState.cancelOperation()
         collectionView?.onLayoutSubviews = nil
-        (loadImage, onOpenImage, onLoadEarlier, onRefresh) = (nil, nil, nil, nil)
-        (onConsumeLocalSendIntent, onReturnButtonVisibilityChange) = (nil, nil)
+        (loadImage, onOpenImage, onSelectText, onLoadEarlier) = (nil, nil, nil, nil)
+        (onRefresh, onConsumeLocalSendIntent, onReturnButtonVisibilityChange) = (nil, nil, nil)
     }
 
     private func finishApplyAfterSnapshot() {

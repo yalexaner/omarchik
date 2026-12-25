@@ -195,6 +195,95 @@ struct TranscriptViewportAndImageStateTests {
     }
 
     @MainActor
+    @Test func animateRowResizeGuardsDetachedApplyingSnapshotAndTornDown() async throws {
+        let state = ChatTranscriptUIState()
+        let detached = ChatTranscriptViewController(uiState: state)
+        detached.loadViewIfNeeded()
+        var chat = Chat()
+        chat.hasCompletedInitialLoad = true
+        chat.messages = [ChatMessage(role: "user", id: "u1", content: [.text("Line 1\n2\n3\n4\n5")])]
+        detached.apply(makeConfig(scope: "c1::s1", state: state, chat: chat, reduceMotion: false))
+        try await awaitSettled(detached)
+        let rowID = try #require(detached.lastItemIDs.first)
+        let cellID = ChatTranscriptViewController.CellID.row(scope: "c1::s1", id: rowID)
+
+        // Detached (window == nil): runs mutation directly with no batch update crash.
+        #expect(detached.collectionView?.window == nil)
+        detached.animateRowResize(rowID: cellID) { state.toggleUserBubbleExpanded(rowID: rowID) }
+        #expect(state.isUserBubbleExpanded(rowID: rowID))
+
+        // Attached, isApplyingSnapshot == true: runs mutation directly without conflicting batch update.
+        let (controller, window) = makeController(state: state)
+        defer { tearDown(controller, window: window) }
+        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat, reduceMotion: false))
+        try await awaitSettled(controller)
+        controller.isApplyingSnapshot = true
+        controller.animateRowResize(rowID: cellID) { state.toggleUserBubbleExpanded(rowID: rowID) }
+        controller.isApplyingSnapshot = false
+        #expect(!state.isUserBubbleExpanded(rowID: rowID))
+
+        // Torn down: runs mutation directly with no crash.
+        controller.teardown()
+        controller.animateRowResize(rowID: cellID) { state.toggleUserBubbleExpanded(rowID: rowID) }
+        #expect(state.isUserBubbleExpanded(rowID: rowID))
+    }
+
+    @MainActor
+    @Test func animateRowResizeAttachedPreservesScrollAndWiresOnSelectText() async throws {
+        let state = ChatTranscriptUIState()
+        let (controller, window) = makeController(state: state)
+        defer { tearDown(controller, window: window) }
+        let listView = try #require(controller.collectionView)
+
+        var selectedTexts: [String] = []
+        let chat = makeMultiTurnChat(turns: 8)
+        let applyConfig: (Bool) -> Void = { reduceMotion in
+            controller.apply(
+                self.makeConfig(
+                    scope: "c1::s1", state: state, chat: chat, reduceMotion: reduceMotion,
+                    onSelectText: { selectedTexts.append($0) }
+                )
+            )
+        }
+        applyConfig(true)
+        try await awaitSettled(controller)
+        listView.layoutIfNeeded()
+
+        controller.onSelectText?("User bubble text")
+        #expect(selectedTexts == ["User bubble text"])
+
+        let viewport = controller.currentViewport(listView)
+        let readingOffset = min(viewport.maximumOffsetY, viewport.minimumOffsetY + 80)
+        listView.setContentOffset(CGPoint(x: 0, y: readingOffset), animated: false)
+        listView.layoutIfNeeded()
+
+        let visibleTurns = listView.indexPathsForVisibleItems.sorted().compactMap { path -> (IndexPath, String)? in
+            if case .row(_, let id) = controller.dataSource?.itemIdentifier(for: path), id.hasPrefix("run:") {
+                return (path, id)
+            }
+            return nil
+        }
+        let (turnPath, turnRowID) = try #require(visibleTurns.first)
+        let cellID = ChatTranscriptViewController.CellID.row(scope: "c1::s1", id: turnRowID)
+        #expect(listView.cellForItem(at: turnPath) != nil)
+        let collapsedHeight = try #require(listView.layoutAttributesForItem(at: turnPath)?.frame.height)
+
+        controller.animateRowResize(rowID: cellID) { state.toggleCompletedExpanded(turnID: turnRowID) }
+        #expect(state.isCompletedExpanded(turnID: turnRowID))
+        let expandedHeight = try #require(listView.layoutAttributesForItem(at: turnPath)?.frame.height)
+        #expect(expandedHeight > collapsedHeight && abs(listView.contentOffset.y - readingOffset) <= 1.0)
+
+        applyConfig(false)
+        controller.animateRowResize(rowID: cellID) { state.toggleCompletedExpanded(turnID: turnRowID) }
+        #expect(!state.isCompletedExpanded(turnID: turnRowID))
+        let recollapsedHeight = try #require(listView.layoutAttributesForItem(at: turnPath)?.frame.height)
+        #expect(recollapsedHeight < expandedHeight && abs(listView.contentOffset.y - readingOffset) <= 1.0)
+
+        controller.teardown()
+        #expect(controller.onSelectText == nil)
+    }
+
+    @MainActor
     @Test func rolledBackTurnTwoAfterIdleAlignmentClearsPhantomSpacer() async throws {
         let state = ChatTranscriptUIState()
         let (controller, window) = makeController(state: state)
@@ -242,13 +331,14 @@ struct TranscriptViewportAndImageStateTests {
     @MainActor
     private func makeConfig(
         scope: String, state: ChatTranscriptUIState, chat: Chat,
-        jumpNonce: Int = 0, intent: LocalSendIntent? = nil
+        jumpNonce: Int = 0, intent: LocalSendIntent? = nil,
+        reduceMotion: Bool = true, onSelectText: @escaping (String) -> Void = { _ in }
     ) -> ChatTranscriptCollectionView {
         ChatTranscriptCollectionView(
             scopeKey: scope, chat: chat, isConnected: true,
             hasMeasuredComposerInset: true, composerInset: 60,
-            jumpToBottomNonce: jumpNonce, pendingLocalSendIntent: intent, reduceMotion: true, uiState: state,
-            loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {},
+            jumpToBottomNonce: jumpNonce, pendingLocalSendIntent: intent, reduceMotion: reduceMotion, uiState: state,
+            loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onSelectText: onSelectText, onLoadEarlier: {},
             onRefresh: {}, onConsumeLocalSendIntent: { _ in }, onReturnButtonVisibilityChange: { _ in }
         )
     }

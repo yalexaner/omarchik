@@ -285,3 +285,29 @@ struct ChatImageTile: View {
             .accessibilityLabel("Image attachment")
     }
 }
+
+struct Thumbnail: View {
+    let data: Data
+    let pixels: Int
+    @State private var preview: CGImage?
+
+    private struct Key: Equatable {
+        let data: Data
+        let pixels: Int
+    }
+
+    var body: some View {
+        Group {
+            if let preview {
+                Image(decorative: preview, scale: 1).resizable().accessibilityLabel("Attached image")
+            } else {
+                Image(systemName: "photo").foregroundStyle(.secondary)
+            }
+        }
+        .task(id: Key(data: data, pixels: pixels)) {
+            preview = nil
+            let image = await ChatThumbnailCache.shared.image(data, pixels: pixels)
+            if !Task.isCancelled { preview = image }
+        }
+    }
+}
