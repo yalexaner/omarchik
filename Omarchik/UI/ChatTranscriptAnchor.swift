@@ -96,18 +96,18 @@ extension ChatTranscriptViewController {
                 Task { @MainActor [weak self] in
                     guard let self, !self.isTornDown else { return }
                     self.isApplyingSnapshot = false
-                    if let pending = self.pendingConfig, pending.scopeKey != self.lastScopeKey {
+                    if let next = self.nextPendingConfig, next.scopeKey != self.lastScopeKey {
                         self.pendingConfig = nil
-                        self.apply(pending)
+                        self.apply(next)
                         return
                     }
-                    if completion != nil || self.pendingConfig == nil {
+                    if completion != nil || self.nextPendingConfig == nil {
                         listView.layoutIfNeeded()
                     }
                     completion?()
-                    if !self.isApplyingSnapshot, let pending = self.pendingConfig {
+                    if !self.isApplyingSnapshot, let next = self.nextPendingConfig {
                         self.pendingConfig = nil
-                        self.apply(pending)
+                        self.apply(next)
                     }
                 }
             }
@@ -137,7 +137,7 @@ extension ChatTranscriptViewController {
     func clearSettledSpacerIfSafe() {
         guard !hasActiveRunOrSend, footerSpacerHeight > 0, let anchorBottomY = spacerAnchor?.bottomY,
             scrollState.operation == .idle, !scrollState.isUserDragging,
-            !isApplyingSnapshot, pendingConfig == nil,
+            !isApplyingSnapshot, nextPendingConfig == nil,
             let listView = collectionView, !listView.isDragging, !listView.isDecelerating
         else { return }
         listView.layoutIfNeeded()
@@ -255,7 +255,7 @@ extension ChatTranscriptViewController {
     }
 
     func processQueuedSendIntentIfReady() {
-        guard let queued = queuedSendIntent, !isApplyingSnapshot, pendingConfig == nil,
+        guard let queued = queuedSendIntent, !isApplyingSnapshot, nextPendingConfig == nil,
             let listView = collectionView
         else { return }
         if queued.scopeKey != lastScopeKey || queued.interactionGeneration != scrollState.userInteractionGeneration {
@@ -339,7 +339,7 @@ extension ChatTranscriptViewController {
 
     func alignActiveLocalSendIfNeeded(in listView: UICollectionView) {
         guard case .localSend(let attemptID, let rowID) = scrollState.operation,
-            !isApplyingSnapshot, pendingConfig == nil,
+            !isApplyingSnapshot, nextPendingConfig == nil,
             let measured = measuredSendTarget(rowID: rowID, in: listView)
         else { return }
         let expectedScope = lastScopeKey
@@ -377,7 +377,7 @@ extension ChatTranscriptViewController {
                     self.scrollState.userInteractionGeneration == interactionGen,
                     let listView = self.collectionView
                 else { return }
-                if !self.isApplyingSnapshot, self.pendingConfig == nil {
+                if !self.isApplyingSnapshot, self.nextPendingConfig == nil {
                     listView.layoutIfNeeded()
                     self.alignActiveLocalSendIfNeeded(in: listView)
                 }

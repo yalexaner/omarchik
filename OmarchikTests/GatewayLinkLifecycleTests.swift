@@ -275,6 +275,60 @@ struct GatewayLinkLifecycleTests {
         #expect(first.isClosed)
     }
 
+    @MainActor
+    @Test(.timeLimit(.minutes(1))) func backgroundPausesReconnectGraceAndPreservesSceneState() async throws {
+        let (first, second) = (ProbeSocket(), ProbeSocket())
+        let pool = Mutex([first, second])
+        let gate = LatchedGate()
+        let sleepCount = Mutex(0)
+        let suite = "omarchik.grace.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let cacheRoot = FileManager.default.temporaryDirectory.appending(path: "omarchik-grace-\(UUID().uuidString)")
+        let endpoint = try GatewayEndpoint("wss://example.com")
+        defaults.set(endpoint.url.absoluteString, forKey: "gateway.url")
+        let creds = TestCredentials()
+        creds.save(Data("REDACTED_TEST_TOKEN".utf8), account: DeviceIdentity.tokenAccount(origin: endpoint.origin))
+        let client = GatewayClient(credentials: creds) { _ in
+            pool.withLock { $0.isEmpty ? ProbeSocket() : $0.removeFirst() }
+        }
+        let store = ChatStore(
+            gateway: client, diagnostics: SilentDiagnostics(), cache: OfflineChatCache(root: cacheRoot),
+            defaults: defaults, reconnectGraceDuration: .seconds(5),
+            graceSleeper: { _ in
+                sleepCount.withLock { $0 += 1 }
+                try await gate.wait()
+            }
+        )
+        let runner = Task { await store.start() }
+        defer {
+            runner.cancel()
+            await runner.value
+            await client.stop()
+            gate.release()
+            for socket in [first, second] { socket.close() }
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: cacheRoot)
+        }
+        try await finishHandshake(first)
+        try await waitMain { store.connectionState == .connected }
+        await store.sceneChanged(isActive: false).value
+        try await waitMain { store.connectionState == .connecting }
+        #expect(!store.isSceneActive && store.reconnectGraceActive && store.graceTask == nil)
+        #expect(sleepCount.withLock { $0 } == 0)
+        await store.sceneChanged(isActive: true).value
+        try await waitMain { sleepCount.withLock { $0 } == 1 }
+        #expect(store.isSceneActive && store.reconnectGraceActive && store.graceTask != nil)
+        gate.release()
+        try await waitMain { !store.reconnectGraceActive }
+        #expect(store.connectionBannerState == .offline("Connecting"))
+        await store.sceneChanged(isActive: false).value
+        #expect(!store.isSceneActive && !store.reconnectGraceActive && store.graceTask == nil)
+        store.resetChats()
+        #expect(!store.isSceneActive)
+        await store.sceneChanged(isActive: true).value
+        #expect(store.isSceneActive && !store.reconnectGraceActive)
+    }
+
     private func waitForCompletion(_ task: Task<Void, Never>) async throws {
         let (completion, signal) = AsyncStream<Void>.makeStream()
         let relay = Task {
@@ -326,6 +380,15 @@ struct GatewayLinkLifecycleTests {
     private func waitUntil(_ condition: () async -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while await !condition() {
+            if ContinuousClock.now >= deadline { throw GatewayError.timedOut }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    @MainActor
+    private func waitMain(_ condition: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition() {
             if ContinuousClock.now >= deadline { throw GatewayError.timedOut }
             try await Task.sleep(for: .milliseconds(5))
         }

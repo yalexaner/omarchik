@@ -41,6 +41,7 @@ final class ChatStore {
     @ObservationIgnored var listVersion = UUID()
     @ObservationIgnored private var creationID = UUID()
     @ObservationIgnored var hasConnectedThisSession = false
+    @ObservationIgnored var isSceneActive = true
     @ObservationIgnored var graceTask: Task<Void, Never>?
     @ObservationIgnored private var sceneRevision = 0
     @ObservationIgnored var backgroundEpoch = 0
@@ -204,13 +205,20 @@ final class ChatStore {
 
     @discardableResult
     func sceneChanged(isActive: Bool) -> Task<Void, Never> {
+        isSceneActive = isActive
         sceneRevision += 1
         let revision = sceneRevision
         if isActive {
             activatedForegroundEpoch = backgroundEpoch
+            if connectionState == .connecting, reconnectGraceActive, graceTask == nil {
+                startReconnectGrace()
+            } else if connectionState == .connected, reconnectGraceActive {
+                endReconnectGrace()
+            }
             diagnostics.record(.lifecycle(.foreground))
         } else {
             backgroundEpoch += 1
+            pauseReconnectGrace()
             diagnostics.record(.lifecycle(.background))
         }
         return Task { await gateway.setSceneActive(isActive, revision: revision) }

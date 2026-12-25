@@ -48,11 +48,13 @@ struct ChatView: View {
         .navigationTitle(session.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if store.connectionBannerState != .hidden {
-                ToolbarItem(placement: .topBarTrailing) {
+            let showsStatusPill = store.connectionBannerState != .hidden
+            ToolbarItem(placement: .topBarTrailing) {
+                if showsStatusPill {
                     ConnectionStatusPill(state: store.connectionBannerState)
                 }
             }
+            .sharedBackgroundVisibility(showsStatusPill ? .automatic : .hidden)
         }
         .task(id: session.key) { await store.open(session.key) }
         .onDisappear { store.close(session.key) }

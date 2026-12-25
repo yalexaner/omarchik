@@ -25,9 +25,9 @@ struct ConnectionStatusPill: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .glassEffect(.regular, in: .capsule)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .fixedSize()
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(accessibilityLabel(fallback: label))
         }

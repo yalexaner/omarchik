@@ -113,9 +113,11 @@ extension ChatStore {
 
     func startReconnectGrace() {
         graceTask?.cancel()
+        graceTask = nil
         let token = UUID()
         graceToken = token
         setReconnectGrace(true)
+        guard isSceneActive else { return }
         let version = connectionVersion
         let duration = reconnectGraceDuration
         let sleeper = graceSleeper
@@ -129,6 +131,15 @@ extension ChatStore {
             self.setReconnectGrace(false)
             self.graceTask = nil
         }
+    }
+
+    func pauseReconnectGrace() {
+        graceTask?.cancel()
+        graceTask = nil
+        graceToken = UUID()
+        let shouldPreserveGrace =
+            reconnectGraceActive || (connectionState == .connected && hasConnectedThisSession)
+        setReconnectGrace(shouldPreserveGrace)
     }
 
     func endReconnectGrace() {
