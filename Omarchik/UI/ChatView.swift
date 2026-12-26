@@ -15,6 +15,7 @@ struct ChatView: View {
     @State private var selectableText: SelectableTextItem?
     @State private var uiState = ChatTranscriptUIState()
     @State private var measuredComposerHeight: CGFloat?
+    @State private var restingComposerHeight: CGFloat?
 
     var body: some View {
         let chat = store.chat(session.key)
@@ -30,6 +31,7 @@ struct ChatView: View {
             isConnected: isConnected,
             hasMeasuredComposerInset: measuredComposerHeight != nil,
             composerInset: measuredComposerHeight ?? 60,
+            restingComposerInset: restingComposerHeight,
             pendingLocalSendIntent: sessionSendIntent,
             uiState: uiState,
             loadImage: { source, messageID, variant in
@@ -42,16 +44,23 @@ struct ChatView: View {
             onConsumeLocalSendIntent: { store.consumeLocalSendIntent($0) }
         )
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            ChatComposerView(session: session, store: store, diagnostics: diagnostics)
-                .id(session.key)
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.height
-                } action: { height in
-                    let rounded = (height * 2).rounded() / 2
-                    if measuredComposerHeight.map({ abs($0 - rounded) >= 0.5 }) ?? true {
-                        measuredComposerHeight = rounded
+            ChatComposerView(
+                session: session, store: store, diagnostics: diagnostics,
+                onRestingHeightChange: { resting in
+                    if restingComposerHeight.map({ abs($0 - resting) >= 0.5 }) ?? true {
+                        restingComposerHeight = resting
                     }
                 }
+            )
+            .id(session.key)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                let rounded = (height * 2).rounded() / 2
+                if measuredComposerHeight.map({ abs($0 - rounded) >= 0.5 }) ?? true {
+                    measuredComposerHeight = rounded
+                }
+            }
         }
         .navigationTitle(session.name)
         .navigationBarTitleDisplayMode(.inline)

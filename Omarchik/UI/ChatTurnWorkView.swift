@@ -20,6 +20,15 @@ enum AssistantTurnPresentation {
         return text
     }
 
+    static func terminalProse(for turn: AssistantTurn) -> [String] {
+        let text = visibleFinalBlocks(in: turn.finalMessage).compactMap { block -> String? in
+            if case .text(let value) = block { return value }
+            return nil
+        }
+        if text.isEmpty, let fallback = fallbackProse(for: turn) { return [fallback] }
+        return text
+    }
+
     static func isAborted(_ turn: AssistantTurn) -> Bool {
         turn.liveState?.endState == .aborted || turn.finalMessage?.stopReason == "aborted"
     }

@@ -298,7 +298,10 @@ struct TranscriptViewportAndImageStateTests {
         controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat, intent: intent2))
         try await awaitSettled(controller)
         #expect(controller.scrollState.operation == .idle)
-        #expect(controller.footerSpacerHeight > 0 && controller.spacerAnchor?.rowID == turn2.presentationID)
+        #expect(
+            controller.footerSpacerHeight > 0 && controller.spacerAnchor?.rowID == turn2.presentationID
+                && controller.spacerAnchor?.sendGeneration == controller.scrollState.userInteractionGeneration
+        )
 
         chat.removeLocalTurn(draftID: turn2.draftID)
         controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat))
