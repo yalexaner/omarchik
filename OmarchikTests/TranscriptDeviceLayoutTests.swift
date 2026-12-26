@@ -341,4 +341,57 @@ struct TranscriptDeviceLayoutTests {
         }
         #expect(controller.passiveFlush.deferredDuringExplicitResize.isEmpty)
     }
+
+    @Test @MainActor func sameIDUserReplacementKeepsExpansionAndTallerButtonClearance() async throws {
+        let state = ChatTranscriptUIState()
+        let (controller, window) = makeController(state: state)
+        defer { tearDown(controller, window: window) }
+        let listView = try #require(controller.collectionView)
+
+        let fourLines = (1...4).map { "Line \($0) fits." }.joined(separator: "\n")
+        let sixLines = (1...6).map { "Line \($0) of optimistic user prompt." }.joined(separator: "\n")
+        let sixNormalized = (1...6).map { "Line \($0) of echoed user prompt." }.joined(separator: "\n")
+        let sevenLines = (1...7).map { "Line \($0) of longer echoed user prompt." }.joined(separator: "\n")
+        var chat = Chat(hasCompletedInitialLoad: true)
+        chat.messages = [ChatMessage(role: "user", id: "u-four", content: [.text(fourLines)])]
+        chat.upsertLocalTurn(LocalUserTurn(draftID: "d-same", text: sixLines, imagePreviews: []))
+        controller.apply(makeConfig(state: state, chat: chat))
+        try await awaitSettled(controller)
+
+        let fourPath = try #require(
+            controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: controller.lastItemIDs[0])))
+        let rowID = try #require(controller.lastItemIDs.last)
+        let path = try #require(controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: rowID)))
+        try await waitUntil {
+            listView.layoutIfNeeded()
+            let fourH = listView.layoutAttributesForItem(at: fourPath)?.frame.height ?? 0
+            let sixH = listView.layoutAttributesForItem(at: path)?.frame.height ?? 0
+            return fourH > 70 && sixH > fourH + 8
+        }
+        let fourHeight = try #require(listView.layoutAttributesForItem(at: fourPath)?.frame.height)
+        let collapsedWithChevron = try #require(listView.layoutAttributesForItem(at: path)?.frame.height)
+
+        // Equal-line normalized echo AND 6->7 line echo under same rowID must keep chevron (height > 4-line height).
+        for echoed in [sixNormalized, sevenLines] {
+            chat.messages = [
+                ChatMessage(role: "user", id: "u-four", content: [.text(fourLines)]),
+                ChatMessage(role: "user", id: "u-echo", content: [.text(echoed)], idempotencyKey: "d-same:user")
+            ]
+            chat.localTurns = []
+            controller.apply(makeConfig(state: state, chat: chat))
+            try await awaitSettled(controller)
+            try await Task.sleep(for: .milliseconds(30))
+            listView.layoutIfNeeded()
+            let echoedHeight = try #require(listView.layoutAttributesForItem(at: path)?.frame.height)
+            #expect(controller.lastItemIDs.last == rowID && echoedHeight > fourHeight + 8)
+            #expect(abs(echoedHeight - collapsedWithChevron) <= 1.5)
+        }
+
+        // Dynamic Type taller return button (64 pt) increases reveal clearance from 68 pt to 88 pt.
+        let view = TranscriptViewport(offsetY: 100, boundsHeight: 600, bottomInset: 60, contentHeight: 1_200)
+        #expect(
+            TranscriptBubbleRevealGeometry.targetOffsetY(
+                bubbleMinY: 400, bubbleMaxY: 600, viewport: view, isReturnButtonVisible: true, returnButtonHeight: 64
+            ) == 148)
+    }
 }

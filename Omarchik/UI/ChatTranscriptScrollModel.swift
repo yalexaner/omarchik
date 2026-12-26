@@ -23,6 +23,104 @@ struct TranscriptPendingJump: Sendable {
     let interactionGeneration: Int
 }
 
+struct UserBubbleToggleState: Equatable, Sendable {
+    private(set) var toggleToken = 0
+    private(set) var isCollapsing = false
+
+    mutating func nextToken() -> Int {
+        toggleToken += 1
+        return toggleToken
+    }
+
+    mutating func applyMutation(isExpanding: Bool, animated: Bool, reduceMotion: Bool) {
+        isCollapsing = animated && !isExpanding && !reduceMotion
+    }
+
+    @discardableResult
+    mutating func complete(token: Int) -> Bool {
+        guard toggleToken == token else { return false }
+        isCollapsing = false
+        return true
+    }
+
+    mutating func reset() {
+        toggleToken += 1
+        isCollapsing = false
+    }
+}
+
+struct UserBubbleRevealTarget: Sendable {
+    let rowID: TranscriptCellID
+    let scopeKey: String
+    let interactionGeneration: Int
+}
+
+@MainActor
+struct UserBubbleResizeRequest {
+    let isExpanding: Bool
+    let textBubbleTopOffset: CGFloat
+    let mutate: @MainActor (Bool) -> Void
+    let onComplete: @MainActor () -> Void
+
+    func runImmediate() {
+        mutate(false)
+        onComplete()
+    }
+}
+
+@MainActor
+final class ResizeCompletionBarrier {
+    private var remaining: Int
+    private let action: @MainActor () -> Void
+
+    init(expected: Int, action: @escaping @MainActor () -> Void) {
+        self.remaining = expected
+        self.action = action
+    }
+
+    func arrive() {
+        guard remaining > 0 else { return }
+        remaining -= 1
+        if remaining == 0 { action() }
+    }
+}
+
+enum TranscriptBubbleRevealGeometry {
+    static let verticalMargin: CGFloat = 12
+    static let pillHeight: CGFloat = 44
+
+    static func targetOffsetY(
+        bubbleMinY: CGFloat,
+        bubbleMaxY: CGFloat,
+        viewport: TranscriptViewport,
+        isReturnButtonVisible: Bool,
+        returnButtonHeight: CGFloat = pillHeight
+    ) -> CGFloat? {
+        guard viewport.isLaidOut, bubbleMaxY > bubbleMinY else { return nil }
+        let unobscuredMinY = viewport.offsetY + viewport.topInset
+        let unobscuredMaxY = viewport.unobscuredBottomY
+        let reservesPill = isReturnButtonVisible || viewport.realContentEndY > unobscuredMaxY + 0.5
+        let effectivePill = max(pillHeight, returnButtonHeight)
+        let bottomClearance = reservesPill ? (verticalMargin + effectivePill + verticalMargin) : verticalMargin
+        let visibleTop = unobscuredMinY + verticalMargin
+        let visibleBottom = unobscuredMaxY - bottomClearance
+        let availableHeight = max(0, visibleBottom - visibleTop)
+        let bubbleHeight = bubbleMaxY - bubbleMinY
+
+        let delta: CGFloat
+        if bubbleHeight > availableHeight || bubbleMinY < visibleTop {
+            delta = bubbleMinY - visibleTop
+        } else if bubbleMaxY > visibleBottom {
+            delta = bubbleMaxY - visibleBottom
+        } else {
+            return nil
+        }
+
+        let target = min(viewport.maximumOffsetY, max(viewport.minimumOffsetY, viewport.offsetY + delta))
+        return abs(target - viewport.offsetY) > 0.5 ? target : nil
+    }
+}
+
 @MainActor
 struct PassiveRowFlushState {
     var pendingRows: Set<TranscriptCellID> = []

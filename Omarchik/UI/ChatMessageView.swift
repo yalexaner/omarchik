@@ -8,19 +8,25 @@ struct UserMessageView: View {
     var onOpenImage: ((PresentedChatImage) -> Void)?
     var onSelectText: ((String) -> Void)?
     var onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void = { $0() }
+    var onUserBubbleResize: ((UserBubbleResizeRequest) -> Void)?
     var rowID = ""
     var uiState: ChatTranscriptUIState?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var localExpanded = false
-    @State private var isTruncated = false
     @State private var clampedHeight: CGFloat = 0
     @State private var fullHeight: CGFloat = 0
     @State private var rowWidth: CGFloat = 0
+    @State private var imageStripHeight: CGFloat = 0
+    @State private var toggleState = UserBubbleToggleState()
 
     private var isExpanded: Bool {
         if !rowID.isEmpty, let uiState { return uiState.isUserBubbleExpanded(rowID: rowID) }
         return localExpanded
     }
+
+    private var hasMeasuredHeights: Bool { clampedHeight > 0 && fullHeight > 0 }
+    private var isTruncated: Bool { hasMeasuredHeights && fullHeight > clampedHeight + 1 }
 
     var body: some View {
         let parts = ChatMessageParts(message.content, messageID: message.id)
@@ -32,16 +38,24 @@ struct UserMessageView: View {
             return nil
         }.joined(separator: "\n\n")
         let bubbleMaxWidth = rowWidth > 0 ? rowWidth * 0.75 : 280
+        let textBubbleTopOffset = parts.images.isEmpty || imageStripHeight <= 0 ? 0 : imageStripHeight + 4
 
         HStack {
             Spacer(minLength: 0)
             VStack(alignment: .trailing, spacing: 4) {
-                ChatImageStripView(
-                    images: parts.images, isConnected: isConnected, loadImage: loadImage,
-                    onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
-                )
+                if !parts.images.isEmpty {
+                    ChatImageStripView(
+                        images: parts.images, isConnected: isConnected, loadImage: loadImage,
+                        onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
+                    )
+                    .onGeometryChange(for: CGFloat.self) {
+                        $0.size.height
+                    } action: { height in
+                        if abs(imageStripHeight - height) >= 0.5 { imageStripHeight = height }
+                    }
+                }
                 if !consolidatedText.isEmpty {
-                    userTextBubble(consolidatedText, maxWidth: bubbleMaxWidth)
+                    userTextBubble(consolidatedText, maxWidth: bubbleMaxWidth, topOffset: textBubbleTopOffset)
                 }
             }
         }
@@ -51,62 +65,49 @@ struct UserMessageView: View {
         } action: { width in
             if abs(rowWidth - width) >= 0.5 { rowWidth = width }
         }
+        .onChange(of: rowID) { _, _ in resetTransientResizeState() }
+        .onChange(of: reduceMotion) { _, enabled in if enabled { resetTransientResizeState() } }
+        .onDisappear { resetTransientResizeState() }
     }
 
-    @ViewBuilder
-    private func userTextBubble(_ text: String, maxWidth: CGFloat) -> some View {
+    private func userTextBubble(_ text: String, maxWidth: CGFloat, topOffset: CGFloat) -> some View {
         let collapsible = isTruncated || isExpanded
-        let bubble = userBubbleContent(text, collapsible: collapsible)
-
-        Group {
-            if collapsible {
-                Button {
-                    toggleExpanded()
-                } label: {
-                    bubble
+        return userBubbleContent(text, maxWidth: maxWidth, collapsible: collapsible)
+            .simultaneousGesture(
+                TapGesture().onEnded { toggleExpanded(topOffset: topOffset) }, isEnabled: collapsible
+            )
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(collapsible ? .isButton : [])
+            .accessibilityHint(collapsible ? (isExpanded ? "Double tap to collapse" : "Double tap to expand") : "")
+            .accessibilityActions {
+                if collapsible { Button(isExpanded ? "Collapse" : "Expand") { toggleExpanded(topOffset: topOffset) } }
+            }
+            .contentShape(.contextMenuPreview, .rect(cornerRadius: 22, style: .continuous))
+            .contextMenu {
+                Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = text }
+                if let onSelectText {
+                    Button("Select Text", systemImage: "text.cursor") { onSelectText(text) }
                 }
-                .buttonStyle(.plain)
-                .accessibilityAction(named: isExpanded ? "Collapse" : "Expand") { toggleExpanded() }
-                .accessibilityHint(isExpanded ? "Double tap to collapse" : "Double tap to expand")
-            } else {
-                bubble
             }
-        }
-        .contentShape(.contextMenuPreview, .rect(cornerRadius: 22, style: .continuous))
-        .contextMenu {
-            Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = text }
-            if let onSelectText {
-                Button("Select Text", systemImage: "text.cursor") { onSelectText(text) }
-            }
-        }
-        .frame(maxWidth: maxWidth, alignment: .trailing)
+            .frame(maxWidth: maxWidth, alignment: .trailing)
     }
 
-    private func userBubbleContent(_ text: String, collapsible: Bool) -> some View {
-        VStack(alignment: .trailing, spacing: 4) {
+    private func userBubbleContent(_ text: String, maxWidth: CGFloat, collapsible: Bool) -> some View {
+        let textMaxWidth = max(1, maxWidth - 28)
+        let useClippedFullText = hasMeasuredHeights && (isExpanded || toggleState.isCollapsing)
+        let clippedHeight: CGFloat? =
+            hasMeasuredHeights && (collapsible || toggleState.isCollapsing)
+            ? (isExpanded ? fullHeight : clampedHeight) : nil
+
+        return VStack(alignment: .trailing, spacing: 4) {
             Text(text)
-                .lineLimit(isExpanded ? nil : 4)
+                .lineLimit(useClippedFullText || isExpanded ? nil : 4)
                 .multilineTextAlignment(.leading)
-                .onGeometryChange(for: CGFloat.self) {
-                    $0.size.height
-                } action: { height in
-                    if isExpanded { fullHeight = height } else { clampedHeight = height }
-                    updateTruncation()
-                }
-                .background {
-                    Text(text)
-                        .lineLimit(isExpanded ? 4 : nil)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .hidden()
-                        .accessibilityHidden(true)
-                        .onGeometryChange(for: CGFloat.self) {
-                            $0.size.height
-                        } action: { height in
-                            if isExpanded { clampedHeight = height } else { fullHeight = height }
-                            updateTruncation()
-                        }
-                }
+                .fixedSize(horizontal: false, vertical: true)
+                .transaction { $0.animation = nil }
+                .frame(height: clippedHeight, alignment: .topLeading)
+                .clipped()
+                .background(alignment: .topLeading) { bubbleHeightProbes(text: text, width: textMaxWidth) }
             if collapsible {
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.semibold))
@@ -118,81 +119,68 @@ struct UserMessageView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.secondary.opacity(0.14), in: .rect(cornerRadius: 22, style: .continuous))
+        .clipShape(.rect(cornerRadius: 22, style: .continuous))
         .contentShape(.rect(cornerRadius: 22, style: .continuous))
     }
 
-    private func updateTruncation() {
-        guard clampedHeight > 0, fullHeight > 0 else { return }
-        let truncated = fullHeight > clampedHeight + 1
-        if isTruncated != truncated { isTruncated = truncated }
-    }
-
-    private func toggleExpanded() {
-        onAnimatedRowResize {
-            if !rowID.isEmpty, let uiState {
-                uiState.toggleUserBubbleExpanded(rowID: rowID)
-            } else {
-                localExpanded.toggle()
+    private func bubbleHeightProbes(text: String, width: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            heightProbe(text: text, lineLimit: 4, width: width) { height in
+                if abs(clampedHeight - height) >= 0.5 { clampedHeight = height }
+            }
+            heightProbe(text: text, lineLimit: nil, width: width) { height in
+                if abs(fullHeight - height) >= 0.5 { fullHeight = height }
             }
         }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
-}
 
-enum AssistantTurnPresentation {
-    static func visibleFinalBlocks(in message: ChatMessage?) -> [ChatBlock] {
-        guard let message else { return [] }
-        return message.content.filter { block in
-            switch block {
-            case .text(let value): !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            case .image, .remoteImage, .unavailableImage: true
-            default: false
+    private func heightProbe(
+        text: String, lineLimit: Int?, width: CGFloat, onMeasure: @escaping (CGFloat) -> Void
+    ) -> some View {
+        Text(text)
+            .lineLimit(lineLimit)
+            .multilineTextAlignment(.leading)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(width: width, alignment: .leading)
+            .hidden()
+            .onGeometryChange(for: CGFloat.self) {
+                $0.size.height
+            } action: { height in
+                if height > 0 { onMeasure(height) }
             }
-        }
     }
 
-    static func fallbackProse(for turn: AssistantTurn) -> String? {
-        guard turn.finalMessage?.hasVisibleProse != true,
-            let text = turn.liveState?.text,
-            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return nil }
-        return text
+    private func resetTransientResizeState() {
+        toggleState.reset()
     }
 
-    static func isAborted(_ turn: AssistantTurn) -> Bool {
-        turn.liveState?.endState == .aborted || turn.finalMessage?.stopReason == "aborted"
-    }
-
-    static func visibleLiveActivity(in live: LiveTurnState) -> [ChatBlock] {
-        live.activityBlocks.filter(\.isVisible)
-    }
-
-    static func canExpandLive(_ turn: AssistantTurn, live: LiveTurnState) -> Bool {
-        !turn.workSteps.isEmpty || !visibleLiveActivity(in: live).isEmpty
-    }
-
-    static func streamContext(for turn: AssistantTurn) -> ChatMarkdownStreamContext {
-        ChatMarkdownStreamContext(
-            turnID: turn.id,
-            replaceRevision: turn.liveState?.replaceRevision ?? 0,
-            isLive: turn.liveState?.isActive == true
+    private func toggleExpanded(topOffset: CGFloat) {
+        let expanding = !isExpanded
+        let token = toggleState.nextToken()
+        let request = UserBubbleResizeRequest(
+            isExpanding: expanding,
+            textBubbleTopOffset: topOffset,
+            mutate: { animated in
+                toggleState.applyMutation(isExpanding: expanding, animated: animated, reduceMotion: reduceMotion)
+                if !rowID.isEmpty, let uiState {
+                    uiState.toggleUserBubbleExpanded(rowID: rowID)
+                } else {
+                    localExpanded.toggle()
+                }
+            },
+            onComplete: {
+                var transaction = Transaction(animation: nil)
+                transaction.disablesAnimations = true
+                withTransaction(transaction) { _ = toggleState.complete(token: token) }
+            }
         )
-    }
-
-    static func liveSummaryText(_ live: LiveTurnState) -> String {
-        if let latest = visibleLiveActivity(in: live).last {
-            switch latest {
-            case .tool(_, _, let name, _):
-                return "Using \(name)…"
-            case .thinking(let text):
-                let firstLine =
-                    text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
-                return firstLine.isEmpty ? "Thinking…" : firstLine
-            default:
-                break
-            }
+        if let onUserBubbleResize {
+            onUserBubbleResize(request)
+        } else {
+            onAnimatedRowResize { request.runImmediate() }
         }
-        return live.phase.replacingOccurrences(of: "_", with: " ").capitalized
     }
 }
 
