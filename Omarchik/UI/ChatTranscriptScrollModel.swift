@@ -27,6 +27,7 @@ struct TranscriptSendTarget: Sendable {
     let targetOffset: CGFloat
     let desiredBottomY: CGFloat
     let spacerHeight: CGFloat
+    let retainsSpacerAnchor: Bool
 }
 
 struct TranscriptQueuedSendIntent: Sendable {

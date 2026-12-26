@@ -263,12 +263,7 @@ struct AssistantTurnView: View {
 
     private func prose(from blocks: [ChatBlock]) -> [String] {
         if let live = turn.liveState, live.isActive { return live.text.isEmpty ? [] : [live.text] }
-        let text = blocks.compactMap { block -> String? in
-            if case .text(let value) = block { return value }
-            return nil
-        }
-        if text.isEmpty, let fallback = AssistantTurnPresentation.fallbackProse(for: turn) { return [fallback] }
-        return text
+        return AssistantTurnPresentation.terminalProse(for: turn)
     }
 
     private func liveActivityHeader(_ live: LiveTurnState) -> some View {
