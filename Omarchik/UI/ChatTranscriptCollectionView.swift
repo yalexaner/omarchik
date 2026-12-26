@@ -35,15 +35,6 @@ struct ChatTranscriptCollectionView: UIViewControllerRepresentable {
 
 @MainActor
 final class ChatTranscriptViewController: UIViewController, UICollectionViewDelegate {
-    enum Section: Hashable, Sendable { case main, spacer }
-
-    enum CellID: Hashable, Sendable {
-        case loadEarlier(scope: String)
-        case emptyState(scope: String)
-        case row(scope: String, id: String)
-        case spacer(scope: String)
-    }
-
     let uiState: ChatTranscriptUIState
     var collectionView: TranscriptCollectionView?
     var dataSource: UICollectionViewDiffableDataSource<Section, CellID>?
@@ -64,7 +55,12 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     private var hasCompletedInitialLoad = false
     private var hasMeasuredComposerInset = false
     var isTornDown = false
-    var isApplyingSnapshot = false
+    var isApplyingSnapshot = false {
+        didSet {
+            if oldValue, !isApplyingSnapshot { schedulePassiveRowFlushIfNeeded() }
+        }
+    }
+    var passiveFlush = PassiveRowFlushState()
     var snapshotGeneration = 0
     var pendingConfig: ChatTranscriptCollectionView?
     var scheduledConfig: ChatTranscriptCollectionView?
@@ -225,6 +221,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
 
     func teardown() {
         isTornDown = true
+        passiveFlush.reset()
         for task in [refreshTask, recoveryTask, sendDispatchTask, scheduledApplyTask] { task?.cancel() }
         (refreshTask, recoveryTask, sendDispatchTask, scheduledApplyTask) = (nil, nil, nil, nil)
         (pendingConfig, scheduledConfig, pendingJump, queuedSendIntent) = (nil, nil, nil, nil)
@@ -252,6 +249,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
             if canJump { performJumpToBottom() }
         }
         clearSettledSpacerIfSafe()
+        schedulePassiveRowFlushIfNeeded()
         updateReturnButtonVisibility()
     }
 
@@ -267,6 +265,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         lastScopeKey = scopeKey
         lastItemIDs = []
         prependAnchor = nil
+        passiveFlush.reset()
         footerSpacerHeight = 0
         spacerAnchor = nil
         sendDispatchTask?.cancel()
