@@ -116,13 +116,13 @@ struct TranscriptPerformanceTests {
         let state = ChatTranscriptUIState()
         let controller = ChatTranscriptViewController(uiState: state)
         controller.loadViewIfNeeded()
-        func makeConfig(scope: String, chat: Chat, jumpNonce: Int = 0) -> ChatTranscriptCollectionView {
+        func makeConfig(scope: String, chat: Chat) -> ChatTranscriptCollectionView {
             ChatTranscriptCollectionView(
                 scopeKey: scope, chat: chat, isConnected: true,
                 hasMeasuredComposerInset: true, composerInset: 60,
-                jumpToBottomNonce: jumpNonce, pendingLocalSendIntent: nil, reduceMotion: true, uiState: state,
+                pendingLocalSendIntent: nil, reduceMotion: true, uiState: state,
                 loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {},
-                onRefresh: {}, onConsumeLocalSendIntent: { _ in }, onReturnButtonVisibilityChange: { _ in }
+                onRefresh: {}, onConsumeLocalSendIntent: { _ in }
             )
         }
         var loadingChat = Chat()
@@ -134,13 +134,14 @@ struct TranscriptPerformanceTests {
         var populated = Chat()
         populated.messages = [ChatMessage(role: "user", id: "u1", content: [.text("Hi")])]
         populated.hasCompletedInitialLoad = true
-        controller.apply(makeConfig(scope: "c1::s1", chat: populated, jumpNonce: 1))
+        controller.apply(makeConfig(scope: "c1::s1", chat: populated))
+        controller.requestJumpToBottom()
         // Drag while snapshot is in flight invalidates the queued jump.
         if let listView = controller.collectionView { controller.scrollViewWillBeginDragging(listView) }
         while controller.isApplyingSnapshot { try await Task.sleep(for: .milliseconds(5)) }
         #expect(controller.scrollState.operation == .idle)
 
-        controller.apply(makeConfig(scope: "c2::s1", chat: Chat(), jumpNonce: 1))
+        controller.apply(makeConfig(scope: "c2::s1", chat: Chat()))
         while controller.isApplyingSnapshot { try await Task.sleep(for: .milliseconds(5)) }
         #expect(controller.dataSource?.snapshot().itemIdentifiers == [.emptyState(scope: "c2::s1")])
         controller.teardown()
@@ -156,9 +157,9 @@ struct TranscriptPerformanceTests {
             ChatTranscriptCollectionView(
                 scopeKey: "c1::s1", chat: chat, isConnected: true,
                 hasMeasuredComposerInset: true, composerInset: 60,
-                jumpToBottomNonce: 0, pendingLocalSendIntent: nil, reduceMotion: true, uiState: state,
+                pendingLocalSendIntent: nil, reduceMotion: true, uiState: state,
                 loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {},
-                onRefresh: {}, onConsumeLocalSendIntent: { _ in }, onReturnButtonVisibilityChange: { _ in }
+                onRefresh: {}, onConsumeLocalSendIntent: { _ in }
             )
         }
         var chatA = Chat()

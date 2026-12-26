@@ -8,7 +8,6 @@ struct ChatTranscriptCollectionView: UIViewControllerRepresentable {
     let isConnected: Bool
     let hasMeasuredComposerInset: Bool
     let composerInset: CGFloat
-    let jumpToBottomNonce: Int
     let pendingLocalSendIntent: LocalSendIntent?
     let reduceMotion: Bool
     let uiState: ChatTranscriptUIState
@@ -18,7 +17,6 @@ struct ChatTranscriptCollectionView: UIViewControllerRepresentable {
     let onLoadEarlier: () -> Void
     let onRefresh: @Sendable () async -> Void
     let onConsumeLocalSendIntent: (UUID) -> Void
-    let onReturnButtonVisibilityChange: (Bool) -> Void
 
     func makeUIViewController(context: Context) -> ChatTranscriptViewController {
         ChatTranscriptViewController(uiState: uiState)
@@ -37,6 +35,7 @@ struct ChatTranscriptCollectionView: UIViewControllerRepresentable {
 final class ChatTranscriptViewController: UIViewController, UICollectionViewDelegate {
     let uiState: ChatTranscriptUIState
     var collectionView: TranscriptCollectionView?
+    let returnButton = TranscriptReturnButton(type: .system)
     var dataSource: UICollectionViewDiffableDataSource<Section, CellID>?
     private let refreshControl = UIRefreshControl()
 
@@ -48,9 +47,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     var lastShowsEmptyLoading = false
     var lastHistoryError: String?
     private var lastComposerInset: CGFloat = -1
-    var lastJumpNonce = 0
     var pendingJump: PendingJump?
-    private var lastReportedReturnButton = false
     private var hasAppliedInitialSnapshot = false
     private var hasCompletedInitialLoad = false
     private var hasMeasuredComposerInset = false
@@ -85,7 +82,6 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     var onLoadEarlier: (() -> Void)?
     private var onRefresh: (@Sendable () async -> Void)?
     var onConsumeLocalSendIntent: ((UUID) -> Void)?
-    private var onReturnButtonVisibilityChange: ((Bool) -> Void)?
 
     init(uiState: ChatTranscriptUIState) {
         self.uiState = uiState
@@ -115,6 +111,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         setContentScrollView(listView, for: .top)
         setContentScrollView(listView, for: .bottom)
         configureDataSource(for: listView)
+        configureReturnButton()
         if let pending = pendingConfig {
             pendingConfig = nil
             if scheduledConfig == nil { apply(pending) }
@@ -148,9 +145,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         pendingConfig = nil
         (loadImage, onOpenImage, onSelectText) = (config.loadImage, config.onOpenImage, config.onSelectText)
         (onLoadEarlier, onRefresh) = (config.onLoadEarlier, config.onRefresh)
-        (onConsumeLocalSendIntent, onReturnButtonVisibilityChange) = (
-            config.onConsumeLocalSendIntent, config.onReturnButtonVisibilityChange
-        )
+        onConsumeLocalSendIntent = config.onConsumeLocalSendIntent
         hasCompletedInitialLoad = config.chat.hasCompletedInitialLoad
         hasMeasuredComposerInset = config.hasMeasuredComposerInset
         hasActiveRunOrSend = config.chat.run != nil || config.chat.sending
@@ -227,12 +222,13 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         (pendingConfig, scheduledConfig, pendingJump, queuedSendIntent) = (nil, nil, nil, nil)
         spacerAnchor = nil
         cancelActiveEntranceAnimation()
+        setReturnButtonVisible(false, animated: false)
         prependAnchor = nil
         activeCorrectionPasses = 0
         scrollState.cancelOperation()
         collectionView?.onLayoutSubviews = nil
         (loadImage, onOpenImage, onSelectText, onLoadEarlier) = (nil, nil, nil, nil)
-        (onRefresh, onConsumeLocalSendIntent, onReturnButtonVisibilityChange) = (nil, nil, nil)
+        (onRefresh, onConsumeLocalSendIntent) = (nil, nil)
     }
 
     private func finishApplyAfterSnapshot() {
@@ -241,13 +237,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
             scheduleBoundedSendAlignment(attemptID: attemptID, anchorRowID: rowID)
         }
         attemptInitialOpenIfReady()
-        if let jump = pendingJump {
-            pendingJump = nil
-            let canJump =
-                jump.scopeKey == lastScopeKey && !scrollState.isUserDragging
-                && jump.interactionGeneration == scrollState.userInteractionGeneration
-            if canJump { performJumpToBottom() }
-        }
+        drainPendingJumpIfReady()
         clearSettledSpacerIfSafe()
         schedulePassiveRowFlushIfNeeded()
         updateReturnButtonVisibility()
@@ -277,7 +267,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         recoveryTask?.cancel()
         recoveryTask = nil
         scrollState.resetForSession()
-        reportReturnButton(false)
+        setReturnButtonVisible(false, animated: false)
         return true
     }
 
@@ -301,7 +291,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
 
     private func attemptInitialOpenIfReady() {
         guard hasCompletedInitialLoad, hasMeasuredComposerInset, !isApplyingSnapshot,
-            nextPendingConfig == nil, !lastItemIDs.isEmpty, let listView = collectionView
+            nextPendingConfig == nil, pendingJump == nil, !lastItemIDs.isEmpty, let listView = collectionView
         else { return }
         let viewport = currentViewport(listView)
         guard viewport.isLaidOut, let generation = scrollState.beginInitialOpen() else { return }
@@ -376,16 +366,12 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
 
     func updateReturnButtonVisibility() {
         guard let listView = collectionView else { return }
-        scrollState.updateVisibility(viewport: currentViewport(listView), hasMessages: !lastItemIDs.isEmpty)
-        reportReturnButton(scrollState.showReturnButton)
-    }
-
-    func reportReturnButton(_ visible: Bool) {
-        guard visible != lastReportedReturnButton else { return }
-        lastReportedReturnButton = visible
-        Task { @MainActor [weak self] in
-            guard let self, !self.isTornDown, self.lastReportedReturnButton == visible else { return }
-            self.onReturnButtonVisibilityChange?(visible)
-        }
+        scrollState.updateVisibility(
+            viewport: currentViewport(listView),
+            hasMessages: !lastItemIDs.isEmpty,
+            hasPendingJump: pendingJump != nil,
+            hasQueuedSend: queuedSendIntent != nil
+        )
+        setReturnButtonVisible(scrollState.showReturnButton, animated: scrollState.showReturnButton)
     }
 }
