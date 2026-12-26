@@ -59,6 +59,34 @@ struct ChatTurnPresentationTests {
         #expect(AssistantTurnPresentation.liveSummaryText(live) == "Waiting For Model")
     }
 
+    @Test func liveStatusProgressesFromPreparingThroughPhasesWorkingAndWriting() {
+        var reply = StreamingReply(id: "r1")
+        #expect(reply.phase.isEmpty)
+        #expect(AssistantTurnPresentation.liveSummaryText(reply.liveTurnState(activeOnly: true)) == "Preparing…")
+        reply.phase = "preparing_workspace"
+        #expect(
+            AssistantTurnPresentation.liveSummaryText(reply.liveTurnState(activeOnly: true)) == "Preparing Workspace")
+        let firstDelta = ChatEvent(
+            sessionKey: "s", runId: "r1", seq: 1, state: .delta, phase: nil, deltaText: "Checking...",
+            errorMessage: nil, stopReason: nil, replace: nil, message: nil
+        )
+        reply.apply(firstDelta)
+        #expect(AssistantTurnPresentation.liveSummaryText(reply.liveTurnState(activeOnly: true)) == "Writing…")
+        let clearDelta = ChatEvent(
+            sessionKey: "s", runId: "r1", seq: 2, state: .delta, phase: nil, deltaText: "",
+            errorMessage: nil, stopReason: nil, replace: true, message: nil
+        )
+        reply.apply(clearDelta)
+        #expect(reply.stepRevision == 1)
+        #expect(AssistantTurnPresentation.liveSummaryText(reply.liveTurnState(activeOnly: true)) == "Working…")
+        let toolLive = LiveTurnState(
+            runId: "r1", phase: "starting_model", text: "Draft",
+            activityBlocks: [.tool(kind: .call, callID: "c1", name: "grep", detail: nil)],
+            endState: nil, replaceRevision: 1, stepRevision: 1
+        )
+        #expect(AssistantTurnPresentation.liveSummaryText(toolLive) == "Using grep…")
+    }
+
     @Test func liveActivityExcludesPersistedToolCallsWhileKeepingDistinctResults() {
         let steps: [TurnStep] = [.tool(id: "s1", kind: .call, callID: "c1", name: "search", detail: "q")]
         let live: [ChatBlock] = [

@@ -346,7 +346,7 @@ extension ChatStore {
             current.run?.sessionAbortable = activeRun.sessionAbortable == true
             if live.sawReplaceInLinkEpoch != requestEpoch, !live.text.isEmpty {
                 if activeRun.text.count > live.text.count, activeRun.text.hasSuffix(live.text) {
-                    current.run?.text = activeRun.text
+                    current.run?.replaceReconciledText(activeRun.text)
                     return false
                 }
                 if let req = runAtRequest, !req.text.isEmpty, req.id == live.id || req.logicalID == live.id {
@@ -354,7 +354,7 @@ extension ChatStore {
                         activeRun.text.count > req.text.count && activeRun.text.hasSuffix(req.text)
                         && live.text.hasPrefix(req.text)
                     if canMerge {
-                        current.run?.text = String(activeRun.text.dropLast(req.text.count)) + live.text
+                        current.run?.replaceReconciledText(String(activeRun.text.dropLast(req.text.count)) + live.text)
                         return false
                     }
                 }

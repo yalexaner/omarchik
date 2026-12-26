@@ -28,6 +28,7 @@ final class ChatTranscriptUIState {
         let localTurnIdentities: [LocalTurnIdentity]
         let activeRunID: String?
         let activeRunLogicalID: String?
+        let hasHistoryError: Bool
     }
 
     private(set) var scopeKey: String = ""
@@ -35,6 +36,7 @@ final class ChatTranscriptUIState {
     private(set) var expandedCompletedTurns: Set<String> = []
     private(set) var expandedTools: Set<String> = []
     private(set) var expandedUserBubbles: Set<String> = []
+    private(set) var liveTurnIDs: Set<String> = []
     private(set) var structuralBuildCount = 0
 
     @ObservationIgnored private var lastStructural: StructuralSnapshot?
@@ -50,6 +52,13 @@ final class ChatTranscriptUIState {
     @ObservationIgnored private var mountedMarkdownCounts: [String: Int] = [:]
     @ObservationIgnored private var highlightCache: [ChatCodeHighlightRequest: AttributedString] = [:]
     @ObservationIgnored private var highlightOrder: [ChatCodeHighlightRequest] = []
+    @ObservationIgnored private let makeMarkdownPresentation: @MainActor () -> ChatMarkdownPresentation
+
+    init(
+        makeMarkdownPresentation: @escaping @MainActor () -> ChatMarkdownPresentation = { ChatMarkdownPresentation() }
+    ) {
+        self.makeMarkdownPresentation = makeMarkdownPresentation
+    }
 
     func syncScope(_ nextScope: String) {
         guard scopeKey != nextScope else { return }
@@ -67,7 +76,8 @@ final class ChatTranscriptUIState {
             localTurns: chat.localTurns,
             localTurnIdentities: chat.localTurnIdentities,
             activeRunID: chat.run?.id,
-            activeRunLogicalID: chat.run?.logicalID
+            activeRunLogicalID: chat.run?.logicalID,
+            hasHistoryError: chat.historyError != nil
         )
         if structural == lastStructural, let run = chat.run, let rowID = activeRunRowID, let box = rowBoxes[rowID] {
             if lastIsConnected != isConnected {
@@ -92,7 +102,8 @@ final class ChatTranscriptUIState {
             activeRun: chat.run,
             finishedReplies: chat.finishedReplies,
             localTurns: chat.localTurns,
-            localTurnIdentities: chat.localTurnIdentities
+            localTurnIdentities: chat.localTurnIdentities,
+            allowPendingProjection: chat.historyError == nil
         )
         updateRows(items, isConnected: isConnected)
         currentItemIDs = items.map(\.id)
@@ -110,6 +121,12 @@ final class ChatTranscriptUIState {
         for item in items {
             let id = item.id
             activeIDs.insert(id)
+            if case .assistantTurn(let nextTurn) = item {
+                if nextTurn.liveState != nil, !liveTurnIDs.contains(nextTurn.id) { liveTurnIDs.insert(nextTurn.id) }
+                if let existingBox = rowBoxes[id], case .assistantTurn(let oldTurn) = existingBox.item {
+                    invalidatePrimaryProseIfCleared(previous: oldTurn.liveState, next: nextTurn.liveState, turnID: id)
+                }
+            }
             if let box = rowBoxes[id] {
                 if box.item != item { box.item = item }
                 if box.isConnected != isConnected { box.isConnected = isConnected }
@@ -121,6 +138,7 @@ final class ChatTranscriptUIState {
     }
 
     func box(for rowID: String) -> ChatTranscriptRowBox? { rowBoxes[rowID] }
+    func wasLiveTurn(id: String) -> Bool { liveTurnIDs.contains(id) }
 
     func isLiveExpanded(turnID: String) -> Bool { expandedLiveTurns.contains(turnID) }
     func toggleLiveExpanded(turnID: String) { toggle(turnID, in: &expandedLiveTurns) }
@@ -187,7 +205,7 @@ final class ChatTranscriptUIState {
             touch(key, in: &markdownOrder)
             return existing
         }
-        let created = ChatMarkdownPresentation()
+        let created = makeMarkdownPresentation()
         markdownByKey[key] = created
         touch(key, in: &markdownOrder)
         evictIdleMarkdownIfNeeded()
@@ -199,15 +217,24 @@ final class ChatTranscriptUIState {
         return markdownPresentation(for: key)
     }
 
-    func releaseMarkdownPresentation(for key: String) {
+    func releaseMarkdownPresentation(for key: String, matching expected: ChatMarkdownPresentation) {
+        guard let current = markdownByKey[key], current === expected else {
+            expected.cancelPendingWork()
+            return
+        }
         if let count = mountedMarkdownCounts[key] {
             if count <= 1 {
                 mountedMarkdownCounts.removeValue(forKey: key)
+                current.cancelPendingWork()
             } else {
                 mountedMarkdownCounts[key] = count - 1
             }
         }
         evictIdleMarkdownIfNeeded()
+    }
+
+    func invalidateMarkdownPresentation(for key: String) {
+        markdownByKey[key]?.resetForEmptyClear()
     }
 
     func cachedHighlight(for request: ChatCodeHighlightRequest) -> AttributedString? {
@@ -244,15 +271,14 @@ final class ChatTranscriptUIState {
         expandedCompletedTurns.removeAll()
         expandedTools.removeAll()
         expandedUserBubbles.removeAll()
+        liveTurnIDs.removeAll()
     }
 
     private func patchLiveRow(_ box: ChatTranscriptRowBox, run: StreamingReply, isConnected: Bool) {
         if box.isConnected != isConnected { box.isConnected = isConnected }
         guard case .assistantTurn(let turn) = box.item else { return }
-        let updatedLive = LiveTurnState(
-            runId: run.id, logicalID: run.logicalID, phase: run.phase, text: run.text,
-            activityBlocks: run.activityBlocks, endState: nil, replaceRevision: run.replaceRevision
-        )
+        let updatedLive = run.liveTurnState(allowProjection: true, activeOnly: true)
+        invalidatePrimaryProseIfCleared(previous: turn.liveState, next: updatedLive, turnID: turn.id)
         guard turn.liveState != updatedLive else { return }
         let patched = AssistantTurn(
             id: turn.id, runId: turn.runId, workSteps: turn.workSteps,
@@ -261,6 +287,16 @@ final class ChatTranscriptUIState {
             finalRemoteImageMessageIDs: turn.finalRemoteImageMessageIDs
         )
         box.item = .assistantTurn(patched)
+    }
+
+    private func invalidatePrimaryProseIfCleared(
+        previous: LiveTurnState?, next: LiveTurnState?, turnID: String
+    ) {
+        guard let next, next.isActive else { return }
+        let clearedText = next.text.isEmpty && previous?.text.isEmpty == false
+        let advancedStep = previous.map { $0.stepRevision != next.stepRevision } ?? false
+        guard clearedText || advancedStep else { return }
+        invalidateMarkdownPresentation(for: Self.scopedKey(rowID: turnID, child: "prose-0"))
     }
 
     private func updateConnectionFlag(_ isConnected: Bool) {
@@ -276,6 +312,8 @@ final class ChatTranscriptUIState {
         expandedLiveTurns = expandedLiveTurns.filter { activeRowIDs.contains($0) }
         expandedCompletedTurns = expandedCompletedTurns.filter { activeRowIDs.contains($0) }
         expandedUserBubbles = expandedUserBubbles.filter { activeRowIDs.contains($0) }
+        let keptLive = liveTurnIDs.filter { activeRowIDs.contains($0) }
+        if keptLive != liveTurnIDs { liveTurnIDs = keptLive }
         expandedTools = expandedTools.filter { Self.rowIDPrefix(of: $0).map(activeRowIDs.contains) ?? false }
         imagePreviewsByKey = imagePreviewsByKey.filter {
             Self.rowIDPrefix(of: $0.key).map(activeRowIDs.contains) ?? false
