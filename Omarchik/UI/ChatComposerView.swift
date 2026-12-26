@@ -27,10 +27,26 @@ struct ChatComposerView: View {
                 offlineFooter
             }
         }
+        .background { composerBackdrop }
         .onChange(of: selection) { _, selected in
             guard !selected.isEmpty, !importing else { return }
             Task { await importPhotos(selected) }
         }
+    }
+
+    private var composerBackdrop: some View {
+        VStack(spacing: 0) {
+            LinearGradient(
+                colors: [Color(.systemBackground).opacity(0), Color(.systemBackground).opacity(0.96)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 18)
+            Color(.systemBackground)
+        }
+        .ignoresSafeArea(.container, edges: .bottom)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func composer(_ chat: Chat) -> some View {
@@ -86,17 +102,7 @@ struct ChatComposerView: View {
             }
         )
         .padding(.horizontal, 4)
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
-        .overlay(alignment: .topLeading) {
-            if text.isEmpty {
-                Text("Message")
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 14)
-                    .padding(.top, 10)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
+        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22, style: .continuous))
     }
 
     @ViewBuilder private func composerNotice(_ chat: Chat) -> some View {

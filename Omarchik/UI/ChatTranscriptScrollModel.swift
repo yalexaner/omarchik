@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import UIKit
 
 enum TranscriptSection: Hashable, Sendable { case main, spacer }
 
@@ -17,10 +18,95 @@ struct TranscriptPrependAnchor: Sendable {
     let snapshotGeneration: Int
 }
 
-struct TranscriptPendingJump: Sendable {
-    let nonce: Int
+struct TranscriptPendingJump: Equatable, Sendable {
     let scopeKey: String
     let interactionGeneration: Int
+}
+
+struct TranscriptSendTarget: Sendable {
+    let targetOffset: CGFloat
+    let desiredBottomY: CGFloat
+    let spacerHeight: CGFloat
+}
+
+struct TranscriptQueuedSendIntent: Sendable {
+    let intent: LocalSendIntent
+    let scopeKey: String
+    let interactionGeneration: Int
+}
+
+@MainActor
+final class TranscriptReturnButton: UIButton {
+    private var isShown = false
+    private var fadeAnimator: UIViewPropertyAnimator?
+
+    func configureGlass(onTap: @escaping @MainActor () -> Void) {
+        var config = UIButton.Configuration.glass()
+        config.cornerStyle = .capsule
+        config.baseForegroundColor = .label
+        config.title = "Scroll to bottom"
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            let base = UIFont.preferredFont(forTextStyle: .subheadline)
+            outgoing.font = UIFont.systemFont(ofSize: base.pointSize, weight: .medium)
+            return outgoing
+        }
+        config.image = UIImage(
+            systemName: "chevron.down",
+            withConfiguration: UIImage.SymbolConfiguration(textStyle: .subheadline, scale: .medium)
+        )
+        config.imagePlacement = .trailing
+        config.imagePadding = 6
+        config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14)
+        configuration = config
+        accessibilityLabel = "Scroll to bottom"
+        translatesAutoresizingMaskIntoConstraints = false
+        isHidden = true
+        alpha = 0
+        addAction(UIAction { _ in onTap() }, for: .primaryActionTriggered)
+    }
+
+    func setVisible(_ visible: Bool, animated: Bool, reduceMotion: Bool) {
+        if !visible {
+            fadeAnimator?.stopAnimation(true)
+            fadeAnimator = nil
+            layer.removeAllAnimations()
+            isShown = false
+            alpha = 0
+            isHidden = true
+            return
+        }
+        guard !isShown else { return }
+        isShown = true
+        fadeAnimator?.stopAnimation(true)
+        fadeAnimator = nil
+        layer.removeAllAnimations()
+        isHidden = false
+        guard animated, !reduceMotion, window != nil else {
+            alpha = 1
+            return
+        }
+        alpha = 0
+        let animator = UIViewPropertyAnimator(duration: 0.12, curve: .easeOut) { [weak self] in
+            self?.alpha = 1
+        }
+        fadeAnimator = animator
+        animator.addCompletion { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.fadeAnimator === animator { self.fadeAnimator = nil }
+                self.alpha = self.isShown ? 1 : 0
+                self.isHidden = !self.isShown
+            }
+        }
+        animator.startAnimation()
+    }
+
+    override func accessibilityActivate() -> Bool {
+        guard !isHidden, isEnabled, alpha > 0.01 else { return false }
+        sendActions(for: .primaryActionTriggered)
+        return true
+    }
 }
 
 struct UserBubbleToggleState: Equatable, Sendable {
@@ -205,15 +291,25 @@ struct TranscriptScrollState: Equatable, Sendable {
 
     private(set) var operation: TranscriptScrollOperation = .idle
     private(set) var isUserDragging = false
+    private(set) var isDecelerating = false
     private(set) var showReturnButton = false
     private(set) var userInteractionGeneration = 0
     private(set) var operationGeneration = 0
     private(set) var hasCompletedInitialPositioning = false
 
-    mutating func updateVisibility(viewport: TranscriptViewport, hasMessages: Bool) {
-        guard hasMessages, viewport.isLaidOut else {
+    mutating func updateVisibility(
+        viewport: TranscriptViewport, hasMessages: Bool, hasPendingJump: Bool = false, hasQueuedSend: Bool = false
+    ) {
+        guard hasMessages, viewport.isLaidOut, !hasPendingJump, !hasQueuedSend else {
             showReturnButton = false
             return
+        }
+        switch operation {
+        case .jumpToBottom, .localSend:
+            showReturnButton = false
+            return
+        case .idle, .initialOpen:
+            break
         }
         let distance = viewport.distanceFromRealBottom
         if distance > Self.showThreshold {
@@ -225,17 +321,29 @@ struct TranscriptScrollState: Equatable, Sendable {
 
     mutating func beginManualScroll() {
         isUserDragging = true
+        isDecelerating = false
         userInteractionGeneration += 1
         operation = .idle
         hasCompletedInitialPositioning = true
     }
 
+    mutating func endDragging(willDecelerate: Bool) {
+        isUserDragging = false
+        isDecelerating = willDecelerate
+    }
+
+    mutating func endDecelerating() {
+        isDecelerating = false
+    }
+
     mutating func endManualScroll() {
         isUserDragging = false
+        isDecelerating = false
     }
 
     mutating func beginInitialOpen() -> Int? {
-        guard operation == .idle, !hasCompletedInitialPositioning, !isUserDragging, userInteractionGeneration == 0
+        guard operation == .idle, !hasCompletedInitialPositioning, !isUserDragging, !isDecelerating,
+            userInteractionGeneration == 0
         else { return nil }
         operationGeneration += 1
         operation = .initialOpen(generation: operationGeneration)
@@ -263,6 +371,7 @@ struct TranscriptScrollState: Equatable, Sendable {
     mutating func beginLocalSend(attemptID: UUID, anchorRowID: String) {
         operationGeneration += 1
         operation = .localSend(attemptID: attemptID, anchorRowID: anchorRowID)
+        showReturnButton = false
         hasCompletedInitialPositioning = true
     }
 
@@ -279,6 +388,7 @@ struct TranscriptScrollState: Equatable, Sendable {
     mutating func resetForSession() {
         operation = .idle
         isUserDragging = false
+        isDecelerating = false
         showReturnButton = false
         userInteractionGeneration = 0
         operationGeneration = 0

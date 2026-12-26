@@ -225,8 +225,8 @@ extension ChatTranscriptViewController {
     func capturePrependAnchorIfNeeded(
         previousIDs: [String], nextIDs: [String], previousHasOlderPage: Bool, nextHasOlderPage: Bool
     ) {
-        guard let listView = collectionView, !scrollState.isUserDragging, !listView.isDecelerating,
-            !previousIDs.isEmpty, !nextIDs.isEmpty
+        guard let listView = collectionView, !scrollState.isUserDragging, !scrollState.isDecelerating,
+            !listView.isDecelerating, !previousIDs.isEmpty, !nextIDs.isEmpty
         else { return }
         let unobscured = unobscuredRect(in: listView)
         let visibleRows = listView.indexPathsForVisibleItems.sorted().compactMap { indexPath -> (String, CGRect)? in
@@ -273,7 +273,7 @@ extension ChatTranscriptViewController {
 
     func reapplyPrependAnchorIfNeeded() {
         guard let anchor = prependAnchor, let listView = collectionView, let dataSource else { return }
-        guard !scrollState.isUserDragging, !listView.isDecelerating,
+        guard !scrollState.isUserDragging, !scrollState.isDecelerating, !listView.isDecelerating,
             anchor.interactionGeneration == scrollState.userInteractionGeneration,
             anchor.snapshotGeneration == snapshotGeneration
         else {
@@ -360,16 +360,20 @@ extension ChatTranscriptViewController {
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        scrollState.endDragging(willDecelerate: decelerate)
+        drainPendingJumpIfReady(ignoreScrollViewDragging: true)
         if !decelerate {
-            scrollState.endManualScroll()
             processQueuedSendIntentIfReady()
+            clearSettledSpacerIfSafe()
         }
         updateReturnButtonVisibility()
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
-        scrollState.endManualScroll()
+        scrollState.endDecelerating()
+        drainPendingJumpIfReady()
         processQueuedSendIntentIfReady()
+        clearSettledSpacerIfSafe()
         updateReturnButtonVisibility()
     }
 

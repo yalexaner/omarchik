@@ -9,16 +9,15 @@ struct TranscriptAnchorTests {
     @MainActor
     private func makeConfig(
         scope: String = "c1::s1", state: ChatTranscriptUIState, chat: Chat,
-        jumpNonce: Int = 0, intent: LocalSendIntent? = nil,
+        intent: LocalSendIntent? = nil,
         reduceMotion: Bool = true, onConsume: @escaping (UUID) -> Void = { _ in }
     ) -> ChatTranscriptCollectionView {
         ChatTranscriptCollectionView(
             scopeKey: scope, chat: chat, isConnected: true,
             hasMeasuredComposerInset: true, composerInset: 60,
-            jumpToBottomNonce: jumpNonce, pendingLocalSendIntent: intent, reduceMotion: reduceMotion, uiState: state,
+            pendingLocalSendIntent: intent, reduceMotion: reduceMotion, uiState: state,
             loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {},
-            onRefresh: {}, onConsumeLocalSendIntent: onConsume,
-            onReturnButtonVisibilityChange: { _ in }
+            onRefresh: {}, onConsumeLocalSendIntent: onConsume
         )
     }
 
@@ -221,7 +220,7 @@ struct TranscriptAnchorTests {
         let relAfter = try rowFrameMinY(rowID: turn2.presentationID, in: controller) - listView.contentOffset.y
         #expect(abs(relAfter - relBefore) <= 1.5)
 
-        controller.apply(makeConfig(state: state, chat: chat, jumpNonce: 1))
+        controller.requestJumpToBottom()
         try await awaitSettled(controller, count: { consumed.count }, target: 1)
         #expect(controller.footerSpacerHeight == 0)
         #expect(controller.dataSource?.snapshot().sectionIdentifiers == [.main])
@@ -293,51 +292,44 @@ struct TranscriptAnchorTests {
         defer { tearDown(controller, window: window) }
         let listView = try #require(controller.collectionView)
 
+        var chat = Chat(
+            messages: (0..<6).map { ChatMessage(role: "user", id: "m\($0)", content: [.text("Message \($0)")]) })
+        chat.hasCompletedInitialLoad = true
+        controller.apply(makeConfig(state: state, chat: chat))
+        try await awaitSettled(controller)
+
         // Queue intent while snapshot is in flight, then nil intent (rollback) clears queue.
         controller.isApplyingSnapshot = true
         let intentA = LocalSendIntent(
-            sessionKey: "s1", attemptID: UUID(), draftID: "da", userPresentationID: "local:da:user"
-        )
-        controller.apply(makeConfig(state: state, chat: Chat(), intent: intentA))
+            sessionKey: "s1", attemptID: UUID(), draftID: "da", userPresentationID: "local:da:user")
+        controller.apply(makeConfig(state: state, chat: chat, intent: intentA))
         #expect(controller.queuedSendIntent?.intent.attemptID == intentA.attemptID)
-        controller.apply(makeConfig(state: state, chat: Chat(), intent: nil))
+        controller.apply(makeConfig(state: state, chat: chat, intent: nil))
         #expect(controller.queuedSendIntent == nil)
 
         // Manual drag cancels queued intent and any active entrance animation.
         let intentB = LocalSendIntent(
-            sessionKey: "s1", attemptID: UUID(), draftID: "db", userPresentationID: "local:db:user"
-        )
-        controller.apply(makeConfig(state: state, chat: Chat(), intent: intentB))
+            sessionKey: "s1", attemptID: UUID(), draftID: "db", userPresentationID: "local:db:user")
+        controller.apply(makeConfig(state: state, chat: chat, intent: intentB))
         #expect(controller.queuedSendIntent?.intent.attemptID == intentB.attemptID)
         controller.scrollViewWillBeginDragging(listView)
-        #expect(controller.queuedSendIntent == nil)
-        #expect(controller.activeEntranceAnimator == nil)
+        #expect(controller.queuedSendIntent == nil && controller.activeEntranceAnimator == nil)
 
         // Newest explicit action wins: newer jump clears older send.
         let intentC = LocalSendIntent(
-            sessionKey: "s1", attemptID: UUID(), draftID: "dc", userPresentationID: "local:dc:user"
-        )
-        controller.apply(makeConfig(state: state, chat: Chat(), jumpNonce: 0, intent: intentC))
-        controller.apply(makeConfig(state: state, chat: Chat(), jumpNonce: 1, intent: intentC))
-        #expect(controller.pendingJump?.nonce == 1)
-        #expect(controller.queuedSendIntent == nil)
+            sessionKey: "s1", attemptID: UUID(), draftID: "dc", userPresentationID: "local:dc:user")
+        controller.apply(makeConfig(state: state, chat: chat, intent: intentC))
+        controller.requestJumpToBottom()
+        #expect(controller.pendingJump?.scopeKey == "c1::s1" && controller.queuedSendIntent == nil)
+        controller.pendingJump = nil
         controller.isApplyingSnapshot = false
 
         // Normal-motion send starts cell entrance animator and drag cancels it immediately.
-        var chat = Chat()
-        chat.hasCompletedInitialLoad = true
-        chat.messages = (0..<6).map {
-            ChatMessage(role: "user", id: "m\($0)", content: [.text("Message \($0)")])
-        }
-        controller.apply(makeConfig(state: state, chat: chat, jumpNonce: 1))
-        try await awaitSettled(controller)
         var consumed: [UUID] = []
         let turn = LocalUserTurn(draftID: "d-anim", text: "Animated send", imagePreviews: [])
         chat.upsertLocalTurn(turn)
         controller.apply(
-            makeConfig(state: state, chat: chat, jumpNonce: 1, intent: makeIntent(turn), reduceMotion: false) {
-                consumed.append($0)
-            }
+            makeConfig(state: state, chat: chat, intent: makeIntent(turn), reduceMotion: false) { consumed.append($0) }
         )
         try await awaitSettled(controller, count: { consumed.count }, target: 1)
         #expect(controller.activeEntranceAnimator?.duration == 0.26)
@@ -359,11 +351,11 @@ struct TranscriptAnchorTests {
         controller.apply(makeConfig(state: state, chat: chat))
         try await awaitSettled(controller)
 
-        // 1) Flick then Send: manual scroll is still active (decelerating) when Send arrives; Send must anchor.
+        // 1) Flick then Send: deceleration is active when Send arrives; Send must anchor.
         controller.scrollViewWillBeginDragging(listView)
         listView.contentOffset.y = 0
         controller.scrollViewDidEndDragging(listView, willDecelerate: true)
-        #expect(controller.scrollState.isUserDragging)
+        #expect(!controller.scrollState.isUserDragging && controller.scrollState.isDecelerating)
 
         var consumed: [UUID] = []
         let flickTurn = LocalUserTurn(draftID: "d-flick", text: "After flick", imagePreviews: [])

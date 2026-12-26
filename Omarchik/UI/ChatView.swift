@@ -96,3 +96,26 @@ private struct SelectTextSheet: View {
         }
     }
 }
+
+@MainActor
+struct TranscriptEmptyStateView: View {
+    let isLoading: Bool
+    let historyError: String?
+    let onRetry: () -> Void
+
+    var body: some View {
+        if isLoading {
+            ProgressView().frame(maxWidth: .infinity).padding(.vertical, 32)
+        } else if let historyError {
+            ContentUnavailableView {
+                Label("Couldn’t load the conversation", systemImage: "exclamationmark.bubble")
+            } description: {
+                Text(historyError)
+            } actions: {
+                Button("Try Again", action: onRetry)
+            }
+        } else {
+            ContentUnavailableView("Start the conversation", systemImage: "text.bubble")
+        }
+    }
+}
