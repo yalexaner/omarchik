@@ -320,9 +320,10 @@ struct ChatComposerPresentationTests {
         controller.apply(makeTranscriptConfig(scope: "c1::s1", state: state, chat: chat))
         try await awaitSettled(controller)
 
-        // Pre-drag jump scheduled via scheduleApply is cancelled when dragging begins before task runs.
-        controller.scheduleApply(makeTranscriptConfig(scope: "c1::s1", state: state, chat: chat, jumpNonce: 1))
-        #expect(controller.pendingJump?.nonce == 1)
+        // Pre-drag jump queued while scheduleApply is pending is cancelled when dragging begins before task runs.
+        controller.scheduleApply(makeTranscriptConfig(scope: "c1::s1", state: state, chat: chat))
+        controller.requestJumpToBottom()
+        #expect(controller.pendingJump?.scopeKey == "c1::s1")
         controller.scrollViewWillBeginDragging(listView)
         #expect(controller.pendingJump == nil)
         try await awaitSettled(controller)
@@ -335,9 +336,9 @@ struct ChatComposerPresentationTests {
         let intent = LocalSendIntent(
             sessionKey: "s1", attemptID: turn2.attemptID, draftID: "d2", userPresentationID: turn2.presentationID
         )
-        let sendConfig = makeTranscriptConfig(
-            scope: "c1::s1", state: state, chat: chat, jumpNonce: 1, intent: intent, onConsume: { consumed.append($0) }
-        )
+        let sendConfig = makeTranscriptConfig(scope: "c1::s1", state: state, chat: chat, intent: intent) {
+            consumed.append($0)
+        }
         controller.scheduleApply(sendConfig)
         #expect(controller.queuedSendIntent?.intent.attemptID == intent.attemptID)
         controller.scrollViewWillBeginDragging(listView)
@@ -349,14 +350,12 @@ struct ChatComposerPresentationTests {
     @MainActor
     private func makeTranscriptConfig(
         scope: String, state: ChatTranscriptUIState, chat: Chat,
-        jumpNonce: Int = 0, intent: LocalSendIntent? = nil, onConsume: @escaping (UUID) -> Void = { _ in }
+        intent: LocalSendIntent? = nil, onConsume: @escaping (UUID) -> Void = { _ in }
     ) -> ChatTranscriptCollectionView {
         ChatTranscriptCollectionView(
-            scopeKey: scope, chat: chat, isConnected: true,
-            hasMeasuredComposerInset: true, composerInset: 60,
-            jumpToBottomNonce: jumpNonce, pendingLocalSendIntent: intent, reduceMotion: true, uiState: state,
-            loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {},
-            onRefresh: {}, onConsumeLocalSendIntent: onConsume, onReturnButtonVisibilityChange: { _ in }
+            scopeKey: scope, chat: chat, isConnected: true, hasMeasuredComposerInset: true, composerInset: 60,
+            pendingLocalSendIntent: intent, reduceMotion: true, uiState: state, loadImage: { _, _, _ in Data() },
+            onOpenImage: { _ in }, onLoadEarlier: {}, onRefresh: {}, onConsumeLocalSendIntent: onConsume
         )
     }
 

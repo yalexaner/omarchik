@@ -35,6 +35,8 @@ struct PasteableTextView: UIViewRepresentable {
 
     func applyConfiguration(to view: ImagePasteTextView) {
         if view.text != text { view.text = text }
+        view.updatePlaceholderInsets()
+        view.updatePlaceholderVisibility()
         view.isEditable = true
         view.acceptsEdits = acceptsEdits
         view.maximumImages = maximumImages
@@ -60,24 +62,89 @@ struct PasteableTextView: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
+            let pasteView = textView as? ImagePasteTextView
             guard parent.acceptsEdits else {
                 if textView.text != parent.text {
                     textView.text = parent.text
                     textView.invalidateIntrinsicContentSize()
                 }
+                pasteView?.updatePlaceholderVisibility()
                 return
             }
             parent.text = textView.text ?? ""
+            pasteView?.updatePlaceholderVisibility()
             textView.invalidateIntrinsicContentSize()
         }
     }
 }
 
 final class ImagePasteTextView: UITextView {
+    private struct PlaceholderConstraints {
+        let top: NSLayoutConstraint
+        let leading: NSLayoutConstraint
+        let trailing: NSLayoutConstraint
+    }
+
+    let placeholderLabel = UILabel()
+    private var placeholderConstraints: PlaceholderConstraints?
     var acceptsEdits = true
     var maximumImages = 8
     var onPasteStart: (() -> Int)?
     var onImages: ((Int, [Data], Bool, Int) -> Void)?
+
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        configurePlaceholder()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override var font: UIFont? {
+        didSet { placeholderLabel.font = font ?? .preferredFont(forTextStyle: .body) }
+    }
+
+    override var textContainerInset: UIEdgeInsets {
+        didSet { updatePlaceholderInsets() }
+    }
+
+    private func configurePlaceholder() {
+        placeholderLabel.text = "Message"
+        placeholderLabel.textColor = .secondaryLabel
+        placeholderLabel.font = font ?? .preferredFont(forTextStyle: .body)
+        placeholderLabel.adjustsFontForContentSizeCategory = true
+        placeholderLabel.numberOfLines = 1
+        placeholderLabel.lineBreakMode = .byTruncatingTail
+        placeholderLabel.isUserInteractionEnabled = false
+        placeholderLabel.isAccessibilityElement = false
+        placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(placeholderLabel)
+        let top = placeholderLabel.topAnchor.constraint(
+            equalTo: frameLayoutGuide.topAnchor, constant: textContainerInset.top
+        )
+        let leading = placeholderLabel.leadingAnchor.constraint(
+            equalTo: frameLayoutGuide.leadingAnchor,
+            constant: textContainerInset.left + textContainer.lineFragmentPadding
+        )
+        let trailing = placeholderLabel.trailingAnchor.constraint(
+            lessThanOrEqualTo: frameLayoutGuide.trailingAnchor,
+            constant: -(textContainerInset.right + textContainer.lineFragmentPadding)
+        )
+        NSLayoutConstraint.activate([top, leading, trailing])
+        placeholderConstraints = PlaceholderConstraints(top: top, leading: leading, trailing: trailing)
+        updatePlaceholderVisibility()
+    }
+
+    func updatePlaceholderInsets() {
+        guard let placeholderConstraints else { return }
+        placeholderConstraints.top.constant = textContainerInset.top
+        placeholderConstraints.leading.constant = textContainerInset.left + textContainer.lineFragmentPadding
+        placeholderConstraints.trailing.constant = -(textContainerInset.right + textContainer.lineFragmentPadding)
+    }
+
+    func updatePlaceholderVisibility() {
+        placeholderLabel.isHidden = !(text ?? "").isEmpty
+    }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(paste(_:)) { return isEditable && acceptsEdits }

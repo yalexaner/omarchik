@@ -30,18 +30,6 @@ final class SpacerCell: UICollectionViewCell {
 }
 
 extension ChatTranscriptViewController {
-    struct SendTarget {
-        let targetOffset: CGFloat
-        let desiredBottomY: CGFloat
-        let spacerHeight: CGFloat
-    }
-
-    struct QueuedSendIntent {
-        let intent: LocalSendIntent
-        let scopeKey: String
-        let interactionGeneration: Int
-    }
-
     static func makeSpacerSection(estimatedHeight: CGFloat) -> NSCollectionLayoutSection {
         let size = NSCollectionLayoutSize(
             widthDimension: .fractionalWidth(1.0),
@@ -84,8 +72,8 @@ extension ChatTranscriptViewController {
             completion?()
             return
         }
-        footerSpacerHeight = nextHeight
         guard !isApplyingSnapshot else { return }
+        footerSpacerHeight = nextHeight
         let snapshot = spacerUpdatedSnapshot(
             from: dataSource.snapshot(), spacerID: spacerID, nextHeight: nextHeight
         )
@@ -107,6 +95,10 @@ extension ChatTranscriptViewController {
                     if !self.isApplyingSnapshot, let next = self.nextPendingConfig {
                         self.pendingConfig = nil
                         self.apply(next)
+                        return
+                    }
+                    if !self.isApplyingSnapshot {
+                        self.drainPendingJumpIfReady()
                     }
                 }
             }
@@ -135,7 +127,7 @@ extension ChatTranscriptViewController {
 
     func clearSettledSpacerIfSafe() {
         guard !hasActiveRunOrSend, footerSpacerHeight > 0, let anchorBottomY = spacerAnchor?.bottomY,
-            scrollState.operation == .idle, !scrollState.isUserDragging,
+            scrollState.operation == .idle, !scrollState.isUserDragging, !scrollState.isDecelerating,
             !isApplyingSnapshot, nextPendingConfig == nil,
             let listView = collectionView, !listView.isDragging, !listView.isDecelerating
         else { return }
@@ -154,7 +146,7 @@ extension ChatTranscriptViewController {
         let scope = lastScopeKey
         let interactionGen = scrollState.userInteractionGeneration
         let generation = scrollState.beginJumpToBottom()
-        reportReturnButton(false)
+        setReturnButtonVisible(false, animated: false)
         applySpacerSnapshot(height: 0) { [weak self] in
             guard let self, !self.isTornDown,
                 self.lastScopeKey == scope,
@@ -163,10 +155,9 @@ extension ChatTranscriptViewController {
                 !self.lastItemIDs.isEmpty
             else { return }
             let targetOffset = self.currentViewport(listView).targetOffsetForRealBottom
-            listView.setContentOffset(
-                CGPoint(x: listView.contentOffset.x, y: targetOffset), animated: !self.reduceMotion
-            )
-            if self.reduceMotion || abs(listView.contentOffset.y - targetOffset) <= 0.5 {
+            let animated = !self.reduceMotion && listView.window != nil
+            listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: targetOffset), animated: animated)
+            if !animated || abs(listView.contentOffset.y - targetOffset) <= 0.5 {
                 self.activeCorrectionPasses = 2
                 self.scheduleBoundedBottomCorrection(operation: .jumpToBottom(generation: generation))
             }
@@ -175,7 +166,10 @@ extension ChatTranscriptViewController {
 
     func recordIncomingSendIntent(_ intent: LocalSendIntent?, scopeKey: String) {
         guard let intent else {
-            queuedSendIntent = nil
+            if queuedSendIntent != nil {
+                queuedSendIntent = nil
+                updateReturnButtonVisibility()
+            }
             return
         }
         guard intent.attemptID != lastConsumedSendAttemptID else { return }
@@ -185,6 +179,8 @@ extension ChatTranscriptViewController {
                 intent: intent, scopeKey: scopeKey,
                 interactionGeneration: scrollState.userInteractionGeneration
             )
+            setReturnButtonVisible(false, animated: false)
+            updateReturnButtonVisibility()
         }
     }
 
@@ -259,16 +255,18 @@ extension ChatTranscriptViewController {
         else { return }
         if queued.scopeKey != lastScopeKey || queued.interactionGeneration != scrollState.userInteractionGeneration {
             cancelQueuedSendIntent()
+            updateReturnButtonVisibility()
             return
         }
         if listView.isDragging { return }
-        if scrollState.isUserDragging || listView.isDecelerating {
-            listView.setContentOffset(listView.contentOffset, animated: false)
+        if scrollState.isUserDragging || scrollState.isDecelerating || listView.isDecelerating {
+            listView.stopScrollingAndZooming()
             scrollState.endManualScroll()
         }
         let intent = queued.intent
         guard lastItemIDs.contains(intent.userPresentationID) else {
             cancelQueuedSendIntent()
+            updateReturnButtonVisibility()
             return
         }
         guard currentViewport(listView).isLaidOut,
@@ -284,26 +282,12 @@ extension ChatTranscriptViewController {
     }
 
     private func beginLocalSendAnchor(intent: LocalSendIntent, measured: SendTarget) {
-        let expectedScope = lastScopeKey
         let rowID = intent.userPresentationID
-        let interactionGen = scrollState.userInteractionGeneration
         let operation: TranscriptScrollOperation = .localSend(attemptID: intent.attemptID, anchorRowID: rowID)
-        spacerAnchor = measured.spacerHeight > 0 ? (rowID, measured.desiredBottomY) : nil
         scrollState.beginLocalSend(attemptID: intent.attemptID, anchorRowID: rowID)
-        applySpacerSnapshot(height: measured.spacerHeight) { [weak self] in
-            guard let self, !self.isTornDown,
-                self.lastScopeKey == expectedScope,
-                self.scrollState.operation == operation,
-                self.scrollState.userInteractionGeneration == interactionGen,
-                let listView = self.collectionView
-            else { return }
-            let finalTarget = self.measuredSendTarget(rowID: rowID, in: listView) ?? measured
-            self.spacerAnchor = finalTarget.spacerHeight > 0 ? (rowID, finalTarget.desiredBottomY) : nil
-            if abs(listView.contentOffset.y - finalTarget.targetOffset) > 0.5 {
-                listView.setContentOffset(
-                    CGPoint(x: listView.contentOffset.x, y: finalTarget.targetOffset), animated: false
-                )
-            }
+        setReturnButtonVisible(false, animated: false)
+        applySendAlignmentSpacer(operation: operation, rowID: rowID, measured: measured) { [weak self] listView in
+            guard let self else { return }
             listView.layoutIfNeeded()
             self.startLocalSendEntrance(rowID: rowID, in: listView)
             self.activeCorrectionPasses = 2
@@ -339,9 +323,19 @@ extension ChatTranscriptViewController {
             !isApplyingSnapshot, nextPendingConfig == nil,
             let measured = measuredSendTarget(rowID: rowID, in: listView)
         else { return }
+        applySendAlignmentSpacer(
+            operation: .localSend(attemptID: attemptID, anchorRowID: rowID), rowID: rowID, measured: measured
+        )
+    }
+
+    private func applySendAlignmentSpacer(
+        operation: TranscriptScrollOperation,
+        rowID: String,
+        measured: SendTarget,
+        afterAlign: (@MainActor (UICollectionView) -> Void)? = nil
+    ) {
         let expectedScope = lastScopeKey
         let interactionGen = scrollState.userInteractionGeneration
-        let operation: TranscriptScrollOperation = .localSend(attemptID: attemptID, anchorRowID: rowID)
         spacerAnchor = measured.spacerHeight > 0 ? (rowID, measured.desiredBottomY) : nil
         applySpacerSnapshot(height: measured.spacerHeight) { [weak self] in
             guard let self, !self.isTornDown,
@@ -350,13 +344,14 @@ extension ChatTranscriptViewController {
                 self.scrollState.userInteractionGeneration == interactionGen,
                 let listView = self.collectionView
             else { return }
-            let refreshed = self.measuredSendTarget(rowID: rowID, in: listView) ?? measured
-            self.spacerAnchor = refreshed.spacerHeight > 0 ? (rowID, refreshed.desiredBottomY) : nil
-            if abs(listView.contentOffset.y - refreshed.targetOffset) > 0.5 {
+            let finalTarget = self.measuredSendTarget(rowID: rowID, in: listView) ?? measured
+            self.spacerAnchor = finalTarget.spacerHeight > 0 ? (rowID, finalTarget.desiredBottomY) : nil
+            if abs(listView.contentOffset.y - finalTarget.targetOffset) > 0.5 {
                 listView.setContentOffset(
-                    CGPoint(x: listView.contentOffset.x, y: refreshed.targetOffset), animated: false
+                    CGPoint(x: listView.contentOffset.x, y: finalTarget.targetOffset), animated: false
                 )
             }
+            afterAlign?(listView)
         }
     }
 

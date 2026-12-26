@@ -110,9 +110,9 @@ struct TranscriptViewportAndImageStateTests {
         #expect(controller.footerSpacerHeight > 0 && controller.spacerAnchor != nil)
 
         // 2) performJumpToBottom with same-scope pendingConfig lays out deleted spacer before computing offset.
-        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: sendingChat, jumpNonce: 1))
+        controller.requestJumpToBottom()
         #expect(controller.isApplyingSnapshot)
-        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat, jumpNonce: 1))
+        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat))
         #expect(controller.pendingConfig?.scopeKey == "c1::s1")
         try await awaitSettled(controller)
         let afterJump = controller.currentViewport(listView)
@@ -126,7 +126,7 @@ struct TranscriptViewportAndImageStateTests {
         var otherChat = Chat()
         otherChat.hasCompletedInitialLoad = true
         otherChat.messages = [ChatMessage(role: "user", id: "o1", content: [.text("Other session")])]
-        controller.apply(makeConfig(scope: "c1::s2", state: state, chat: otherChat, jumpNonce: 1))
+        controller.apply(makeConfig(scope: "c1::s2", state: state, chat: otherChat))
         #expect(controller.pendingConfig?.scopeKey == "c1::s2")
         try await awaitSettled(controller)
         #expect(!staleCompletionRan && controller.lastScopeKey == "c1::s2")
@@ -331,15 +331,15 @@ struct TranscriptViewportAndImageStateTests {
     @MainActor
     private func makeConfig(
         scope: String, state: ChatTranscriptUIState, chat: Chat,
-        jumpNonce: Int = 0, intent: LocalSendIntent? = nil,
+        intent: LocalSendIntent? = nil,
         reduceMotion: Bool = true, onSelectText: @escaping (String) -> Void = { _ in }
     ) -> ChatTranscriptCollectionView {
         ChatTranscriptCollectionView(
             scopeKey: scope, chat: chat, isConnected: true,
             hasMeasuredComposerInset: true, composerInset: 60,
-            jumpToBottomNonce: jumpNonce, pendingLocalSendIntent: intent, reduceMotion: reduceMotion, uiState: state,
+            pendingLocalSendIntent: intent, reduceMotion: reduceMotion, uiState: state,
             loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onSelectText: onSelectText, onLoadEarlier: {},
-            onRefresh: {}, onConsumeLocalSendIntent: { _ in }, onReturnButtonVisibilityChange: { _ in }
+            onRefresh: {}, onConsumeLocalSendIntent: { _ in }
         )
     }
 

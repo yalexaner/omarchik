@@ -12,9 +12,9 @@ extension TranscriptDeviceLayoutTests {
     ) -> ChatTranscriptCollectionView {
         ChatTranscriptCollectionView(
             scopeKey: scope, chat: chat, isConnected: true, hasMeasuredComposerInset: true, composerInset: 60,
-            jumpToBottomNonce: 0, pendingLocalSendIntent: nil, reduceMotion: reduceMotion, uiState: state,
+            pendingLocalSendIntent: nil, reduceMotion: reduceMotion, uiState: state,
             loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {}, onRefresh: {},
-            onConsumeLocalSendIntent: { _ in }, onReturnButtonVisibilityChange: { _ in }
+            onConsumeLocalSendIntent: { _ in }
         )
     }
 

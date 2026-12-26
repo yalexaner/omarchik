@@ -16,81 +16,26 @@ struct ChatTranscriptScrollView: View {
     let refresh: @Sendable () async -> Void
     let onConsumeLocalSendIntent: (UUID) -> Void
 
-    @State private var showReturnButton = false
-    @State private var jumpToBottomNonce = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var hasMessages: Bool {
-        !chat.messages.isEmpty || chat.run != nil || !chat.finishedReplies.isEmpty || !chat.localTurns.isEmpty
-    }
-
     var body: some View {
-        ZStack(alignment: .bottom) {
-            ChatTranscriptCollectionView(
-                scopeKey: scopeKey,
-                chat: chat,
-                isConnected: isConnected,
-                hasMeasuredComposerInset: hasMeasuredComposerInset,
-                composerInset: composerInset,
-                jumpToBottomNonce: jumpToBottomNonce,
-                pendingLocalSendIntent: pendingLocalSendIntent,
-                reduceMotion: reduceMotion,
-                uiState: uiState,
-                loadImage: loadImage,
-                onOpenImage: onOpenImage,
-                onSelectText: onSelectText,
-                onLoadEarlier: onLoadEarlier,
-                onRefresh: refresh,
-                onConsumeLocalSendIntent: onConsumeLocalSendIntent,
-                onReturnButtonVisibilityChange: { visible in
-                    if showReturnButton != visible { showReturnButton = visible }
-                }
-            )
-            .ignoresSafeArea(.container, edges: .vertical)
-
-            if showReturnButton, hasMessages {
-                Button {
-                    jumpToBottomNonce += 1
-                } label: {
-                    HStack(spacing: 6) {
-                        Text("Scroll to bottom")
-                        Image(systemName: "chevron.down")
-                            .accessibilityHidden(true)
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
-                }
-                .accessibilityLabel("Scroll to bottom")
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .capsule)
-                .padding(.bottom, 12)
-                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.92)))
-            }
-        }
-        .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showReturnButton)
-    }
-}
-@MainActor
-struct TranscriptEmptyStateView: View {
-    let isLoading: Bool
-    let historyError: String?
-    let onRetry: () -> Void
-
-    var body: some View {
-        if isLoading {
-            ProgressView().frame(maxWidth: .infinity).padding(.vertical, 32)
-        } else if let historyError {
-            ContentUnavailableView {
-                Label("Couldn’t load the conversation", systemImage: "exclamationmark.bubble")
-            } description: {
-                Text(historyError)
-            } actions: {
-                Button("Try Again", action: onRetry)
-            }
-        } else {
-            ContentUnavailableView("Start the conversation", systemImage: "text.bubble")
-        }
+        ChatTranscriptCollectionView(
+            scopeKey: scopeKey,
+            chat: chat,
+            isConnected: isConnected,
+            hasMeasuredComposerInset: hasMeasuredComposerInset,
+            composerInset: composerInset,
+            pendingLocalSendIntent: pendingLocalSendIntent,
+            reduceMotion: reduceMotion,
+            uiState: uiState,
+            loadImage: loadImage,
+            onOpenImage: onOpenImage,
+            onSelectText: onSelectText,
+            onLoadEarlier: onLoadEarlier,
+            onRefresh: refresh,
+            onConsumeLocalSendIntent: onConsumeLocalSendIntent
+        )
+        .ignoresSafeArea(.container, edges: .vertical)
     }
 }
 
@@ -139,6 +84,8 @@ extension ChatTranscriptViewController {
     typealias CellID = TranscriptCellID
     typealias PrependAnchor = TranscriptPrependAnchor
     typealias PendingJump = TranscriptPendingJump
+    typealias SendTarget = TranscriptSendTarget
+    typealias QueuedSendIntent = TranscriptQueuedSendIntent
 
     func makeLayout() -> UICollectionViewLayout {
         var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
@@ -178,16 +125,58 @@ extension ChatTranscriptViewController {
         return hasStraddlingAssistant
     }
 
+    func configureReturnButton() {
+        returnButton.configureGlass { [weak self] in self?.requestJumpToBottom() }
+        view.addSubview(returnButton)
+        NSLayoutConstraint.activate([
+            returnButton.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            returnButton.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+            returnButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        ])
+    }
+
+    func setReturnButtonVisible(_ visible: Bool, animated: Bool) {
+        returnButton.setVisible(visible, animated: animated, reduceMotion: reduceMotion)
+    }
+
+    func requestJumpToBottom() {
+        guard !isTornDown, !lastItemIDs.isEmpty else { return }
+        setReturnButtonVisible(false, animated: false)
+        cancelQueuedSendIntent()
+        activeCorrectionPasses = 0
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        scrollState.cancelOperation()
+        collectionView?.stopScrollingAndZooming()
+        scrollState.endManualScroll()
+        pendingJump = PendingJump(
+            scopeKey: lastScopeKey, interactionGeneration: scrollState.userInteractionGeneration
+        )
+        drainPendingJumpIfReady()
+    }
+
+    func drainPendingJumpIfReady(ignoreScrollViewDragging: Bool = false) {
+        guard let jump = pendingJump, !isTornDown, !isApplyingSnapshot, nextPendingConfig == nil else { return }
+        if jump.scopeKey != lastScopeKey || jump.interactionGeneration != scrollState.userInteractionGeneration {
+            pendingJump = nil
+            updateReturnButtonVisibility()
+            return
+        }
+        if scrollState.isUserDragging || (!ignoreScrollViewDragging && collectionView?.isDragging == true) {
+            return
+        }
+        pendingJump = nil
+        guard !lastItemIDs.isEmpty else {
+            updateReturnButtonVisibility()
+            return
+        }
+        collectionView?.stopScrollingAndZooming()
+        scrollState.endManualScroll()
+        performJumpToBottom()
+    }
+
     func registerScrollIntents(from config: ChatTranscriptCollectionView) {
         onConsumeLocalSendIntent = config.onConsumeLocalSendIntent
-        if config.jumpToBottomNonce != lastJumpNonce {
-            lastJumpNonce = config.jumpToBottomNonce
-            cancelQueuedSendIntent()
-            pendingJump = PendingJump(
-                nonce: config.jumpToBottomNonce, scopeKey: config.scopeKey,
-                interactionGeneration: scrollState.userInteractionGeneration
-            )
-        }
         recordIncomingSendIntent(config.pendingLocalSendIntent, scopeKey: config.scopeKey)
     }
 
@@ -338,10 +327,13 @@ extension ChatTranscriptViewController {
             let attrs = listView.layoutAttributesForItem(at: indexPath)
         else { return }
         let clampedOffset = min(max(0, request.textBubbleTopOffset), max(0, attrs.frame.height - 1))
+        let pillHeight =
+            returnButton.bounds.height > 0 ? returnButton.bounds.height : returnButton.intrinsicContentSize.height
         guard
             let targetY = TranscriptBubbleRevealGeometry.targetOffsetY(
                 bubbleMinY: attrs.frame.minY + clampedOffset, bubbleMaxY: attrs.frame.maxY,
-                viewport: currentViewport(listView), isReturnButtonVisible: scrollState.showReturnButton
+                viewport: currentViewport(listView), isReturnButtonVisible: scrollState.showReturnButton,
+                returnButtonHeight: pillHeight
             )
         else { return }
         listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: targetY), animated: false)
