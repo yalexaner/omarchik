@@ -1,10 +1,14 @@
 import Foundation
 import Markdown
 
-struct ChatMarkdownSource: Equatable, Sendable {
+struct ChatMarkdownSource: Hashable, Equatable, Sendable {
     let text: String
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.text.utf8.elementsEqual(rhs.text.utf8) }
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(text.utf8.count)
+        for byte in text.utf8 { hasher.combine(byte) }
+    }
 
     func extends(_ source: Self) -> Bool { text.utf8.starts(with: source.text.utf8) }
 
@@ -14,6 +18,11 @@ struct ChatMarkdownElement: Equatable, Identifiable, Sendable {
     struct ElementID: Hashable, Sendable {
         let start: SourceLocation?
         let fallback: Int?
+
+        init(start: SourceLocation?, fallback: Int?) {
+            self.start = start
+            self.fallback = fallback
+        }
 
         init(_ markup: any Markup) {
             start = markup.range?.lowerBound
@@ -43,6 +52,13 @@ struct ChatMarkdownElement: Equatable, Identifiable, Sendable {
 
     let id: ElementID
     let kind: Kind
+    let isClosedFence: Bool
+
+    init(id: ElementID, kind: Kind, isClosedFence: Bool = true) {
+        self.id = id
+        self.kind = kind
+        self.isClosedFence = isClosedFence
+    }
 }
 
 struct ChatMarkdownTable: Equatable, Sendable {
@@ -79,11 +95,25 @@ actor ChatMarkdownParser {
         cache.countLimit = 64
     }
 
-    func parse(_ source: ChatMarkdownSource) async -> [ChatMarkdownElement] {
+    func parse(
+        _ source: ChatMarkdownSource,
+        authoritative: Bool = true,
+        previous: (source: ChatMarkdownSource, elements: [ChatMarkdownElement])? = nil
+    ) async -> [ChatMarkdownElement] {
         guard !Task.isCancelled else { return [] }
         let bytes = Data(source.text.utf8)
         let key = bytes as NSData
         if let entry = cache.object(forKey: key) { return entry.elements }
+        if !authoritative, let previous, let plan = incrementalPlan(for: source, previous: previous) {
+            let tailDoc = Document(parsing: plan.tailText, options: [.disableSmartOpts])
+            let tailLines = plan.tailText.split(omittingEmptySubsequences: false) {
+                $0 == "\n" || $0 == "\r" || $0 == "\r\n"
+            }
+            let tailElements = Self.blocks(in: tailDoc, lines: tailLines).map {
+                $0.rebased(byLineOffset: plan.prefixLineOffset)
+            }
+            return Array(previous.elements.prefix(plan.frozenPrefixCount)) + tailElements
+        }
         let document = Document(parsing: source.text, options: [.disableSmartOpts])
         let lines = source.text.split(omittingEmptySubsequences: false) {
             $0 == "\n" || $0 == "\r" || $0 == "\r\n"
@@ -93,10 +123,27 @@ actor ChatMarkdownParser {
         return elements
     }
 
+    private func incrementalPlan(
+        for source: ChatMarkdownSource,
+        previous: (source: ChatMarkdownSource, elements: [ChatMarkdownElement])
+    ) -> ChatMarkdownIncrementalSplit.Plan? {
+        ChatMarkdownIncrementalSplit.plan(
+            previousText: previous.source.text,
+            previousElements: previous.elements,
+            nextText: source.text
+        )
+    }
+
     private static func blocks(in markup: any Markup, lines: [Substring]) -> [ChatMarkdownElement] {
         markup.children.compactMap { child in
             guard let kind = kind(of: child, lines: lines) else { return nil }
-            return ChatMarkdownElement(id: .init(child), kind: kind)
+            let closed: Bool =
+                if let code = child as? CodeBlock {
+                    ChatMarkdownFenceClassifier.isClosedFence(codeBlock: code, lines: lines)
+                } else {
+                    true
+                }
+            return ChatMarkdownElement(id: .init(child), kind: kind, isClosedFence: closed)
         }
     }
 

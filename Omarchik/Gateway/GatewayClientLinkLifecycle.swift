@@ -56,7 +56,7 @@ extension GatewayClient {
 
     var hasTerminalConnectionState: Bool {
         switch state {
-        case .failed, .pairingPending: true
+        case .failed, .pairingPending, .scopeUpgradeRequired: true
         default: false
         }
     }
@@ -65,6 +65,8 @@ extension GatewayClient {
     func recordTerminalFailure(_ failure: GatewayError) -> Bool {
         if failure == .pairingRequired {
             transition(.pairingPending)
+        } else if failure == .scopeMismatch {
+            transition(.scopeUpgradeRequired)
         } else if !failure.connectionCanRetry {
             transition(.failed(failure.localizedDescription))
         } else {

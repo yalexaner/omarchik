@@ -1,4 +1,10 @@
 import SwiftUI
+import UIKit
+
+private struct SelectableTextItem: Identifiable {
+    let id = UUID()
+    let text: String
+}
 
 struct ChatView: View {
     let session: ChatSession
@@ -6,83 +12,119 @@ struct ChatView: View {
     let diagnostics: any DiagnosticsSink
 
     @State private var presentedImage: PresentedChatImage?
+    @State private var selectableText: SelectableTextItem?
+    @State private var uiState = ChatTranscriptUIState()
+    @State private var measuredComposerHeight: CGFloat?
+    @State private var restingComposerHeight: CGFloat?
 
     var body: some View {
         let chat = store.chat(session.key)
-        let timeline = ChatTimelineBuilder.build(
-            messages: chat.messages, activeRun: chat.run, finishedReplies: chat.finishedReplies
+        let scopeKey = "\(store.connectionVersion.uuidString)::\(session.key)"
+        let isConnected = store.connectionState == .connected
+        let sessionSendIntent = store.pendingLocalSendIntent.flatMap {
+            $0.sessionKey == session.key ? $0 : nil
+        }
+
+        ChatTranscriptScrollView(
+            scopeKey: scopeKey,
+            chat: chat,
+            isConnected: isConnected,
+            hasMeasuredComposerInset: measuredComposerHeight != nil,
+            composerInset: measuredComposerHeight ?? 60,
+            restingComposerInset: restingComposerHeight,
+            pendingLocalSendIntent: sessionSendIntent,
+            uiState: uiState,
+            loadImage: { source, messageID, variant in
+                try await store.image(source, sessionKey: session.key, messageID: messageID, variant: variant)
+            },
+            onOpenImage: { presentedImage = $0 },
+            onSelectText: { selectableText = SelectableTextItem(text: $0) },
+            onLoadEarlier: { Task { await store.loadOlderMessages(session.key) } },
+            refresh: { await store.refreshChat(session.key) },
+            onConsumeLocalSendIntent: { store.consumeLocalSendIntent($0) }
         )
-        ChatTranscriptScrollView(hasMessages: !timeline.isEmpty) {
-            await store.refreshChat(session.key)
-        } content: {
-            LazyVStack(alignment: .leading, spacing: 18) {
-                if chat.olderPage != nil {
-                    Button("Load Earlier Messages") { Task { await store.loadOlderMessages(session.key) } }
-                        .disabled(chat.loading)
-                        .frame(maxWidth: .infinity)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            ChatComposerView(
+                session: session, store: store, diagnostics: diagnostics,
+                onRestingHeightChange: { resting in
+                    if restingComposerHeight.map({ abs($0 - resting) >= 0.5 }) ?? true {
+                        restingComposerHeight = resting
+                    }
                 }
-                if timeline.isEmpty { emptyTranscript(chat) }
-                ForEach(timeline) { item in
-                    timelineRow(item)
+            )
+            .id(session.key)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                let rounded = (height * 2).rounded() / 2
+                if measuredComposerHeight.map({ abs($0 - rounded) >= 0.5 }) ?? true {
+                    measuredComposerHeight = rounded
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            ChatComposerView(session: session, store: store, diagnostics: diagnostics).id(session.key)
         }
         .navigationTitle(session.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if store.connectionBannerState != .hidden {
-                ToolbarItem(placement: .topBarTrailing) {
+            let showsStatusPill = store.connectionBannerState != .hidden
+            ToolbarItem(placement: .topBarTrailing) {
+                if showsStatusPill {
                     ConnectionStatusPill(state: store.connectionBannerState)
                 }
             }
+            .sharedBackgroundVisibility(showsStatusPill ? .automatic : .hidden)
         }
         .task(id: session.key) { await store.open(session.key) }
         .onDisappear { store.close(session.key) }
         .fullScreenCover(item: $presentedImage) { FullScreenChatImage(image: $0) }
+        .sheet(item: $selectableText) { SelectTextSheet(text: $0.text) }
     }
+}
 
-    @ViewBuilder private func emptyTranscript(_ chat: Chat) -> some View {
-        if chat.loading {
-            ProgressView().frame(maxWidth: .infinity)
-        } else if let problem = chat.historyError {
+private struct SelectTextSheet: View {
+    let text: String
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding()
+            }
+            .navigationTitle("Select Text")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Copy") { UIPasteboard.general.string = text }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+@MainActor
+struct TranscriptEmptyStateView: View {
+    let isLoading: Bool
+    let historyError: String?
+    let onRetry: () -> Void
+
+    var body: some View {
+        if isLoading {
+            ProgressView().frame(maxWidth: .infinity).padding(.vertical, 32)
+        } else if let historyError {
             ContentUnavailableView {
                 Label("Couldn’t load the conversation", systemImage: "exclamationmark.bubble")
             } description: {
-                Text(problem)
+                Text(historyError)
             } actions: {
-                Button("Try Again") { Task { await store.refreshChat(session.key) } }
+                Button("Try Again", action: onRetry)
             }
         } else {
             ContentUnavailableView("Start the conversation", systemImage: "text.bubble")
-        }
-    }
-
-    @ViewBuilder private func timelineRow(_ item: ChatTimelineItem) -> some View {
-        let connected = store.connectionState == .connected
-        let imageLoader: ChatImageFetch = { source, messageID, variant in
-            try await store.image(source, sessionKey: session.key, messageID: messageID, variant: variant)
-        }
-        switch item {
-        case .user(_, let message):
-            UserMessageView(
-                message: message, isConnected: connected,
-                loadImage: imageLoader, onOpenImage: { presentedImage = $0 }
-            )
-        case .assistantTurn(let turn):
-            AssistantTurnView(
-                turn: turn, isConnected: connected,
-                loadImage: imageLoader, onOpenImage: { presentedImage = $0 }
-            )
-        case .standalone(_, let message):
-            StandaloneMessageView(
-                message: message, isConnected: connected,
-                loadImage: imageLoader, onOpenImage: { presentedImage = $0 }
-            )
         }
     }
 }

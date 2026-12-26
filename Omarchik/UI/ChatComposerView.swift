@@ -5,6 +5,7 @@ struct ChatComposerView: View {
     let session: ChatSession
     let store: ChatStore
     let diagnostics: any DiagnosticsSink
+    var onRestingHeightChange: (CGFloat) -> Void = { _ in }
 
     @State private var text = ""
     @State private var images: [DraftImage] = []
@@ -14,6 +15,9 @@ struct ChatComposerView: View {
     @State private var importing = false
     @State private var pendingPastes = 0
     @State private var draftGeneration = 0
+    @State private var composerHeight: CGFloat?
+    @Namespace private var composerGlassNamespace
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private let maximumDraftImages = 8
 
@@ -25,10 +29,35 @@ struct ChatComposerView: View {
                 offlineFooter
             }
         }
+        .background { composerBackdrop }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            (proxy.size.height * 2).rounded() / 2
+        } action: { height in
+            composerHeight = height
+            if isAtRestingExtent { onRestingHeightChange(height) }
+        }
+        .onChange(of: isAtRestingExtent) { _, resting in
+            if resting, let composerHeight { onRestingHeightChange(composerHeight) }
+        }
         .onChange(of: selection) { _, selected in
             guard !selected.isEmpty, !importing else { return }
             Task { await importPhotos(selected) }
         }
+    }
+
+    private var composerBackdrop: some View {
+        VStack(spacing: 0) {
+            LinearGradient(
+                colors: [Color(.systemBackground).opacity(0), Color(.systemBackground).opacity(0.96)],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 18)
+            Color(.systemBackground)
+        }
+        .ignoresSafeArea(.container, edges: .bottom)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 
     private func composer(_ chat: Chat) -> some View {
@@ -70,7 +99,7 @@ struct ChatComposerView: View {
     private func messageField(_ chat: Chat) -> some View {
         PasteableTextView(
             text: Binding(get: { text }, set: { updateText($0, sending: chat.sending) }),
-            isEditable: !chat.sending,
+            acceptsEdits: !chat.sending,
             maximumImages: maximumDraftImages,
             onPasteStart: {
                 pendingPastes += 1
@@ -84,18 +113,7 @@ struct ChatComposerView: View {
             }
         )
         .padding(.horizontal, 4)
-        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22))
-        .overlay(alignment: .topLeading) {
-            if text.isEmpty {
-                Text("Message")
-                    .foregroundStyle(.secondary)
-                    .padding(.leading, 14)
-                    .padding(.top, 10)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
-        .disabled(chat.sending)
+        .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 22, style: .continuous))
     }
 
     @ViewBuilder private func composerNotice(_ chat: Chat) -> some View {
@@ -121,6 +139,13 @@ struct ChatComposerView: View {
     }
 
     private var shouldShowComposer: Bool { composerState.shouldShowComposer }
+
+    private var isAtRestingExtent: Bool {
+        let chat = store.chat(session.key)
+        let fallback = chat.messages.isEmpty ? nil : chat.historyError
+        let hasNotice = (sendError ?? chat.error ?? chat.activeAbortError ?? fallback) != nil
+        return shouldShowComposer && text.isEmpty && images.isEmpty && !hasNotice
+    }
 
     private var offlineFooter: some View {
         Text("Offline · Read-only")
@@ -152,43 +177,41 @@ struct ChatComposerView: View {
         }
     }
 
-    @ViewBuilder private func actionButton(_ chat: Chat) -> some View {
-        if chat.run != nil {
-            let stopEnabled = composerState.canStop(stopping: chat.stopping)
-            Button {
+    private func actionButton(_ chat: Chat) -> some View {
+        let isRunning = chat.run != nil
+        let enabled =
+            isRunning
+            ? composerState.canStop(stopping: chat.stopping)
+            : composerState.canSend(sending: chat.sending, importing: importing, pendingPastes: pendingPastes)
+        let glass: Glass =
+            if isRunning {
+                .regular.tint(.red).interactive()
+            } else if enabled {
+                .regular.tint(.accentColor).interactive()
+            } else {
+                .regular.interactive()
+            }
+
+        return Button {
+            if isRunning {
                 Task { await store.abort(session: session.key) }
-            } label: {
-                Image(systemName: "stop.fill")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 44, height: 44)
-                    .contentShape(.circle)
-            }
-            .accessibilityLabel("Stop")
-            .buttonStyle(.plain)
-            .glassEffect(.regular.tint(.red).interactive(), in: .circle)
-            .disabled(!stopEnabled)
-        } else {
-            let enabled = composerState.canSend(
-                sending: chat.sending, importing: importing, pendingPastes: pendingPastes
-            )
-            Button {
+            } else {
                 Task { await send() }
-            } label: {
-                Image(systemName: "arrow.up")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(enabled ? .white : .secondary)
-                    .frame(width: 44, height: 44)
-                    .contentShape(.circle)
             }
-            .accessibilityLabel("Send")
-            .buttonStyle(.plain)
-            .glassEffect(
-                enabled ? .regular.tint(.accentColor).interactive() : .regular.interactive(),
-                in: .circle
-            )
-            .disabled(!enabled)
+        } label: {
+            Image(systemName: isRunning ? "stop.fill" : "arrow.up")
+                .font(.body.weight(.semibold))
+                .foregroundStyle(isRunning || enabled ? .white : .secondary)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                .frame(width: 44, height: 44)
+                .contentShape(.circle)
         }
+        .accessibilityLabel(isRunning ? "Stop" : "Send")
+        .buttonStyle(.plain)
+        .glassEffect(glass, in: .circle)
+        .glassEffectID("composerAction", in: composerGlassNamespace)
+        .disabled(!enabled)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: isRunning)
     }
 
     private var canSend: Bool {
@@ -209,12 +232,22 @@ struct ChatComposerView: View {
     private func send() async {
         guard canSend, !importing, pendingPastes == 0, !store.chat(session.key).sending else { return }
         sendError = nil
+        let submittedDraftID = draftID
         do {
-            try await store.send(text: text, images: images, id: draftID, to: session.key)
-            text = ""
-            images = []
-            draftGeneration += 1
-            resetDraftID()
+            let outcome = try await store.send(text: text, images: images, id: submittedDraftID, to: session.key)
+            switch outcome {
+            case .accepted:
+                if draftID == submittedDraftID {
+                    text = ""
+                    images = []
+                    draftGeneration += 1
+                    resetDraftID()
+                }
+            case .ambiguous(let message):
+                sendError = message
+            case .staleConnection:
+                sendError = GatewayError.disconnected.localizedDescription
+            }
         } catch {
             sendError = error.localizedDescription
         }

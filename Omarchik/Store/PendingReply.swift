@@ -1,3 +1,142 @@
+import Foundation
+
+struct StreamingReply: Equatable {
+    static let maxClearedPreambles = 16
+    static let maxClearedPreamblesUTF8Bytes = 16_384
+
+    var id: String
+    var logicalID: String
+    var phase = ""
+    var text = ""
+    var sequence = -1
+    var finalMessage: ChatMessage?
+    var endState: ChatEvent.State?
+    var sessionAbortable = false
+    var hasDelta = false
+    var activityBlocks: [ChatBlock] = []
+    var sawReplaceInLinkEpoch: Int?
+    var replaceRevision = 0
+    var stepRevision = 0
+    var clearedPreambles: [String] = []
+    var clearedPreamblesUTF8Bytes = 0
+    var preambleProjectionOverflowed = false
+    var confirmedAggregatePrefixUTF8: Int?
+
+    init(id: String, logicalID: String? = nil) {
+        self.id = id
+        self.logicalID = logicalID ?? id
+    }
+
+    var isTerminal: Bool { endState != nil }
+
+    var projectedLiveText: String {
+        guard !preambleProjectionOverflowed,
+            let offset = confirmedAggregatePrefixUTF8,
+            offset > 0, offset <= text.utf8.count
+        else { return text }
+        let utf8Index = text.utf8.index(text.utf8.startIndex, offsetBy: offset)
+        guard let scalarIndex = utf8Index.samePosition(in: text) else { return text }
+        return String(text[scalarIndex...])
+    }
+
+    func liveTurnState(allowProjection: Bool = true, activeOnly: Bool = false) -> LiveTurnState {
+        let carriedPreambles = !activeOnly && allowProjection && !preambleProjectionOverflowed ? clearedPreambles : []
+        return LiveTurnState(
+            runId: id,
+            logicalID: logicalID,
+            phase: phase,
+            text: allowProjection ? projectedLiveText : text,
+            activityBlocks: activityBlocks,
+            endState: activeOnly ? nil : endState,
+            replaceRevision: replaceRevision,
+            stepRevision: stepRevision,
+            clearedPreambles: carriedPreambles
+        )
+    }
+
+    mutating func replaceReconciledText(_ updated: String) {
+        guard updated != text else { return }
+        let previousText = text
+        let previousVisible = projectedLiveText
+        text = updated
+        let extendsPrevious = !previousText.isEmpty && updated.utf8.starts(with: previousText.utf8)
+        if let offset = confirmedAggregatePrefixUTF8, extendsPrevious {
+            confirmedAggregatePrefixUTF8 = offset
+        } else if !preambleProjectionOverflowed, !clearedPreambles.isEmpty {
+            confirmedAggregatePrefixUTF8 = PreambleProjection.confirmedAggregatePrefixUTF8(
+                in: updated, preambles: clearedPreambles, previousVisible: previousVisible
+            )
+        } else {
+            confirmedAggregatePrefixUTF8 = nil
+        }
+    }
+
+    mutating func apply(_ event: ChatEvent, linkEpoch: Int = 0) {
+        sequence = event.seq
+        switch event.state {
+        case .status:
+            if let phase = event.phase { self.phase = phase }
+        case .delta:
+            hasDelta = true
+            let delta = event.deltaText ?? ""
+            if event.replace == true {
+                applyReplaceDelta(delta, linkEpoch: linkEpoch)
+            } else {
+                text += delta
+            }
+            if let message = event.message {
+                let activity = message.content.filter { block in
+                    switch block {
+                    case .thinking, .tool: true
+                    default: false
+                    }
+                }
+                if !activity.isEmpty { activityBlocks = activity }
+            }
+        case .final, .aborted, .error:
+            finalMessage = event.message
+            endState = event.state
+        }
+    }
+
+    private mutating func applyReplaceDelta(_ delta: String, linkEpoch: Int) {
+        let previousVisible = projectedLiveText
+        let trimmedOld = previousVisible.trimmingCharacters(in: .whitespacesAndNewlines)
+        if delta.isEmpty {
+            confirmedAggregatePrefixUTF8 = nil
+            if !trimmedOld.isEmpty {
+                stepRevision += 1
+                recordClearedPreamble(trimmedOld)
+            }
+        } else if !preambleProjectionOverflowed, !clearedPreambles.isEmpty {
+            confirmedAggregatePrefixUTF8 = PreambleProjection.confirmedAggregatePrefixUTF8(
+                in: delta, preambles: clearedPreambles, previousVisible: previousVisible
+            )
+        } else {
+            confirmedAggregatePrefixUTF8 = nil
+        }
+        text = delta
+        sawReplaceInLinkEpoch = linkEpoch
+        replaceRevision += 1
+        activityBlocks.removeAll()
+    }
+
+    private mutating func recordClearedPreamble(_ preamble: String) {
+        guard !preambleProjectionOverflowed else { return }
+        let byteCount = preamble.utf8.count
+        let exceedsCount = clearedPreambles.count >= Self.maxClearedPreambles
+        let exceedsBytes = clearedPreamblesUTF8Bytes + byteCount > Self.maxClearedPreamblesUTF8Bytes
+        if exceedsCount || exceedsBytes {
+            preambleProjectionOverflowed = true
+            clearedPreambles.removeAll()
+            clearedPreamblesUTF8Bytes = 0
+            return
+        }
+        clearedPreambles.append(preamble)
+        clearedPreamblesUTF8Bytes += byteCount
+    }
+}
+
 struct PendingReply: Equatable {
     var reply: StreamingReply
     var anchorMessageID: String?
@@ -7,6 +146,19 @@ struct PendingReply: Equatable {
     var priorHistoryTime: Double?
     private(set) var retainedPriorMessageID: String?
     private(set) var lostSuccessorIDs = false
+
+    func projectedFinalMessage(allowProjection: Bool) -> ChatMessage? {
+        guard let finalMessage = reply.finalMessage else { return nil }
+        guard allowProjection, !refreshedAfterTerminal, !finalMessage.isOperationalNotice else {
+            return finalMessage
+        }
+        return PreambleProjection.projectFinalMessage(
+            finalMessage,
+            clearedPreambles: reply.clearedPreambles,
+            overflowed: reply.preambleProjectionOverflowed,
+            lastVisibleStep: reply.projectedLiveText
+        )
+    }
 
     mutating func recordSuccessor(_ id: String, aliasOf original: String? = nil) {
         guard !id.isEmpty, !successorRunIDs.contains(id) else { return }
@@ -45,5 +197,142 @@ struct PendingReply: Equatable {
         if let recorded = message.recordTimestampMs, recorded.isFinite { return recorded }
         if let timestamp = message.timestamp, timestamp.isFinite { return timestamp }
         return nil
+    }
+}
+
+enum PreambleProjection {
+    static func confirmedAggregatePrefixUTF8(
+        in text: String, preambles: [String], previousVisible: String
+    ) -> Int? {
+        let trimmedPrev = previousVisible.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !preambles.isEmpty, !trimmedPrev.isEmpty,
+            let remainderStart = matchPreamblesPrefix(in: text, preambles: preambles)
+        else { return nil }
+        let remainderTrimmed = text[remainderStart...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remainderTrimmed.isEmpty, remainderTrimmed.hasPrefix(trimmedPrev) else { return nil }
+        return text.utf8.distance(from: text.startIndex, to: remainderStart)
+    }
+
+    static func projectFinalMessage(
+        _ message: ChatMessage, clearedPreambles: [String], overflowed: Bool, lastVisibleStep: String
+    ) -> ChatMessage {
+        let trimmedStep = lastVisibleStep.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !overflowed, !clearedPreambles.isEmpty, !trimmedStep.isEmpty,
+            let projectedBlocks = stripLeadingPreambles(from: message.content, preambles: clearedPreambles)
+        else { return message }
+        let survivingProse = projectedBlocks.compactMap { block -> String? in
+            guard case .text(let value) = block else { return nil }
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        guard !survivingProse.isEmpty else { return message }
+        let matchesStep =
+            survivingProse.joined(separator: "\n\n").hasPrefix(trimmedStep)
+            || survivingProse.joined(separator: "\n").hasPrefix(trimmedStep)
+        guard matchesStep else { return message }
+        return message.replacingContent(projectedBlocks)
+    }
+
+    private static func stripLeadingPreambles(from blocks: [ChatBlock], preambles: [String]) -> [ChatBlock]? {
+        var result: [ChatBlock] = []
+        result.reserveCapacity(blocks.count)
+        var preambleIndex = 0
+        var blockIndex = 0
+        while blockIndex < blocks.count, preambleIndex < preambles.count {
+            let block = blocks[blockIndex]
+            blockIndex += 1
+            guard case .text(let text) = block else {
+                result.append(block)
+                continue
+            }
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+            guard let consumed = consumePreamblesFromTextBlock(text, preambles: preambles, startIndex: preambleIndex)
+            else { return nil }
+            preambleIndex = consumed.nextPreambleIndex
+            if let remainder = consumed.remainder {
+                result.append(.text(remainder))
+            }
+        }
+        guard preambleIndex == preambles.count else { return nil }
+        if blockIndex < blocks.count {
+            result.append(contentsOf: blocks[blockIndex...])
+        }
+        return result
+    }
+
+    private static func matchPreamblesPrefix(in text: String, preambles: [String]) -> String.Index? {
+        var cursor = skipLeadingWhitespace(in: text, from: text.startIndex)
+        for (offset, preamble) in preambles.enumerated() {
+            guard text[cursor...].hasPrefix(preamble) else { return nil }
+            cursor = text.index(cursor, offsetBy: preamble.count)
+            let isLast = offset == preambles.count - 1
+            guard let next = advancePastLineBoundary(in: text, from: cursor, skipNextLineIndent: !isLast) else {
+                return nil
+            }
+            cursor = next
+        }
+        return cursor < text.endIndex ? cursor : nil
+    }
+
+    private static func consumePreamblesFromTextBlock(
+        _ text: String, preambles: [String], startIndex: Int
+    ) -> (nextPreambleIndex: Int, remainder: String?)? {
+        var cursor = skipLeadingWhitespace(in: text, from: text.startIndex)
+        var preambleIndex = startIndex
+        while preambleIndex < preambles.count {
+            let preamble = preambles[preambleIndex]
+            guard text[cursor...].hasPrefix(preamble) else { return nil }
+            cursor = text.index(cursor, offsetBy: preamble.count)
+            preambleIndex += 1
+            if text[cursor...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return (preambleIndex, nil)
+            }
+            let skipIndent = preambleIndex < preambles.count
+            guard let next = advancePastLineBoundary(in: text, from: cursor, skipNextLineIndent: skipIndent) else {
+                return nil
+            }
+            cursor = next
+            if preambleIndex == preambles.count {
+                return (preambleIndex, String(text[cursor...]))
+            }
+        }
+        return (preambleIndex, nil)
+    }
+
+    private static func advancePastLineBoundary(
+        in text: String, from index: String.Index, skipNextLineIndent: Bool
+    ) -> String.Index? {
+        var cursor = skipHorizontalSpaces(in: text, from: index)
+        guard cursor < text.endIndex, isLineBreak(text[cursor]) else { return nil }
+        cursor = text.index(after: cursor)
+        while cursor < text.endIndex {
+            let lineScan = skipHorizontalSpaces(in: text, from: cursor)
+            if lineScan < text.endIndex, isLineBreak(text[lineScan]) {
+                cursor = text.index(after: lineScan)
+                continue
+            }
+            return skipNextLineIndent ? lineScan : cursor
+        }
+        return cursor
+    }
+
+    private static func skipLeadingWhitespace(in text: String, from index: String.Index) -> String.Index {
+        var cursor = index
+        while cursor < text.endIndex, text[cursor].isWhitespace {
+            cursor = text.index(after: cursor)
+        }
+        return cursor
+    }
+
+    private static func skipHorizontalSpaces(in text: String, from index: String.Index) -> String.Index {
+        var cursor = index
+        while cursor < text.endIndex, text[cursor] == " " || text[cursor] == "\t" {
+            cursor = text.index(after: cursor)
+        }
+        return cursor
+    }
+
+    private static func isLineBreak(_ character: Character) -> Bool {
+        character == "\n" || character == "\r" || character == "\r\n"
     }
 }

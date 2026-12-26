@@ -3,65 +3,177 @@ import SwiftUI
 import UIKit
 
 struct ChatMarkdownView: View {
+    private struct SubmissionKey: Equatable {
+        let presentationID: ObjectIdentifier
+        let source: ChatMarkdownSource
+        let context: ChatMarkdownStreamContext?
+    }
+
     let text: String
-    @State private var presentation = ChatMarkdownPresentation()
+    var stateKey: String?
+    var uiState: ChatTranscriptUIState?
+    var streamContext: ChatMarkdownStreamContext?
+    var suppressRawFallback = false
+    @State private var localPresentation = ChatMarkdownPresentation()
+    @State private var mountedKey: String?
+    @State private var mountedPresentation: ChatMarkdownPresentation?
+
+    private var presentation: ChatMarkdownPresentation {
+        if let stateKey, let uiState {
+            let current = uiState.markdownPresentation(for: stateKey)
+            if mountedKey == stateKey, let mountedPresentation, mountedPresentation === current {
+                return mountedPresentation
+            }
+            return current
+        }
+        return localPresentation
+    }
 
     var body: some View {
         let source = ChatMarkdownSource(text: text)
-        let elements = presentation.elements(for: source)
-        Group {
+        let activePresentation = presentation
+        let isLive = streamContext?.isLive ?? false
+        let elements = activePresentation.elements(for: source, context: streamContext)
+        let submission = SubmissionKey(
+            presentationID: ObjectIdentifier(activePresentation), source: source, context: streamContext
+        )
+        VStack(alignment: .leading, spacing: 0) {
             if let elements {
-                ChatMarkdownElements(elements: elements)
-            } else if !text.isEmpty {
+                ChatMarkdownElements(
+                    elements: elements, uiState: uiState, presentation: activePresentation, isLive: isLive,
+                    resetToken: activePresentation.resetToken, isTopLevel: true
+                )
+            } else if !text.isEmpty, !isLive, !suppressRawFallback {
                 Text(verbatim: text).textSelection(.enabled)
             }
         }
-        .onAppear { presentation.submit(source) }
-        .onChange(of: source) { _, value in presentation.submit(value) }
-        .onDisappear { presentation.cancel() }
+        .onAppear { mount(source: source, context: streamContext) }
+        .onChange(of: stateKey) { _, _ in mount(source: source, context: streamContext) }
+        .onChange(of: submission) { _, next in
+            let current = presentation
+            if stateKey != nil, uiState != nil, mountedPresentation !== current {
+                mount(source: next.source, context: next.context)
+            } else {
+                current.submit(next.source, context: next.context)
+            }
+        }
+        .onDisappear { unmount() }
+    }
+
+    private func mount(source: ChatMarkdownSource, context: ChatMarkdownStreamContext?) {
+        if let previousKey = mountedKey, previousKey != stateKey {
+            if let previous = mountedPresentation {
+                uiState?.releaseMarkdownPresentation(for: previousKey, matching: previous)
+            }
+            mountedKey = nil
+            mountedPresentation = nil
+        }
+        if let stateKey, let uiState {
+            let existing = uiState.markdownPresentation(for: stateKey)
+            let active: ChatMarkdownPresentation
+            if mountedKey == stateKey, let mountedPresentation, mountedPresentation === existing {
+                active = mountedPresentation
+            } else {
+                if let previousKey = mountedKey, let previous = mountedPresentation {
+                    uiState.releaseMarkdownPresentation(for: previousKey, matching: previous)
+                }
+                active = uiState.retainMarkdownPresentation(for: stateKey)
+                mountedKey = stateKey
+                mountedPresentation = active
+            }
+            active.submit(source, context: context)
+        } else {
+            localPresentation.submit(source, context: context)
+        }
+    }
+
+    private func unmount() {
+        if let key = mountedKey, let mounted = mountedPresentation {
+            uiState?.releaseMarkdownPresentation(for: key, matching: mounted)
+            mountedKey = nil
+            mountedPresentation = nil
+        } else if stateKey == nil || uiState == nil {
+            localPresentation.cancelPendingWork()
+        }
     }
 }
 
 private struct ChatMarkdownElements: View {
     let elements: [ChatMarkdownElement]
+    var uiState: ChatTranscriptUIState?
+    let presentation: ChatMarkdownPresentation
+    var isLive = false
+    var resetToken = 0
+    var isTopLevel = false
 
     var body: some View {
+        let lastIndex = elements.indices.last
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(elements) { ChatMarkdownElementView(element: $0) }
+            ForEach(Array(elements.enumerated()), id: \.element.id) { index, element in
+                let isActiveTrailing = isTopLevel && isLive && index == lastIndex
+                ChatMarkdownElementView(
+                    element: element, uiState: uiState, presentation: presentation, isLive: isLive,
+                    isActiveTrailing: isActiveTrailing, resetToken: resetToken
+                )
+            }
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
 private struct ChatMarkdownElementView: View {
     let element: ChatMarkdownElement
+    var uiState: ChatTranscriptUIState?
+    let presentation: ChatMarkdownPresentation
+    var isLive = false
+    var isActiveTrailing = false
+    var resetToken = 0
 
     var body: some View {
         switch element.kind {
         case .paragraph(let value):
-            Text(value).textSelection(.enabled)
+            if isActiveTrailing {
+                StreamingRevealText(
+                    blockID: element.id, text: value, isLive: isLive,
+                    resetToken: resetToken, presentation: presentation
+                )
+            } else {
+                Text(value).textSelection(.enabled)
+            }
         case .heading(let level, let value):
             Text(value)
                 .font(headingFont(level))
                 .textSelection(.enabled)
                 .padding(.top, level <= 2 ? 4 : 2)
         case .quote(let elements):
-            ChatMarkdownElements(elements: elements)
-                .foregroundStyle(.secondary)
-                .padding(.leading, 12)
-                .overlay(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 1.5).fill(.separator).frame(width: 3)
-                }
+            ChatMarkdownElements(
+                elements: elements, uiState: uiState, presentation: presentation,
+                isLive: isLive, resetToken: resetToken
+            )
+            .foregroundStyle(.secondary)
+            .padding(.leading, 12)
+            .overlay(alignment: .leading) {
+                RoundedRectangle(cornerRadius: 1.5).fill(.separator).frame(width: 3)
+            }
         case .list(let items):
-            ForEach(items) { item in
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    listMarker(item).foregroundStyle(.secondary)
-                    ChatMarkdownElements(elements: item.blocks)
+            VStack(alignment: .leading, spacing: 6) {
+                ForEach(items) { item in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        listMarker(item).foregroundStyle(.secondary)
+                        ChatMarkdownElements(
+                            elements: item.blocks, uiState: uiState, presentation: presentation,
+                            isLive: isLive, resetToken: resetToken
+                        )
+                    }
                 }
             }
         case .rule:
             Divider().padding(.vertical, 4)
         case .code(let code, let language):
-            ChatCodeBlock(code: code, language: language)
+            ChatCodeBlock(
+                code: code, language: language, uiState: uiState,
+                isHighlightEligible: !isLive || element.isClosedFence
+            )
         case .table(let table):
             ChatMarkdownTableView(table: table)
         }
@@ -152,8 +264,15 @@ struct CodeCopyState: Equatable, Sendable {
 }
 
 struct ChatCodeBlock: View {
+    private struct HighlightTaskKey: Equatable {
+        let request: ChatCodeHighlightRequest
+        let eligible: Bool
+    }
+
     let code: String
     let language: String
+    var uiState: ChatTranscriptUIState?
+    var isHighlightEligible = true
     @State private var copyState = CodeCopyState()
     @State private var highlighted: (request: ChatCodeHighlightRequest, text: AttributedString)?
     @Environment(\.colorScheme) private var colorScheme
@@ -162,6 +281,11 @@ struct ChatCodeBlock: View {
         let request = ChatCodeHighlightRequest(
             source: ChatMarkdownSource(text: code), language: language, isDark: colorScheme == .dark
         )
+        let cached = isHighlightEligible ? uiState?.cachedHighlight(for: request) : nil
+        let displayed =
+            cached
+            ?? (isHighlightEligible && highlighted?.request == request ? highlighted?.text : nil)
+            ?? AttributedString(code)
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Text(language.isEmpty ? "Code" : language)
@@ -181,22 +305,32 @@ struct ChatCodeBlock: View {
             }
             .font(.caption)
             ScrollView(.horizontal) {
-                Text(
-                    highlighted?.request == request
-                        ? highlighted?.text ?? AttributedString(code) : AttributedString(code)
-                )
-                .font(.system(.callout, design: .monospaced))
-                .fixedSize(horizontal: true, vertical: false)
-                .textSelection(.enabled)
-                .padding(.bottom, 4)
+                Text(displayed)
+                    .font(.system(.callout, design: .monospaced))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .textSelection(.enabled)
+                    .padding(.bottom, 4)
             }
         }
         .padding(10)
         .background(.quaternary, in: .rect(cornerRadius: 10))
-        .task(id: request) {
+        .task(id: HighlightTaskKey(request: request, eligible: isHighlightEligible)) {
+            guard isHighlightEligible else {
+                highlighted = nil
+                return
+            }
+            if let cached = uiState?.cachedHighlight(for: request) {
+                highlighted = (request, cached)
+                return
+            }
             let result = await ChatCodeHighlighter.render(request)
             guard !Task.isCancelled else { return }
-            highlighted = result.map { (request, $0) }
+            if let result {
+                uiState?.storeHighlight(result, for: request)
+                highlighted = (request, result)
+            } else {
+                highlighted = nil
+            }
         }
         .onChange(of: request.source) { _, _ in
             copyState.invalidateForCodeChange()
@@ -215,7 +349,7 @@ struct ChatCodeBlock: View {
     }
 }
 
-struct ChatCodeHighlightRequest: Equatable, Sendable {
+struct ChatCodeHighlightRequest: Hashable, Equatable, Sendable {
     let source: ChatMarkdownSource
     let language: String
     let isDark: Bool

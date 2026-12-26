@@ -16,15 +16,45 @@ struct ChatTimelineBuildState {
         var pendingAnchor: String?
     }
 
-    private var entries: [Entry] = []
+    let localTurnIdentities: [LocalTurnIdentity]
+    var entries: [Entry] = []
     private var openGroup: TurnDraft?
     private var lastUnbrokenUser: ChatMessage?
+
+    init(localTurnIdentities: [LocalTurnIdentity] = []) {
+        self.localTurnIdentities = localTurnIdentities
+    }
+
+    mutating func ingestLocalTurns(_ localTurns: [LocalUserTurn], existingMessages: [ChatMessage]) {
+        for local in localTurns {
+            let identity = localTurnIdentities.last { $0.draftID == local.draftID }
+            let alreadyPresent = existingMessages.contains { msg in
+                guard msg.role == "user" else { return false }
+                if let key = msg.idempotencyKey, !key.isEmpty, local.expectedUserKeys.contains(key) { return true }
+                return identity?.matchesUser(msg) == true
+            }
+            guard !alreadyPresent else { continue }
+            let synthetic = local.syntheticMessage()
+            let candidates = local.candidateRunIDs
+            if let matchIdx = entries.firstIndex(where: { Self.entryMatchesRunIDs($0, candidates: candidates) }) {
+                insertMatchedUser(synthetic, at: matchIdx)
+            } else if let laterIdx = firstLaterLocalTurnEntryIndex(after: local.draftID) {
+                entries.insert(.user(message: synthetic), at: laterIdx)
+            } else {
+                ingest(synthetic)
+            }
+        }
+    }
 
     mutating func ingest(_ message: ChatMessage) {
         if message.role == "user" {
             flushOpenGroup()
-            entries.append(.user(message: message))
-            lastUnbrokenUser = message
+            if let matchIdx = earlierMatchingTurnIndex(forUser: message) {
+                entries.insert(.user(message: message), at: matchIdx)
+            } else {
+                entries.append(.user(message: message))
+                lastUnbrokenUser = message
+            }
             return
         }
         let isAssistant = message.role == "assistant"
@@ -39,6 +69,9 @@ struct ChatTimelineBuildState {
         }
         if let runId = message.runId, !runId.isEmpty {
             ingestRunMessage(message, runId: runId)
+        } else if message.isOperationalNotice {
+            flushOpenGroup()
+            entries.append(.standalone(message: message))
         } else if isToolOrNested {
             ingestLegacyToolMessage(message)
         } else {
@@ -50,6 +83,11 @@ struct ChatTimelineBuildState {
         if var group = openGroup, group.runId == runId {
             group.rows.append(message)
             openGroup = group
+        } else if message.isOperationalNotice {
+            if !appendNoticeToExistingTurn(message, runId: runId) {
+                flushOpenGroup()
+                entries.append(.standalone(message: message))
+            }
         } else {
             flushOpenGroup()
             openGroup = TurnDraft(runId: runId, rows: [message], precedingUser: lastUnbrokenUser)
@@ -86,20 +124,19 @@ struct ChatTimelineBuildState {
         }
     }
 
-    mutating func mergePending(_ pending: PendingReply, laterRunIDs: Set<String>) {
+    mutating func mergePending(_ pending: PendingReply, laterRunIDs: Set<String>, allowProjection: Bool = true) {
         let reply = pending.reply
+        let effectiveProjection = allowProjection && !pending.refreshedAfterTerminal
+        let projectedFinal = pending.projectedFinalMessage(allowProjection: allowProjection)
         let candidates = Set([reply.id, reply.logicalID].filter { !$0.isEmpty })
         if let index = turnIndex(matching: candidates, finalMessageID: reply.finalMessage?.id) {
             if case .turn(var draft) = entries[index] {
                 let hasAuthoritative = draft.rows.contains { $0.commitsPending(reply) }
                 if !hasAuthoritative {
-                    if let finalMsg = reply.finalMessage, !finalMsg.content.isEmpty {
+                    if let finalMsg = projectedFinal, !finalMsg.content.isEmpty {
                         draft.overlayFinal = finalMsg
                     }
-                    draft.liveState = LiveTurnState(
-                        runId: reply.id, phase: reply.phase, text: reply.text,
-                        activityBlocks: reply.activityBlocks, endState: reply.endState
-                    )
+                    draft.liveState = reply.liveTurnState(allowProjection: effectiveProjection)
                 }
                 entries[index] = .turn(draft)
             }
@@ -109,26 +146,21 @@ struct ChatTimelineBuildState {
             runId: reply.id,
             rows: [],
             precedingUser: matchingUser(for: candidates),
-            liveState: LiveTurnState(
-                runId: reply.id, phase: reply.phase, text: reply.text,
-                activityBlocks: reply.activityBlocks, endState: reply.endState
-            ),
-            overlayFinal: reply.finalMessage,
+            liveState: reply.liveTurnState(allowProjection: effectiveProjection),
+            overlayFinal: projectedFinal,
             pendingAnchor: pending.anchorMessageID
         )
         let allLaterRunIDs = laterRunIDs.union(pending.successorRunIDs)
         let insertionIndex = Self.pendingInsertionIndex(
-            in: entries, pending: pending, candidates: candidates, laterRunIDs: allLaterRunIDs
+            in: entries, pending: pending, candidates: candidates,
+            laterRunIDs: allLaterRunIDs, localTurnIdentities: localTurnIdentities
         )
         entries.insert(.turn(overlay), at: insertionIndex)
     }
 
     mutating func mergeActiveRun(_ run: StreamingReply) {
         let candidates = Set([run.id, run.logicalID].filter { !$0.isEmpty })
-        let live = LiveTurnState(
-            runId: run.id, phase: run.phase, text: run.text,
-            activityBlocks: run.activityBlocks, endState: nil
-        )
+        let live = run.liveTurnState(allowProjection: true, activeOnly: true)
         if let index = turnIndex(matching: candidates), case .turn(var draft) = entries[index] {
             let hasPersistedFinal = draft.rows.contains { $0.commitsPending(run) }
             if !hasPersistedFinal {
@@ -156,7 +188,8 @@ struct ChatTimelineBuildState {
             case .standalone(let message):
                 return .standalone(id: ids[index], message: message)
             case .turn(let draft):
-                return .assistantTurn(Self.buildTurn(id: ids[index], from: draft, precedingUsers: precedingUsers))
+                let matchedUser = summaryUser(for: draft, precedingUsers: precedingUsers)
+                return .assistantTurn(Self.buildTurn(id: ids[index], from: draft, matchedUser: matchedUser))
             }
         }
     }
@@ -169,13 +202,24 @@ struct ChatTimelineBuildState {
         for index in entries.indices.reversed() {
             let candidate: String
             switch entries[index] {
-            case .user(let msg), .standalone(let msg):
+            case .user(let msg):
+                if let identity = localTurnIdentities.last(where: { $0.matchesUser(msg) }) {
+                    candidate = identity.userPresentationID
+                } else {
+                    let base = Self.messageBaseKey(for: msg)
+                    let occ = (suffixCounts[base] ?? 0) + 1
+                    suffixCounts[base] = occ
+                    candidate = "\(base)#\(occ)"
+                }
+            case .standalone(let msg):
                 let base = Self.messageBaseKey(for: msg)
                 let occ = (suffixCounts[base] ?? 0) + 1
                 suffixCounts[base] = occ
                 candidate = "\(base)#\(occ)"
             case .turn(let draft):
-                if let runId = draft.runId, !runId.isEmpty {
+                if let identity = matchingLocalIdentity(for: draft) {
+                    candidate = identity.assistantPresentationID
+                } else if let runId = draft.runId, !runId.isEmpty {
                     let base = "run:\(runId)"
                     let occ = (suffixCounts[base] ?? 0) + 1
                     suffixCounts[base] = occ
@@ -209,84 +253,102 @@ struct ChatTimelineBuildState {
     }
 
     private func turnIndex(matching candidates: Set<String>, finalMessageID: String? = nil) -> Int? {
-        let nonEmptyFinalID = finalMessageID.flatMap { $0.isEmpty ? nil : $0 }
-        return entries.lastIndex { entry in
+        if let direct = entries.lastIndex(where: { entry in
             guard case .turn(let draft) = entry else { return false }
             if let runId = draft.runId, !runId.isEmpty { return candidates.contains(runId) }
-            return draft.rows.contains { row in
-                row.idempotencyKey.map { candidates.contains($0) } == true
-                    || (nonEmptyFinalID != nil && row.id == nonEmptyFinalID)
+            return draft.rows.contains { $0.idempotencyKey.map { candidates.contains($0) } == true }
+        }) {
+            return direct
+        }
+        guard let nonEmptyFinalID = finalMessageID, !nonEmptyFinalID.isEmpty else { return nil }
+        let idMatches = entries.indices.filter { index in
+            guard case .turn(let draft) = entries[index] else { return false }
+            return draft.rows.contains { $0.id == nonEmptyFinalID }
+        }
+        guard idMatches.count == 1, let onlyIndex = idMatches.first,
+            case .turn(let matchedDraft) = entries[onlyIndex]
+        else { return nil }
+        if let otherRunID = matchedDraft.runId, !otherRunID.isEmpty {
+            guard canInferAlias(for: candidates, to: otherRunID) else { return nil }
+        } else if matchedDraft.rows.contains(where: {
+            if let key = $0.idempotencyKey, !key.isEmpty { return !candidates.contains(key) }
+            return false
+        }) {
+            return nil
+        }
+        return onlyIndex
+    }
+
+    func matchingLocalIdentity(for draft: TurnDraft) -> LocalTurnIdentity? {
+        guard !localTurnIdentities.isEmpty else { return nil }
+        var candidates: Set<String> = []
+        if let runId = draft.runId, !runId.isEmpty {
+            candidates.insert(runId)
+        } else {
+            for row in draft.rows {
+                if let runId = row.runId, !runId.isEmpty {
+                    candidates.insert(runId)
+                } else if let key = row.idempotencyKey, !key.isEmpty {
+                    candidates.insert(key)
+                }
             }
         }
+        guard !candidates.isEmpty else { return nil }
+        return localTurnIdentities.last { $0.matchesAssistantRunIDs(candidates) }
     }
 
     private func matchingUser(for candidates: Set<String>) -> ChatMessage? {
+        let matchedIdentities = localTurnIdentities.filter { $0.matchesAssistantRunIDs(candidates) }
         let expectedKeys = Set(candidates.map { "\($0):user" })
         for entry in entries.reversed() {
-            if case .user(let msg) = entry, let key = msg.idempotencyKey, expectedKeys.contains(key) {
-                return msg
+            if case .user(let msg) = entry {
+                if let key = msg.idempotencyKey, expectedKeys.contains(key) { return msg }
+                if matchedIdentities.contains(where: { $0.matchesUser(msg) }) { return msg }
             }
         }
         return nil
     }
 
     private static func closesLegacyTurn(_ message: ChatMessage) -> Bool {
-        message.isAuthoritativeTerminal(for: .final)
+        guard !message.isOperationalNotice else { return false }
+        return message.isAuthoritativeTerminal(for: .final)
             || (message.role == "assistant" && (message.stopReason == "aborted" || message.stopReason == "error"))
     }
 
     private static func findFinalMessage(in rows: [ChatMessage]) -> Int? {
-        if let stopIndex = rows.lastIndex(where: { $0.role == "assistant" && $0.stopReason == "stop" }) {
+        if let stopIndex = rows.lastIndex(where: {
+            $0.role == "assistant" && !$0.isOperationalNotice && $0.stopReason == "stop"
+        }) {
             return stopIndex
         }
         return rows.lastIndex { row in
-            row.isAuthoritativeTerminal(for: .final)
-                || (row.role == "assistant" && (row.stopReason == "aborted" || row.stopReason == "error"))
+            !row.isOperationalNotice
+                && (row.isAuthoritativeTerminal(for: .final)
+                    || (row.role == "assistant" && (row.stopReason == "aborted" || row.stopReason == "error")))
         }
     }
 
-    private static func buildTurn(id: String, from draft: TurnDraft, precedingUsers: [ChatMessage]) -> AssistantTurn {
+    private static func buildTurn(id: String, from draft: TurnDraft, matchedUser: ChatMessage?) -> AssistantTurn {
         let resolved = ChatTimelineBuilder.resolveFinal(
             rows: draft.rows, historyFinal: findFinalMessage(in: draft.rows), overlayFinal: draft.overlayFinal
         )
         let steps = collectSteps(id: id, from: draft, finalIndex: resolved.finalIndex)
+        let notices = collectNotices(from: draft)
         let cleanedFinal = resolved.rawFinal.map(stripWorkBlocks(from:))
         let isLive = draft.liveState?.isActive == true
         let summary =
             isLive || steps.isEmpty
-            ? nil
-            : summaryLabel(
-                runId: draft.runId, finalMessage: cleanedFinal,
-                precedingUser: draft.precedingUser, precedingUsers: precedingUsers, steps: steps
-            )
+            ? nil : summaryLabel(finalMessage: cleanedFinal, matchedUser: matchedUser, steps: steps)
         return AssistantTurn(
             id: id, runId: draft.runId, workSteps: steps, finalMessage: cleanedFinal,
-            liveState: draft.liveState, summaryLabel: summary,
+            liveState: draft.liveState, summaryLabel: summary, notices: notices,
             finalRemoteImageMessageIDs: resolved.remoteImageMessageIDs
         )
     }
 
-    private static func stripWorkBlocks(from msg: ChatMessage) -> ChatMessage {
-        let stripped = msg.content.filter { block in
-            switch block {
-            case .thinking, .tool: false
-            default: true
-            }
-        }
-        return ChatMessage(
-            role: msg.role, id: msg.id, content: stripped,
-            timestamp: msg.timestamp, idempotencyKey: msg.idempotencyKey,
-            runId: msg.runId, recordTimestampMs: msg.recordTimestampMs,
-            stopReason: msg.stopReason, customType: msg.customType, display: msg.display
-        )
-    }
-
     private static func summaryLabel(
-        runId: String?, finalMessage: ChatMessage?,
-        precedingUser: ChatMessage?, precedingUsers: [ChatMessage], steps: [TurnStep]
+        finalMessage: ChatMessage?, matchedUser: ChatMessage?, steps: [TurnStep]
     ) -> String {
-        let matchedUser =
-            runId.flatMap { id in precedingUsers.last { $0.idempotencyKey == "\(id):user" } } ?? precedingUser
         if let endMs = finalMessage?.recordTimestampMs, let startMs = matchedUser?.timestamp {
             if let formatted = ChatTimelineBuilder.formatDuration(milliseconds: endMs - startMs) {
                 return "Worked for \(formatted)"

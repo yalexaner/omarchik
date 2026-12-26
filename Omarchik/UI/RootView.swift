@@ -23,11 +23,12 @@ struct RootView: View {
                         Button("Settings", systemImage: "gearshape") { settings = true }
                             .labelStyle(.iconOnly)
                     }
-                    if showsToolbarStatusPill {
-                        ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        if showsToolbarStatusPill {
                             ConnectionStatusPill(state: store.connectionBannerState)
                         }
                     }
+                    .sharedBackgroundVisibility(showsToolbarStatusPill ? .automatic : .hidden)
                     ToolbarItem(placement: .topBarTrailing) {
                         Button("New Chat", systemImage: "plus") { createChat() }
                             .labelStyle(.iconOnly)

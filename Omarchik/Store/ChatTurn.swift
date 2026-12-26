@@ -30,10 +30,36 @@ enum TurnStep: Identifiable, Equatable, Sendable {
 
 struct LiveTurnState: Equatable, Sendable {
     let runId: String
+    let logicalID: String
     let phase: String
     let text: String
     let activityBlocks: [ChatBlock]
     let endState: ChatEvent.State?
+    let replaceRevision: Int
+    let stepRevision: Int
+    let clearedPreambles: [String]
+
+    init(
+        runId: String,
+        logicalID: String? = nil,
+        phase: String,
+        text: String,
+        activityBlocks: [ChatBlock],
+        endState: ChatEvent.State?,
+        replaceRevision: Int = 0,
+        stepRevision: Int = 0,
+        clearedPreambles: [String] = []
+    ) {
+        self.runId = runId
+        self.logicalID = logicalID ?? runId
+        self.phase = phase
+        self.text = text
+        self.activityBlocks = activityBlocks
+        self.endState = endState
+        self.replaceRevision = replaceRevision
+        self.stepRevision = stepRevision
+        self.clearedPreambles = clearedPreambles
+    }
 
     var isActive: Bool { endState == nil }
 }
@@ -45,6 +71,7 @@ struct AssistantTurn: Identifiable, Equatable, Sendable {
     let finalMessage: ChatMessage?
     let liveState: LiveTurnState?
     let summaryLabel: String?
+    var notices: [ChatMessage] = []
     var finalRemoteImageMessageIDs: [String: String?] = [:]
 
     func messageID(forRemoteImage source: String) -> String? {
@@ -59,14 +86,18 @@ enum ChatTimelineBuilder {
     static func build(
         messages: [ChatMessage],
         activeRun: StreamingReply? = nil,
-        finishedReplies: [PendingReply] = []
+        finishedReplies: [PendingReply] = [],
+        localTurns: [LocalUserTurn] = [],
+        localTurnIdentities: [LocalTurnIdentity] = [],
+        allowPendingProjection: Bool = true
     ) -> [ChatTimelineItem] {
         let visible = Chat.visible(messages)
-        var state = ChatTimelineBuildState()
+        var state = ChatTimelineBuildState(localTurnIdentities: localTurnIdentities)
         for message in visible {
             state.ingest(message)
         }
         state.flushOpenGroup()
+        state.ingestLocalTurns(localTurns, existingMessages: visible)
 
         let unreconciled = finishedReplies.filter { pending in
             !isCommitted(pending, in: visible)
@@ -81,7 +112,7 @@ enum ChatTimelineBuilder {
                 laterRunIDs.insert(activeRun.id)
                 laterRunIDs.insert(activeRun.logicalID)
             }
-            state.mergePending(pending, laterRunIDs: laterRunIDs)
+            state.mergePending(pending, laterRunIDs: laterRunIDs, allowProjection: allowPendingProjection)
         }
         if let activeRun {
             state.mergeActiveRun(activeRun)
@@ -147,6 +178,7 @@ enum ChatTimelineBuilder {
     static func resolveFinal(
         rows: [ChatMessage], historyFinal: Int?, overlayFinal: ChatMessage?
     ) -> ResolvedFinal {
+        let overlayFinal = overlayFinal?.isOperationalNotice == true ? nil : overlayFinal
         if let overlay = overlayFinal, let idx = historyFinal {
             let row = rows[idx]
             let historyImages = row.visibleImageBlocks
@@ -196,7 +228,10 @@ enum ChatTimelineBuilder {
             recordTimestampMs: historyRow.recordTimestampMs ?? overlay.recordTimestampMs,
             stopReason: historyRow.stopReason ?? overlay.stopReason,
             customType: historyRow.customType ?? overlay.customType,
-            display: historyRow.display ?? overlay.display
+            display: historyRow.display ?? overlay.display,
+            provider: historyRow.provider ?? overlay.provider,
+            model: historyRow.model ?? overlay.model,
+            deliveryMirror: historyRow.deliveryMirror ?? overlay.deliveryMirror
         )
         return (message, remoteImageMessageIDs)
     }
@@ -209,7 +244,9 @@ enum ChatTimelineBuilder {
             if let msgRunID = message.runId, !msgRunID.isEmpty {
                 return candidates.contains(msgRunID)
             }
-            if let key = message.idempotencyKey, candidates.contains(key) { return true }
+            if let key = message.idempotencyKey, !key.isEmpty {
+                return candidates.contains(key)
+            }
             if let finalID = reply.finalMessage?.id, !finalID.isEmpty, message.id == finalID { return true }
             return false
         }

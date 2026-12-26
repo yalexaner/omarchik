@@ -1,13 +1,53 @@
 import SwiftUI
 import UIKit
 
+struct SettingsCredentialsDraft: Equatable {
+    struct Submission: Equatable {
+        let address: String
+        let token: String
+        fileprivate let revision: Int
+    }
+
+    var address = "" {
+        didSet {
+            if address != oldValue { revision &+= 1 }
+        }
+    }
+
+    var token = "" {
+        didSet {
+            if token != oldValue { revision &+= 1 }
+        }
+    }
+
+    private(set) var revision = 0
+
+    init(address: String = "", token: String = "") {
+        self.address = address
+        self.token = token
+    }
+
+    mutating func syncInitialAddress(_ value: String) {
+        address = value
+    }
+
+    func beginSubmission() -> Submission {
+        Submission(address: address, token: token, revision: revision)
+    }
+
+    mutating func completeSubmission(_ submission: Submission, resolvedAddress: String?) {
+        guard revision == submission.revision else { return }
+        address = resolvedAddress ?? submission.address
+        token = ""
+    }
+}
+
 struct SettingsSheet: View {
     let store: ChatStore
     let diagnostics: DiagnosticsFileWriter
 
     @Environment(\.dismiss) private var dismiss
-    @State private var address = ""
-    @State private var token = ""
+    @State private var draft = SettingsCredentialsDraft()
     @State private var issue: String?
     @State private var export: ExportItem?
     @State private var confirmClear = false
@@ -18,13 +58,15 @@ struct SettingsSheet: View {
         NavigationStack {
             Form {
                 Section("Gateway") {
-                    TextField("Gateway URL", text: $address, prompt: Text("wss://example.tail0000.ts.net"))
+                    TextField("Gateway URL", text: $draft.address, prompt: Text("wss://example.tail0000.ts.net"))
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                    SecureField("Gateway Token", text: $token)
+                        .disabled(busy)
+                    SecureField("Gateway Token", text: $draft.token)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                        .disabled(busy)
                     LabeledContent("Status") {
                         Text(store.connectionState.label)
                             .multilineTextAlignment(.trailing)
@@ -32,6 +74,12 @@ struct SettingsSheet: View {
                     if store.connectionState == .pairingPending {
                         Text("Approve this device on your Gateway with openclaw devices approve, then tap Retry.")
                             .foregroundStyle(.secondary)
+                    } else if store.connectionState == .scopeUpgradeRequired {
+                        Text(
+                            "Enter your Gateway Token and tap Connect to upgrade permissions without re-pairing. "
+                                + "If the Gateway requests approval, approve this device and tap Retry."
+                        )
+                        .foregroundStyle(.secondary)
                     }
                     if let issue {
                         Text(issue)
@@ -43,12 +91,13 @@ struct SettingsSheet: View {
                             .disabled(busy)
                     }
                     Button("Connect") {
+                        let submission = draft.beginSubmission()
                         perform {
-                            try await store.connect(address: address, token: token)
-                            address = store.endpoint?.url.absoluteString ?? address
+                            try await store.connect(address: submission.address, token: submission.token)
+                            draft.completeSubmission(submission, resolvedAddress: store.endpoint?.url.absoluteString)
                         }
                     }
-                    .disabled(busy || address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(connectDisabled)
                     if store.endpoint != nil {
                         Button("Forget / Re-pair", role: .destructive) { confirmForget = true }
                             .disabled(busy)
@@ -73,10 +122,7 @@ struct SettingsSheet: View {
                 }
             }
         }
-        .onAppear { address = store.endpoint?.url.absoluteString ?? "" }
-        .onChange(of: store.connectionState) { _, state in
-            if state == .connected { token = "" }
-        }
+        .onAppear { draft.syncInitialAddress(store.endpoint?.url.absoluteString ?? "") }
         .sheet(item: $export) { item in ActivityView(url: item.url) }
         .confirmationDialog("Clear diagnostics logs?", isPresented: $confirmClear, titleVisibility: .visible) {
             Button("Clear Logs", role: .destructive) { perform { try await diagnostics.clear() } }
@@ -86,11 +132,17 @@ struct SettingsSheet: View {
             Button("Forget / Re-pair", role: .destructive) {
                 perform {
                     try await store.forget()
-                    token = ""
+                    draft.token = ""
                 }
             }
             .disabled(busy)
         }
+    }
+
+    private var connectDisabled: Bool {
+        if busy || draft.address.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        return store.requiresBootstrapToken(for: draft.address)
+            && draft.token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func perform(_ action: @MainActor @escaping () async throws -> Void) {

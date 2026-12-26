@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 
 struct PasteableTextView: UIViewRepresentable {
     @Binding var text: String
-    let isEditable: Bool
+    let acceptsEdits: Bool
     let maximumImages: Int
     let onPasteStart: () -> Int
     let onImages: (Int, [Data], Bool, Int) -> Void
@@ -14,7 +14,6 @@ struct PasteableTextView: UIViewRepresentable {
     func makeUIView(context: Context) -> ImagePasteTextView {
         let view = ImagePasteTextView()
         view.delegate = context.coordinator
-        view.isEditable = isEditable
         view.backgroundColor = .clear
         view.textColor = .label
         view.font = .preferredFont(forTextStyle: .body)
@@ -25,16 +24,21 @@ struct PasteableTextView: UIViewRepresentable {
             acceptableTypeIdentifiers: [UTType.image.identifier, UTType.plainText.identifier]
         )
         view.accessibilityLabel = "Message"
-        view.maximumImages = maximumImages
-        view.onPasteStart = onPasteStart
-        view.onImages = onImages
+        applyConfiguration(to: view)
         return view
     }
 
     func updateUIView(_ view: ImagePasteTextView, context: Context) {
         context.coordinator.parent = self
+        applyConfiguration(to: view)
+    }
+
+    func applyConfiguration(to view: ImagePasteTextView) {
         if view.text != text { view.text = text }
-        view.isEditable = isEditable
+        view.updatePlaceholderInsets()
+        view.updatePlaceholderVisibility()
+        view.isEditable = true
+        view.acceptsEdits = acceptsEdits
         view.maximumImages = maximumImages
         view.onPasteStart = onPasteStart
         view.onImages = onImages
@@ -51,20 +55,102 @@ struct PasteableTextView: UIViewRepresentable {
         var parent: PasteableTextView
         init(_ parent: PasteableTextView) { self.parent = parent }
 
+        func textView(
+            _ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String
+        ) -> Bool {
+            parent.acceptsEdits
+        }
+
         func textViewDidChange(_ textView: UITextView) {
+            let pasteView = textView as? ImagePasteTextView
+            guard parent.acceptsEdits else {
+                if textView.text != parent.text {
+                    textView.text = parent.text
+                    textView.invalidateIntrinsicContentSize()
+                }
+                pasteView?.updatePlaceholderVisibility()
+                return
+            }
             parent.text = textView.text ?? ""
+            pasteView?.updatePlaceholderVisibility()
             textView.invalidateIntrinsicContentSize()
         }
     }
 }
 
 final class ImagePasteTextView: UITextView {
+    private struct PlaceholderConstraints {
+        let top: NSLayoutConstraint
+        let leading: NSLayoutConstraint
+        let trailing: NSLayoutConstraint
+    }
+
+    let placeholderLabel = UILabel()
+    private var placeholderConstraints: PlaceholderConstraints?
+    var acceptsEdits = true
     var maximumImages = 8
     var onPasteStart: (() -> Int)?
     var onImages: ((Int, [Data], Bool, Int) -> Void)?
 
+    override init(frame: CGRect, textContainer: NSTextContainer?) {
+        super.init(frame: frame, textContainer: textContainer)
+        configurePlaceholder()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    override var font: UIFont? {
+        didSet { placeholderLabel.font = font ?? .preferredFont(forTextStyle: .body) }
+    }
+
+    override var textContainerInset: UIEdgeInsets {
+        didSet { updatePlaceholderInsets() }
+    }
+
+    private func configurePlaceholder() {
+        placeholderLabel.text = "Message"
+        placeholderLabel.textColor = .secondaryLabel
+        placeholderLabel.font = font ?? .preferredFont(forTextStyle: .body)
+        placeholderLabel.adjustsFontForContentSizeCategory = true
+        placeholderLabel.numberOfLines = 1
+        placeholderLabel.lineBreakMode = .byTruncatingTail
+        placeholderLabel.isUserInteractionEnabled = false
+        placeholderLabel.isAccessibilityElement = false
+        placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(placeholderLabel)
+        let top = placeholderLabel.topAnchor.constraint(
+            equalTo: frameLayoutGuide.topAnchor, constant: textContainerInset.top
+        )
+        let leading = placeholderLabel.leadingAnchor.constraint(
+            equalTo: frameLayoutGuide.leadingAnchor,
+            constant: textContainerInset.left + textContainer.lineFragmentPadding
+        )
+        let trailing = placeholderLabel.trailingAnchor.constraint(
+            lessThanOrEqualTo: frameLayoutGuide.trailingAnchor,
+            constant: -(textContainerInset.right + textContainer.lineFragmentPadding)
+        )
+        NSLayoutConstraint.activate([top, leading, trailing])
+        placeholderConstraints = PlaceholderConstraints(top: top, leading: leading, trailing: trailing)
+        updatePlaceholderVisibility()
+    }
+
+    func updatePlaceholderInsets() {
+        guard let placeholderConstraints else { return }
+        placeholderConstraints.top.constant = textContainerInset.top
+        placeholderConstraints.leading.constant = textContainerInset.left + textContainer.lineFragmentPadding
+        placeholderConstraints.trailing.constant = -(textContainerInset.right + textContainer.lineFragmentPadding)
+    }
+
+    func updatePlaceholderVisibility() {
+        placeholderLabel.isHidden = !(text ?? "").isEmpty
+    }
+
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)) { return isEditable }
+        if action == #selector(paste(_:)) { return isEditable && acceptsEdits }
+        if !acceptsEdits, action == #selector(cut(_:)) || action == #selector(delete(_:)) {
+            return false
+        }
         return super.canPerformAction(action, withSender: sender)
     }
 
@@ -73,8 +159,18 @@ final class ImagePasteTextView: UITextView {
         return [paste] + (super.keyCommands ?? [])
     }
 
+    override func cut(_ sender: Any?) {
+        guard isEditable, acceptsEdits else { return }
+        super.cut(sender)
+    }
+
+    override func delete(_ sender: Any?) {
+        guard isEditable, acceptsEdits else { return }
+        super.delete(sender)
+    }
+
     override func paste(_ sender: Any?) {
-        guard isEditable else { return }
+        guard isEditable, acceptsEdits else { return }
         let providers = UIPasteboard.general.itemProviders
         if providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }) {
             paste(itemProviders: providers)
@@ -84,7 +180,7 @@ final class ImagePasteTextView: UITextView {
     }
 
     override func paste(itemProviders: [NSItemProvider]) {
-        guard isEditable else { return }
+        guard isEditable, acceptsEdits else { return }
         let images = itemProviders.filter { $0.hasItemConformingToTypeIdentifier(UTType.image.identifier) }
         guard !images.isEmpty else {
             super.paste(itemProviders: itemProviders)

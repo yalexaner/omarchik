@@ -6,6 +6,9 @@ extension ChatStore {
         let ticket: UUID
         let requestEpoch: Int
         let reconcileRun: Bool
+        let ambiguousAttemptsAtRequest: Set<UUID>
+        let ambiguousRunIDsAtRequest: Set<String>
+        let ambiguousUserKeysAtRequest: Set<String>
     }
 
     private struct LatestHistoryResult {
@@ -106,24 +109,6 @@ extension ChatStore {
         await cache.storeSessions(sessions, in: context)
     }
 
-    func restoreTranscript(_ key: String) async {
-        guard chats[key] == nil, !isIncognito(key), let context = cacheContext,
-            let cached = await cache.transcript(for: key, in: context)
-        else { return }
-        guard cacheContext == context, chats[key] == nil, !isIncognito(key) else { return }
-        var chat = Chat()
-        chat.messages = cached.messages
-        if (cached.schemaVersion ?? 1) < CachedTranscript.currentSchemaVersion || cached.forceReplaceWindow == true {
-            chat.deltaCursor = nil
-            chat.olderPage = nil
-            chat.forceReplaceWindow = true
-        } else {
-            chat.deltaCursor = cached.deltaCursor
-            chat.olderPage = cached.olderPage
-        }
-        chats[key] = chat
-    }
-
     func loadOlderMessages(_ key: String) async {
         guard connectionState == .connected, let initial = chats[key], !initial.loading,
             initial.olderPage != nil
@@ -216,12 +201,17 @@ extension ChatStore {
         let ticket = UUID()
         let runAtRequest = chat.run
         let finishedIDsAtRequest = Set(chat.finishedReplies.flatMap { [$0.reply.id, $0.reply.logicalID] })
+        let ambiguousTurns = chat.localTurns.filter { $0.state == .ambiguous }
         chat.historyRequest = ticket
         chat.loading = true
         chats[key] = chat
         defer { finishHistory(key, ticket: ticket) }
         let ctx = RefreshContext(
-            version: version, ticket: ticket, requestEpoch: requestEpoch, reconcileRun: reconcileRun
+            version: version, ticket: ticket, requestEpoch: requestEpoch,
+            reconcileRun: reconcileRun,
+            ambiguousAttemptsAtRequest: Set(ambiguousTurns.map(\.attemptID)),
+            ambiguousRunIDsAtRequest: Set(ambiguousTurns.flatMap(\.candidateRunIDs)),
+            ambiguousUserKeysAtRequest: Set(ambiguousTurns.flatMap(\.expectedUserKeys))
         )
         do {
             let fetched = try await latestHistory(for: key, current: chat, ctx: ctx)
@@ -253,22 +243,36 @@ extension ChatStore {
     ) -> Bool {
         current.historyError = nil
         if fetched.replacesWindow { current.forceReplaceWindow = true }
-        current.applyHistory(fetched.history, finishedIDsAtRequest: finishedIDsAtRequest)
+        let effectiveActiveRun = fetched.authTail?.inFlightRun ?? fetched.history.inFlightRun
+        current.applyHistory(
+            fetched.history, finishedIDsAtRequest: finishedIDsAtRequest,
+            ambiguousAttemptsAtRequest: ctx.ambiguousAttemptsAtRequest,
+            inFlightRunID: effectiveActiveRun?.runId
+        )
         let canReconcileRun =
             ctx.reconcileRun
             && (fetched.history.kind != "delta" || fetched.history.inFlightRun != nil || fetched.authTail != nil)
         var inferredEnd = false
         var preservedFallback: StreamingReply?
         if let authTail = fetched.authTail {
-            let tailResult = reconcileAuthTail(authTail, into: &current, finishedIDsAtRequest: finishedIDsAtRequest)
+            let tailResult = reconcileAuthTail(
+                authTail, into: &current, finishedIDsAtRequest: finishedIDsAtRequest, ctx: ctx
+            )
             inferredEnd = tailResult.inferredEnd
             preservedFallback = tailResult.preservedFallback
         }
-        let effectiveActiveRun = fetched.authTail?.inFlightRun ?? fetched.history.inFlightRun
         let scheduleFollowUp = reconcileHistory(
             &current, activeRun: effectiveActiveRun, runAtRequest: runAtRequest,
             reconcileRun: canReconcileRun, requestEpoch: ctx.requestEpoch, inferredAbsence: inferredEnd
         )
+        if let authTail = fetched.authTail {
+            current.reconcileLocalTurns(
+                authoritativeTail: true,
+                inFlightRunID: effectiveActiveRun?.runId,
+                ambiguousAttemptsAtRequest: ctx.ambiguousAttemptsAtRequest,
+                legacyTailMessages: authTail.messages ?? []
+            )
+        }
         if let preservedFallback {
             let stillActive =
                 current.run.map {
@@ -288,15 +292,29 @@ extension ChatStore {
     }
 
     private func reconcileAuthTail(
-        _ authTail: ChatHistory, into current: inout Chat, finishedIDsAtRequest: Set<String>
+        _ authTail: ChatHistory, into current: inout Chat,
+        finishedIDsAtRequest: Set<String>, ctx: RefreshContext
     ) -> (inferredEnd: Bool, preservedFallback: StreamingReply?) {
         var inferredEnd = false
         var preservedFallback: StreamingReply?
+        let tailMessages = authTail.messages ?? []
+        if !ctx.ambiguousRunIDsAtRequest.isEmpty {
+            let ambiguousRows = tailMessages.filter {
+                current.matchesAmbiguousEvidence(
+                    $0, candidateRunIDs: ctx.ambiguousRunIDsAtRequest, expectedUserKeys: ctx.ambiguousUserKeysAtRequest
+                )
+            }
+            if !ambiguousRows.isEmpty { current.applyProvisionalTailTerminals(ambiguousRows) }
+            current.recordCompletedProvenTerminals(
+                for: ctx.ambiguousRunIDsAtRequest, inFlightRunID: authTail.inFlightRun?.runId,
+                legacyTailMessages: tailMessages
+            )
+        }
         if let liveRun = current.run {
             let candidates = Set([liveRun.id, liveRun.logicalID].filter { !$0.isEmpty })
             let stillInFlight = authTail.inFlightRun.map { candidates.contains($0.runId) } == true
             if !stillInFlight {
-                let tailTerminals = (authTail.messages ?? []).filter { Self.isTerminal($0, matching: candidates) }
+                let tailTerminals = tailMessages.filter { Self.isTerminal($0, matching: candidates) }
                 if !tailTerminals.isEmpty { current.applyProvisionalTailTerminals(tailTerminals) }
                 let allTerminals = current.messages.filter { Self.isTerminal($0, matching: candidates) }
                 inferredEnd = allTerminals.isEmpty && authTail.inFlightRun == nil
@@ -312,6 +330,7 @@ extension ChatStore {
     }
 
     private static func isTerminal(_ msg: ChatMessage, matching candidates: Set<String>) -> Bool {
+        guard !msg.isOperationalNotice else { return false }
         let terminal =
             msg.isAuthoritativeTerminal(for: .final)
             || (msg.role == "assistant" && (msg.stopReason == "aborted" || msg.stopReason == "error"))
@@ -358,7 +377,10 @@ extension ChatStore {
         let hasEmptyAborted = current.finishedReplies.contains {
             $0.reply.endState == .aborted && $0.reply.finalMessage == nil && $0.reply.text.isEmpty
         }
-        let needsAuthTail = ctx.reconcileRun && result.inFlightRun == nil && (current.run != nil || hasEmptyAborted)
+        let hasAmbiguousLocal = current.localTurns.contains { $0.state == .ambiguous }
+        let needsAuthTail =
+            ctx.reconcileRun && result.inFlightRun == nil
+            && (current.run != nil || hasEmptyAborted || hasAmbiguousLocal)
         if needsAuthTail {
             guard connectionVersion == ctx.version, linkEpoch == ctx.requestEpoch,
                 chats[key]?.historyRequest == ctx.ticket, !Task.isCancelled
@@ -367,30 +389,5 @@ extension ChatStore {
             return LatestHistoryResult(history: result, replacesWindow: false, authTail: authTail)
         }
         return LatestHistoryResult(history: result, replacesWindow: false, authTail: nil)
-    }
-
-    func persist(_ chat: Chat, for key: String) async {
-        guard !isIncognito(key), let context = cacheContext else { return }
-        let hasProvisional = !chat.provisionalMessageIDs.isEmpty
-        let snapshot = CachedTranscript(
-            messages: chat.messages, deltaCursor: hasProvisional ? nil : chat.deltaCursor,
-            olderPage: chat.olderPage,
-            forceReplaceWindow: (chat.forceReplaceWindow || hasProvisional) ? true : nil
-        )
-        await cache.storeTranscript(snapshot, for: key, in: context)
-    }
-
-    func recordIncognitoFlags(_ list: [ChatSession]) async {
-        let keys = list.compactMap { $0.incognito == true ? $0.key : nil }
-        guard !keys.isEmpty else { return }
-        incognitoKeys.formUnion(keys)
-        if let context = cacheContext {
-            await cache.markIncognito(keys, in: context)
-        }
-    }
-
-    func isIncognito(_ key: String) -> Bool {
-        if !OfflineChatCache.isCacheable(key) || incognitoKeys.contains(key) { return true }
-        return sessions.first(where: { $0.key == key })?.incognito == true
     }
 }
