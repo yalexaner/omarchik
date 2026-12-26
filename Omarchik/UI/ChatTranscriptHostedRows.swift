@@ -2,16 +2,6 @@ import SwiftUI
 import UIKit
 
 @MainActor
-final class TranscriptCollectionView: UICollectionView {
-    var onLayoutSubviews: (() -> Void)?
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        onLayoutSubviews?()
-    }
-}
-
-@MainActor
 struct TranscriptHostedRow: View {
     let rowID: String
     let uiState: ChatTranscriptUIState
@@ -19,13 +9,23 @@ struct TranscriptHostedRow: View {
     let onOpenImage: ((PresentedChatImage) -> Void)?
     let onSelectText: ((String) -> Void)?
     let onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void
+    var onPassiveHeightChange: (CGFloat) -> Void = { _ in }
+    var isAnimatingExplicitResize: () -> Bool = { false }
 
     var body: some View {
-        if let box = uiState.box(for: rowID) {
-            TranscriptObservedRow(
-                box: box, uiState: uiState, loadImage: loadImage, onOpenImage: onOpenImage,
-                onSelectText: onSelectText, onAnimatedRowResize: onAnimatedRowResize
-            )
+        Group {
+            if let box = uiState.box(for: rowID) {
+                TranscriptObservedRow(
+                    box: box, uiState: uiState, loadImage: loadImage, onOpenImage: onOpenImage,
+                    onSelectText: onSelectText, onAnimatedRowResize: onAnimatedRowResize,
+                    onPassiveHeightChange: onPassiveHeightChange
+                )
+                .id(rowID)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .transaction { transaction in
+            if !isAnimatingExplicitResize() { transaction.animation = nil }
         }
     }
 }
@@ -38,8 +38,23 @@ private struct TranscriptObservedRow: View {
     let onOpenImage: ((PresentedChatImage) -> Void)?
     let onSelectText: ((String) -> Void)?
     let onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void
+    let onPassiveHeightChange: (CGFloat) -> Void
+    @State private var lastMeasuredHeight: CGFloat?
 
     var body: some View {
+        rowContent
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) {
+                $0.size.height
+            } action: { newHeight in
+                let changed = lastMeasuredHeight.map { abs(newHeight - $0) >= 0.5 } ?? true
+                guard changed else { return }
+                lastMeasuredHeight = newHeight
+                onPassiveHeightChange(newHeight)
+            }
+    }
+
+    @ViewBuilder private var rowContent: some View {
         switch box.item {
         case .user(let id, let message):
             UserMessageView(
@@ -66,34 +81,6 @@ private struct TranscriptObservedRow: View {
 }
 
 extension ChatTranscriptViewController {
-    struct PrependAnchor {
-        let rowID: String
-        let relativeMinY: CGFloat
-        let interactionGeneration: Int
-        let snapshotGeneration: Int
-    }
-
-    struct PendingJump {
-        let nonce: Int
-        let scopeKey: String
-        let interactionGeneration: Int
-    }
-
-    func makeLayout() -> UICollectionViewLayout {
-        var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
-        listConfig.showsSeparators = false
-        listConfig.backgroundColor = .clear
-        return UICollectionViewCompositionalLayout { [weak self] sectionIndex, environment in
-            if self?.dataSource?.sectionIdentifier(for: sectionIndex) == .spacer {
-                return Self.makeSpacerSection(estimatedHeight: self?.footerSpacerHeight ?? 1)
-            }
-            let section = NSCollectionLayoutSection.list(using: listConfig, layoutEnvironment: environment)
-            section.interGroupSpacing = 18
-            section.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)
-            return section
-        }
-    }
-
     func configureDataSource(for listView: UICollectionView) {
         let rowReg = makeRowRegistration()
         let headerReg = makeHeaderRegistration()
@@ -135,10 +122,18 @@ extension ChatTranscriptViewController {
                             return
                         }
                         self.animateRowResize(rowID: cellID, mutation: mutation)
+                    },
+                    onPassiveHeightChange: { [weak self] height in
+                        self?.enqueuePassiveRowFlush(rowID: cellID, measuredHeight: height)
+                    },
+                    isAnimatingExplicitResize: { [weak self] in
+                        self?.isAnimatingExplicitResize(rowID: cellID) ?? false
                     }
                 )
             }
             .margins(.all, 0)
+            cell.clipsToBounds = true
+            cell.contentView.clipsToBounds = true
         }
     }
 

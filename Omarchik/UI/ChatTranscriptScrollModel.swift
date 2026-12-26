@@ -1,6 +1,44 @@
 import CoreGraphics
 import Foundation
 
+enum TranscriptSection: Hashable, Sendable { case main, spacer }
+
+enum TranscriptCellID: Hashable, Sendable {
+    case loadEarlier(scope: String)
+    case emptyState(scope: String)
+    case row(scope: String, id: String)
+    case spacer(scope: String)
+}
+
+struct TranscriptPrependAnchor: Sendable {
+    let rowID: String
+    let relativeMinY: CGFloat
+    let interactionGeneration: Int
+    let snapshotGeneration: Int
+}
+
+struct TranscriptPendingJump: Sendable {
+    let nonce: Int
+    let scopeKey: String
+    let interactionGeneration: Int
+}
+
+@MainActor
+struct PassiveRowFlushState {
+    var pendingRows: Set<TranscriptCellID> = []
+    var deferredDuringExplicitResize: [TranscriptCellID: CGFloat] = [:]
+    var flushTask: Task<Void, Never>?
+    var explicitResizeCounts: [TranscriptCellID: Int] = [:]
+
+    mutating func reset() {
+        flushTask?.cancel()
+        flushTask = nil
+        pendingRows.removeAll()
+        deferredDuringExplicitResize.removeAll()
+        explicitResizeCounts.removeAll()
+    }
+}
+
 struct TranscriptViewport: Equatable, Sendable {
     let offsetY: CGFloat
     let boundsHeight: CGFloat
