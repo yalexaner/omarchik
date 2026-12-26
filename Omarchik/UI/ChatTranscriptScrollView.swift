@@ -273,6 +273,79 @@ extension ChatTranscriptViewController {
         return true
     }
 
+    func animateUserBubbleResize(rowID: CellID, request: UserBubbleResizeRequest) {
+        guard !isTornDown, !isApplyingSnapshot, let listView = collectionView, listView.window != nil,
+            let indexPath = dataSource?.indexPath(for: rowID)
+        else {
+            request.runImmediate()
+            return
+        }
+        passiveFlush.pendingRows.remove(rowID)
+        passiveFlush.deferredDuringExplicitResize.removeValue(forKey: rowID)
+        passiveFlush.explicitResizeCounts[rowID, default: 0] += 1
+        let target = UserBubbleRevealTarget(
+            rowID: rowID, scopeKey: lastScopeKey, interactionGeneration: scrollState.userInteractionGeneration
+        )
+        if request.isExpanding { prependAnchor = nil }
+
+        if reduceMotion {
+            request.mutate(false)
+            flushCellLayout(at: indexPath, in: listView)
+            UIView.performWithoutAnimation {
+                applyUserBubbleBatch(in: listView, target: target, request: request, onBatchComplete: nil)
+            }
+            finishExplicitResize(rowID: rowID)
+            request.onComplete()
+            updateReturnButtonVisibility()
+            return
+        }
+
+        let barrier = ResizeCompletionBarrier(expected: 3) { [weak self] in
+            guard let self, !self.isTornDown else { return }
+            self.finishExplicitResize(rowID: rowID)
+            request.onComplete()
+            self.updateReturnButtonVisibility()
+        }
+        withAnimation(.snappy(duration: 0.22), completionCriteria: .removed) {
+            request.mutate(true)
+        } completion: {
+            Task { @MainActor in barrier.arrive() }
+        }
+        flushCellLayout(at: indexPath, in: listView)
+        UIView.animate(.snappy(duration: 0.22)) {
+            applyUserBubbleBatch(
+                in: listView, target: target, request: request, onBatchComplete: { barrier.arrive() }
+            )
+        } completion: {
+            Task { @MainActor in barrier.arrive() }
+        }
+    }
+
+    private func applyUserBubbleBatch(
+        in listView: UICollectionView,
+        target: UserBubbleRevealTarget,
+        request: UserBubbleResizeRequest,
+        onBatchComplete: (@MainActor () -> Void)?
+    ) {
+        listView.performBatchUpdates(nil) { _ in
+            if let onBatchComplete { Task { @MainActor in onBatchComplete() } }
+        }
+        listView.layoutIfNeeded()
+        guard request.isExpanding, !isTornDown, lastScopeKey == target.scopeKey,
+            scrollState.userInteractionGeneration == target.interactionGeneration,
+            !scrollState.isUserDragging, !listView.isDragging, !listView.isTracking,
+            let indexPath = dataSource?.indexPath(for: target.rowID),
+            let attrs = listView.layoutAttributesForItem(at: indexPath)
+        else { return }
+        let clampedOffset = min(max(0, request.textBubbleTopOffset), max(0, attrs.frame.height - 1))
+        guard
+            let targetY = TranscriptBubbleRevealGeometry.targetOffsetY(
+                bubbleMinY: attrs.frame.minY + clampedOffset, bubbleMaxY: attrs.frame.maxY,
+                viewport: currentViewport(listView), isReturnButtonVisible: scrollState.showReturnButton
+            )
+        else { return }
+        listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: targetY), animated: false)
+    }
     func animateRowResize(rowID: CellID, mutation: @escaping @MainActor () -> Void) {
         guard !isTornDown, !isApplyingSnapshot, let listView = collectionView, listView.window != nil else {
             mutation()
