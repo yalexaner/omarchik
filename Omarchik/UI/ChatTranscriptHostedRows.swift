@@ -9,6 +9,7 @@ struct TranscriptHostedRow: View {
     let onOpenImage: ((PresentedChatImage) -> Void)?
     let onSelectText: ((String) -> Void)?
     let onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void
+    var onUserBubbleResize: ((UserBubbleResizeRequest) -> Void)?
     var onPassiveHeightChange: (CGFloat) -> Void = { _ in }
     var isAnimatingExplicitResize: () -> Bool = { false }
 
@@ -18,7 +19,7 @@ struct TranscriptHostedRow: View {
                 TranscriptObservedRow(
                     box: box, uiState: uiState, loadImage: loadImage, onOpenImage: onOpenImage,
                     onSelectText: onSelectText, onAnimatedRowResize: onAnimatedRowResize,
-                    onPassiveHeightChange: onPassiveHeightChange
+                    onUserBubbleResize: onUserBubbleResize, onPassiveHeightChange: onPassiveHeightChange
                 )
                 .id(rowID)
             }
@@ -38,6 +39,7 @@ private struct TranscriptObservedRow: View {
     let onOpenImage: ((PresentedChatImage) -> Void)?
     let onSelectText: ((String) -> Void)?
     let onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void
+    let onUserBubbleResize: ((UserBubbleResizeRequest) -> Void)?
     let onPassiveHeightChange: (CGFloat) -> Void
     @State private var lastMeasuredHeight: CGFloat?
 
@@ -61,7 +63,7 @@ private struct TranscriptObservedRow: View {
                 message: message, isConnected: box.isConnected,
                 loadImage: loadImage, onOpenImage: onOpenImage,
                 onSelectText: onSelectText, onAnimatedRowResize: onAnimatedRowResize,
-                rowID: id, uiState: uiState
+                onUserBubbleResize: onUserBubbleResize, rowID: id, uiState: uiState
             )
             .id(id)
         case .assistantTurn(let turn):
@@ -122,6 +124,13 @@ extension ChatTranscriptViewController {
                             return
                         }
                         self.animateRowResize(rowID: cellID, mutation: mutation)
+                    },
+                    onUserBubbleResize: { [weak self] request in
+                        guard let self else {
+                            request.runImmediate()
+                            return
+                        }
+                        self.animateUserBubbleResize(rowID: cellID, request: request)
                     },
                     onPassiveHeightChange: { [weak self] height in
                         self?.enqueuePassiveRowFlush(rowID: cellID, measuredHeight: height)

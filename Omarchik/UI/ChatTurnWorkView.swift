@@ -1,5 +1,63 @@
 import SwiftUI
 
+enum AssistantTurnPresentation {
+    static func visibleFinalBlocks(in message: ChatMessage?) -> [ChatBlock] {
+        guard let message else { return [] }
+        return message.content.filter { block in
+            switch block {
+            case .text(let value): !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            case .image, .remoteImage, .unavailableImage: true
+            default: false
+            }
+        }
+    }
+
+    static func fallbackProse(for turn: AssistantTurn) -> String? {
+        guard turn.finalMessage?.hasVisibleProse != true,
+            let text = turn.liveState?.text,
+            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return text
+    }
+
+    static func isAborted(_ turn: AssistantTurn) -> Bool {
+        turn.liveState?.endState == .aborted || turn.finalMessage?.stopReason == "aborted"
+    }
+
+    static func visibleLiveActivity(in live: LiveTurnState) -> [ChatBlock] {
+        live.activityBlocks.filter(\.isVisible)
+    }
+
+    static func canExpandLive(_ turn: AssistantTurn, live: LiveTurnState) -> Bool {
+        !turn.workSteps.isEmpty || !visibleLiveActivity(in: live).isEmpty
+    }
+
+    static func streamContext(for turn: AssistantTurn) -> ChatMarkdownStreamContext {
+        ChatMarkdownStreamContext(
+            turnID: turn.id,
+            replaceRevision: turn.liveState?.replaceRevision ?? 0,
+            isLive: turn.liveState?.isActive == true
+        )
+    }
+
+    static func liveSummaryText(_ live: LiveTurnState) -> String {
+        if let latest = visibleLiveActivity(in: live).last {
+            switch latest {
+            case .tool(_, _, let name, _):
+                return "Using \(name)…"
+            case .thinking(let text):
+                let firstLine =
+                    text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+                return firstLine.isEmpty ? "Thinking…" : firstLine
+            default:
+                break
+            }
+        }
+        return live.phase.replacingOccurrences(of: "_", with: " ").capitalized
+    }
+}
+
 struct TurnWorkTrailView: View {
     var rowID = ""
     let steps: [TurnStep]
