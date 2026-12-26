@@ -5,6 +5,7 @@ struct ChatComposerView: View {
     let session: ChatSession
     let store: ChatStore
     let diagnostics: any DiagnosticsSink
+    var onRestingHeightChange: (CGFloat) -> Void = { _ in }
 
     @State private var text = ""
     @State private var images: [DraftImage] = []
@@ -14,6 +15,7 @@ struct ChatComposerView: View {
     @State private var importing = false
     @State private var pendingPastes = 0
     @State private var draftGeneration = 0
+    @State private var composerHeight: CGFloat?
     @Namespace private var composerGlassNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -28,6 +30,15 @@ struct ChatComposerView: View {
             }
         }
         .background { composerBackdrop }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            (proxy.size.height * 2).rounded() / 2
+        } action: { height in
+            composerHeight = height
+            if isAtRestingExtent { onRestingHeightChange(height) }
+        }
+        .onChange(of: isAtRestingExtent) { _, resting in
+            if resting, let composerHeight { onRestingHeightChange(composerHeight) }
+        }
         .onChange(of: selection) { _, selected in
             guard !selected.isEmpty, !importing else { return }
             Task { await importPhotos(selected) }
@@ -128,6 +139,13 @@ struct ChatComposerView: View {
     }
 
     private var shouldShowComposer: Bool { composerState.shouldShowComposer }
+
+    private var isAtRestingExtent: Bool {
+        let chat = store.chat(session.key)
+        let fallback = chat.messages.isEmpty ? nil : chat.historyError
+        let hasNotice = (sendError ?? chat.error ?? chat.activeAbortError ?? fallback) != nil
+        return shouldShowComposer && text.isEmpty && images.isEmpty && !hasNotice
+    }
 
     private var offlineFooter: some View {
         Text("Offline · Read-only")

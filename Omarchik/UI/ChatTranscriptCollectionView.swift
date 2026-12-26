@@ -8,6 +8,7 @@ struct ChatTranscriptCollectionView: UIViewControllerRepresentable {
     let isConnected: Bool
     let hasMeasuredComposerInset: Bool
     let composerInset: CGFloat
+    var restingComposerInset: CGFloat?
     let pendingLocalSendIntent: LocalSendIntent?
     let reduceMotion: Bool
     let uiState: ChatTranscriptUIState
@@ -46,11 +47,11 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     var lastIsLoading = false
     var lastShowsEmptyLoading = false
     var lastHistoryError: String?
-    private var lastComposerInset: CGFloat = -1
+    var lastComposerInset: CGFloat = -1
     var pendingJump: PendingJump?
     private var hasAppliedInitialSnapshot = false
     private var hasCompletedInitialLoad = false
-    private var hasMeasuredComposerInset = false
+    var hasMeasuredComposerInset = false
     var isTornDown = false
     var isApplyingSnapshot = false {
         didSet {
@@ -58,6 +59,11 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         }
     }
     var passiveFlush = PassiveRowFlushState()
+    var keyboardState = TranscriptKeyboardState()
+    var keyboardNotificationCenter: NotificationCenter = .default
+    var keyboardObserverTokens: [any NSObjectProtocol] = []
+    var needsSpacerAnchorReconcile = false
+    var spacerReconcileTask: Task<Void, Never>?
     var snapshotGeneration = 0
     var pendingConfig: ChatTranscriptCollectionView?
     var scheduledConfig: ChatTranscriptCollectionView?
@@ -65,7 +71,9 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     var nextPendingConfig: ChatTranscriptCollectionView? { scheduledConfig ?? pendingConfig }
     var reduceMotion = false
     var footerSpacerHeight: CGFloat = 0
-    var spacerAnchor: (rowID: String, bottomY: CGFloat)?
+    var spacerAnchor: SpacerAnchor?
+    var pendingTerminalAnchorRowIDs: Set<String> = []
+    var terminalAnchorSettleTask: Task<Void, Never>?
     var hasActiveRunOrSend = false
     var queuedSendIntent: QueuedSendIntent?
     var lastConsumedSendAttemptID: UUID?
@@ -112,10 +120,22 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         setContentScrollView(listView, for: .bottom)
         configureDataSource(for: listView)
         configureReturnButton()
+        startKeyboardObservation()
         if let pending = pendingConfig {
             pendingConfig = nil
             if scheduledConfig == nil { apply(pending) }
         }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        updateWindowKeyboardTracking()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        updateWindowKeyboardTracking()
+        if spacerAnchor != nil { scheduleSpacerAnchorReconcile() }
     }
 
     func scheduleApply(_ config: ChatTranscriptCollectionView) {
@@ -150,14 +170,22 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         hasMeasuredComposerInset = config.hasMeasuredComposerInset
         hasActiveRunOrSend = config.chat.run != nil || config.chat.sending
         reduceMotion = config.reduceMotion
+        let previousLive = activeLiveSnapshots()
         let itemIDs = uiState.syncTimeline(
             scopeKey: config.scopeKey, chat: config.chat, isConnected: config.isConnected)
+        if config.scopeKey == lastScopeKey {
+            trackPendingTerminalRows(previousLive: previousLive, nextItemIDs: itemIDs)
+        }
         applyStructuralUpdate(config: config, itemIDs: itemIDs)
     }
 
     private func applyStructuralUpdate(config: ChatTranscriptCollectionView, itemIDs: [String]) {
-        applyComposerInset(config.composerInset)
         let scopeChanged = resetIfScopeChanged(config.scopeKey)
+        if !scopeChanged { handleAnchorRowRemovalIfNeeded(nextItemIDs: itemIDs) }
+        if preflightComposerShrinkSpacerIfNeeded(config: config, scopeChanged: scopeChanged) {
+            return
+        }
+        applyComposerInset(config.composerInset, restingInset: config.restingComposerInset)
         let hasOlderPage = config.chat.olderPage != nil
         let isLoading = config.chat.loading
         let historyError = config.chat.historyError
@@ -173,7 +201,6 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
 
         let previousIDs = lastItemIDs
         let previousHasOlderPage = lastHasOlderPage
-        if !scopeChanged { handleAnchorRowRemovalIfNeeded(nextItemIDs: itemIDs) }
         lastItemIDs = itemIDs
         lastHasOlderPage = hasOlderPage
         lastIsLoading = isLoading
@@ -216,11 +243,14 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
 
     func teardown() {
         isTornDown = true
+        stopKeyboardObservation()
         passiveFlush.reset()
-        for task in [refreshTask, recoveryTask, sendDispatchTask, scheduledApplyTask] { task?.cancel() }
+        for task in [refreshTask, recoveryTask, sendDispatchTask, scheduledApplyTask] {
+            task?.cancel()
+        }
         (refreshTask, recoveryTask, sendDispatchTask, scheduledApplyTask) = (nil, nil, nil, nil)
         (pendingConfig, scheduledConfig, pendingJump, queuedSendIntent) = (nil, nil, nil, nil)
-        spacerAnchor = nil
+        clearSpacerTracking()
         cancelActiveEntranceAnimation()
         setReturnButtonVisible(false, animated: false)
         prependAnchor = nil
@@ -238,16 +268,9 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         }
         attemptInitialOpenIfReady()
         drainPendingJumpIfReady()
-        clearSettledSpacerIfSafe()
+        reconcileOrClearSettledSpacer()
         schedulePassiveRowFlushIfNeeded()
         updateReturnButtonVisibility()
-    }
-
-    private func applyComposerInset(_ inset: CGFloat) {
-        let rounded = (inset * 2).rounded() / 2
-        guard abs(rounded - lastComposerInset) >= 0.5 else { return }
-        lastComposerInset = rounded
-        additionalSafeAreaInsets.bottom = rounded
     }
 
     private func resetIfScopeChanged(_ scopeKey: String) -> Bool {
@@ -257,7 +280,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         prependAnchor = nil
         passiveFlush.reset()
         footerSpacerHeight = 0
-        spacerAnchor = nil
+        clearSpacerTracking()
         sendDispatchTask?.cancel()
         sendDispatchTask = nil
         if pendingJump?.scopeKey != scopeKey { pendingJump = nil }
@@ -272,7 +295,9 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     }
 
     private func handleCollectionLayout() {
-        guard !isTornDown, !isApplyingSnapshot, nextPendingConfig == nil else { return }
+        guard !isTornDown, let listView = collectionView else { return }
+        observeViewportGeometryChangeIfNeeded(in: listView)
+        guard !isApplyingSnapshot, nextPendingConfig == nil else { return }
         reapplyPrependAnchorIfNeeded()
         if queuedSendIntent != nil { scheduleQueuedSendProcessing() }
         reapplyActiveOperationIfNeeded()
@@ -362,16 +387,5 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
             self?.refreshControl.endRefreshing()
             self?.refreshTask = nil
         }
-    }
-
-    func updateReturnButtonVisibility() {
-        guard let listView = collectionView else { return }
-        scrollState.updateVisibility(
-            viewport: currentViewport(listView),
-            hasMessages: !lastItemIDs.isEmpty,
-            hasPendingJump: pendingJump != nil,
-            hasQueuedSend: queuedSendIntent != nil
-        )
-        setReturnButtonVisible(scrollState.showReturnButton, animated: scrollState.showReturnButton)
     }
 }

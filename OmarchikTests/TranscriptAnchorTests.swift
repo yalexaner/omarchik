@@ -63,13 +63,19 @@ struct TranscriptAnchorTests {
     private func awaitContentBeyondAnchor(
         _ controller: ChatTranscriptViewController, in listView: UICollectionView
     ) async throws {
-        let anchorBottom = try #require(controller.spacerAnchor?.bottomY)
+        let anchorRowID = try #require(controller.spacerAnchor?.rowID)
         for _ in 0..<80 {
             listView.setNeedsLayout()
             listView.layoutIfNeeded()
+            let anchorBottom = try #require(
+                controller.measuredSendTarget(rowID: anchorRowID, in: listView)?.desiredBottomY
+            )
             if controller.currentViewport(listView).realContentEndY >= anchorBottom { return }
             try await Task.sleep(for: .milliseconds(10))
         }
+        let anchorBottom = try #require(
+            controller.measuredSendTarget(rowID: anchorRowID, in: listView)?.desiredBottomY
+        )
         #expect(controller.currentViewport(listView).realContentEndY >= anchorBottom)
     }
 

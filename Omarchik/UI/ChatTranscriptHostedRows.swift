@@ -321,9 +321,8 @@ extension ChatTranscriptViewController {
     }
 
     func unobscuredRect(in listView: UICollectionView) -> CGRect {
-        let height = max(
-            0, listView.bounds.height - listView.adjustedContentInset.top - listView.adjustedContentInset.bottom
-        )
+        let bottomInset = max(0, listView.adjustedContentInset.bottom - keyboardState.temporaryBottomReserveInset)
+        let height = max(0, listView.bounds.height - listView.adjustedContentInset.top - bottomInset)
         return CGRect(
             x: listView.contentOffset.x,
             y: listView.contentOffset.y + listView.adjustedContentInset.top,
@@ -333,16 +332,14 @@ extension ChatTranscriptViewController {
     }
 
     func currentViewport(_ listView: UICollectionView) -> TranscriptViewport {
-        let laidOutSpacerHeight =
-            dataSource?.indexPath(for: .spacer(scope: lastScopeKey))
-            .flatMap { listView.layoutAttributesForItem(at: $0)?.frame.height } ?? 0
+        let reserve = keyboardState.temporaryBottomReserveInset
         return TranscriptViewport(
             offsetY: listView.contentOffset.y,
             boundsHeight: listView.bounds.height,
             topInset: listView.adjustedContentInset.top,
-            bottomInset: listView.adjustedContentInset.bottom,
-            contentHeight: listView.contentSize.height,
-            footerSpacerHeight: laidOutSpacerHeight
+            bottomInset: max(0, listView.adjustedContentInset.bottom - reserve),
+            contentHeight: listView.contentSize.height + reserve,
+            footerSpacerHeight: laidOutSpacerHeight(in: listView) + reserve
         )
     }
 
@@ -364,7 +361,7 @@ extension ChatTranscriptViewController {
         drainPendingJumpIfReady(ignoreScrollViewDragging: true)
         if !decelerate {
             processQueuedSendIntentIfReady()
-            clearSettledSpacerIfSafe()
+            reconcileOrClearSettledSpacer()
         }
         updateReturnButtonVisibility()
     }
@@ -373,7 +370,7 @@ extension ChatTranscriptViewController {
         scrollState.endDecelerating()
         drainPendingJumpIfReady()
         processQueuedSendIntentIfReady()
-        clearSettledSpacerIfSafe()
+        reconcileOrClearSettledSpacer()
         updateReturnButtonVisibility()
     }
 

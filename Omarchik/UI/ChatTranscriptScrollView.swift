@@ -7,6 +7,7 @@ struct ChatTranscriptScrollView: View {
     let isConnected: Bool
     let hasMeasuredComposerInset: Bool
     let composerInset: CGFloat
+    var restingComposerInset: CGFloat?
     let pendingLocalSendIntent: LocalSendIntent?
     let uiState: ChatTranscriptUIState
     let loadImage: ChatImageFetch
@@ -25,6 +26,7 @@ struct ChatTranscriptScrollView: View {
             isConnected: isConnected,
             hasMeasuredComposerInset: hasMeasuredComposerInset,
             composerInset: composerInset,
+            restingComposerInset: restingComposerInset,
             pendingLocalSendIntent: pendingLocalSendIntent,
             reduceMotion: reduceMotion,
             uiState: uiState,
@@ -86,6 +88,7 @@ extension ChatTranscriptViewController {
     typealias PendingJump = TranscriptPendingJump
     typealias SendTarget = TranscriptSendTarget
     typealias QueuedSendIntent = TranscriptQueuedSendIntent
+    typealias SpacerAnchor = TranscriptSpacerAnchor
 
     func makeLayout() -> UICollectionViewLayout {
         var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
@@ -137,6 +140,17 @@ extension ChatTranscriptViewController {
 
     func setReturnButtonVisible(_ visible: Bool, animated: Bool) {
         returnButton.setVisible(visible, animated: animated, reduceMotion: reduceMotion)
+    }
+
+    func updateReturnButtonVisibility() {
+        guard let listView = collectionView else { return }
+        scrollState.updateVisibility(
+            viewport: currentViewport(listView),
+            hasMessages: !lastItemIDs.isEmpty,
+            hasPendingJump: pendingJump != nil,
+            hasQueuedSend: queuedSendIntent != nil
+        )
+        setReturnButtonVisible(scrollState.showReturnButton, animated: scrollState.showReturnButton)
     }
 
     func requestJumpToBottom() {
@@ -236,6 +250,8 @@ extension ChatTranscriptViewController {
             }
         }
         if flushedAny {
+            pruneSettledTerminalRows(flushedRowIDs: dirtyRows, in: listView)
+            reconcileOrClearAfterPassiveFlush(in: listView)
             updateReturnButtonVisibility()
         }
     }
