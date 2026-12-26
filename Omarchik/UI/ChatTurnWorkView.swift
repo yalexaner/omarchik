@@ -45,6 +45,7 @@ enum AssistantTurnPresentation {
         ChatMarkdownStreamContext(
             turnID: turn.id,
             replaceRevision: turn.liveState?.replaceRevision ?? 0,
+            stepRevision: turn.liveState?.stepRevision,
             isLive: turn.liveState?.isActive == true
         )
     }
@@ -63,7 +64,13 @@ enum AssistantTurnPresentation {
                 break
             }
         }
-        return live.phase.replacingOccurrences(of: "_", with: " ").capitalized
+        if !live.text.isEmpty { return "Writing…" }
+        if live.stepRevision > 0 { return "Working…" }
+        let trimmedPhase = live.phase.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPhase.isEmpty {
+            return trimmedPhase.replacingOccurrences(of: "_", with: " ").capitalized
+        }
+        return "Preparing…"
     }
 }
 

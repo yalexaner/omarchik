@@ -124,21 +124,19 @@ struct ChatTimelineBuildState {
         }
     }
 
-    mutating func mergePending(_ pending: PendingReply, laterRunIDs: Set<String>) {
+    mutating func mergePending(_ pending: PendingReply, laterRunIDs: Set<String>, allowProjection: Bool = true) {
         let reply = pending.reply
+        let effectiveProjection = allowProjection && !pending.refreshedAfterTerminal
+        let projectedFinal = pending.projectedFinalMessage(allowProjection: allowProjection)
         let candidates = Set([reply.id, reply.logicalID].filter { !$0.isEmpty })
         if let index = turnIndex(matching: candidates, finalMessageID: reply.finalMessage?.id) {
             if case .turn(var draft) = entries[index] {
                 let hasAuthoritative = draft.rows.contains { $0.commitsPending(reply) }
                 if !hasAuthoritative {
-                    if let finalMsg = reply.finalMessage, !finalMsg.content.isEmpty {
+                    if let finalMsg = projectedFinal, !finalMsg.content.isEmpty {
                         draft.overlayFinal = finalMsg
                     }
-                    draft.liveState = LiveTurnState(
-                        runId: reply.id, logicalID: reply.logicalID, phase: reply.phase, text: reply.text,
-                        activityBlocks: reply.activityBlocks, endState: reply.endState,
-                        replaceRevision: reply.replaceRevision
-                    )
+                    draft.liveState = reply.liveTurnState(allowProjection: effectiveProjection)
                 }
                 entries[index] = .turn(draft)
             }
@@ -148,12 +146,8 @@ struct ChatTimelineBuildState {
             runId: reply.id,
             rows: [],
             precedingUser: matchingUser(for: candidates),
-            liveState: LiveTurnState(
-                runId: reply.id, logicalID: reply.logicalID, phase: reply.phase, text: reply.text,
-                activityBlocks: reply.activityBlocks, endState: reply.endState,
-                replaceRevision: reply.replaceRevision
-            ),
-            overlayFinal: reply.finalMessage,
+            liveState: reply.liveTurnState(allowProjection: effectiveProjection),
+            overlayFinal: projectedFinal,
             pendingAnchor: pending.anchorMessageID
         )
         let allLaterRunIDs = laterRunIDs.union(pending.successorRunIDs)
@@ -166,11 +160,7 @@ struct ChatTimelineBuildState {
 
     mutating func mergeActiveRun(_ run: StreamingReply) {
         let candidates = Set([run.id, run.logicalID].filter { !$0.isEmpty })
-        let live = LiveTurnState(
-            runId: run.id, logicalID: run.logicalID, phase: run.phase, text: run.text,
-            activityBlocks: run.activityBlocks, endState: nil,
-            replaceRevision: run.replaceRevision
-        )
+        let live = run.liveTurnState(allowProjection: true, activeOnly: true)
         if let index = turnIndex(matching: candidates), case .turn(var draft) = entries[index] {
             let hasPersistedFinal = draft.rows.contains { $0.commitsPending(run) }
             if !hasPersistedFinal {

@@ -337,7 +337,9 @@ struct ChatMarkdownTests {
         for (index, key) in keys.enumerated() {
             #expect(state.markdownPresentation(for: key) === mounted[index])
         }
-        for key in keys { state.releaseMarkdownPresentation(for: key) }
+        for (index, key) in keys.enumerated() {
+            state.releaseMarkdownPresentation(for: key, matching: mounted[index])
+        }
         // Oldest 12 idle entries are evicted; newest 48 survive.
         #expect(state.markdownPresentation(for: keys[0]) !== mounted[0])
         #expect(state.markdownPresentation(for: keys[59]) === mounted[59])

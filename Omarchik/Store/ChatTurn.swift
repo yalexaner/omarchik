@@ -36,6 +36,8 @@ struct LiveTurnState: Equatable, Sendable {
     let activityBlocks: [ChatBlock]
     let endState: ChatEvent.State?
     let replaceRevision: Int
+    let stepRevision: Int
+    let clearedPreambles: [String]
 
     init(
         runId: String,
@@ -44,7 +46,9 @@ struct LiveTurnState: Equatable, Sendable {
         text: String,
         activityBlocks: [ChatBlock],
         endState: ChatEvent.State?,
-        replaceRevision: Int = 0
+        replaceRevision: Int = 0,
+        stepRevision: Int = 0,
+        clearedPreambles: [String] = []
     ) {
         self.runId = runId
         self.logicalID = logicalID ?? runId
@@ -53,6 +57,8 @@ struct LiveTurnState: Equatable, Sendable {
         self.activityBlocks = activityBlocks
         self.endState = endState
         self.replaceRevision = replaceRevision
+        self.stepRevision = stepRevision
+        self.clearedPreambles = clearedPreambles
     }
 
     var isActive: Bool { endState == nil }
@@ -82,7 +88,8 @@ enum ChatTimelineBuilder {
         activeRun: StreamingReply? = nil,
         finishedReplies: [PendingReply] = [],
         localTurns: [LocalUserTurn] = [],
-        localTurnIdentities: [LocalTurnIdentity] = []
+        localTurnIdentities: [LocalTurnIdentity] = [],
+        allowPendingProjection: Bool = true
     ) -> [ChatTimelineItem] {
         let visible = Chat.visible(messages)
         var state = ChatTimelineBuildState(localTurnIdentities: localTurnIdentities)
@@ -105,7 +112,7 @@ enum ChatTimelineBuilder {
                 laterRunIDs.insert(activeRun.id)
                 laterRunIDs.insert(activeRun.logicalID)
             }
-            state.mergePending(pending, laterRunIDs: laterRunIDs)
+            state.mergePending(pending, laterRunIDs: laterRunIDs, allowProjection: allowPendingProjection)
         }
         if let activeRun {
             state.mergeActiveRun(activeRun)

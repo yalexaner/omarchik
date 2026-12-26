@@ -45,9 +45,12 @@ extension ChatTimelineBuildState {
             let filtered = ChatTimelineBuilder.unmatchedOverlayBlocks(from: overlayFinal.content, excluding: steps)
             append(filtered, includeNonFinalContent: false)
         }
-        if let live = draft.liveState, !live.isActive, !live.activityBlocks.isEmpty {
-            let missing = ChatTimelineBuilder.unmatchedLiveActivity(from: live.activityBlocks, excluding: steps)
-            append(missing, includeNonFinalContent: false)
+        if let live = draft.liveState, !live.isActive {
+            if !live.activityBlocks.isEmpty {
+                let missing = ChatTimelineBuilder.unmatchedLiveActivity(from: live.activityBlocks, excluding: steps)
+                append(missing, includeNonFinalContent: false)
+            }
+            if steps.isEmpty { live.clearedPreambles.forEach(appendNarration) }
         }
         return steps
     }

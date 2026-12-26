@@ -217,11 +217,13 @@ struct AssistantTurnView: View {
                     onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
                 )
                 let streamContext = AssistantTurnPresentation.streamContext(for: turn)
+                let isLiveTransition = turn.liveState != nil || uiState?.wasLiveTurn(id: turn.id) == true
                 ForEach(prose.indices, id: \.self) { index in
                     let mdKey = ChatTranscriptUIState.scopedKey(rowID: turn.id, child: "prose-\(index)")
                     ChatMarkdownView(
                         text: prose[index], stateKey: mdKey, uiState: uiState,
-                        streamContext: index == prose.indices.last ? streamContext : nil
+                        streamContext: index == 0 ? streamContext : nil,
+                        suppressRawFallback: isLiveTransition
                     )
                 }
             }
@@ -316,7 +318,6 @@ struct AssistantTurnView: View {
         }
         .buttonStyle(.plain)
     }
-
 }
 
 struct StandaloneMessageView: View {
