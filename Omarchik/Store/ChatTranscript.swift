@@ -123,7 +123,7 @@ struct Chat {
                 stream.text.isEmpty
                 || (active.text.count > stream.text.count
                     && (active.text.hasPrefix(stream.text) || active.text.hasSuffix(stream.text)))
-            if extendsExisting { stream.text = active.text }
+            if extendsExisting { stream.replaceReconciledText(active.text) }
             stream.sessionAbortable = active.sessionAbortable == true
             run = stream
         } else if let current = run {
@@ -342,58 +342,5 @@ extension ChatHistory {
         if let nextOffset { return nextOffset > offset ? .offset(nextOffset) : nil }
         let (fallback, overflow) = offset.addingReportingOverflow((messages ?? []).count)
         return !overflow && fallback > offset ? .offset(fallback) : nil
-    }
-}
-
-struct StreamingReply: Equatable {
-    var id: String
-    var logicalID: String
-    var phase = "starting_model"
-    var text = ""
-    var sequence = -1
-    var finalMessage: ChatMessage?
-    var endState: ChatEvent.State?
-    var sessionAbortable = false
-    var hasDelta = false
-    var activityBlocks: [ChatBlock] = []
-    var sawReplaceInLinkEpoch: Int?
-    var replaceRevision = 0
-
-    init(id: String, logicalID: String? = nil) {
-        self.id = id
-        self.logicalID = logicalID ?? id
-    }
-
-    var isTerminal: Bool { endState != nil }
-
-    mutating func apply(_ event: ChatEvent, linkEpoch: Int = 0) {
-        sequence = event.seq
-        switch event.state {
-        case .status:
-            if let phase = event.phase { self.phase = phase }
-        case .delta:
-            hasDelta = true
-            let delta = event.deltaText ?? ""
-            if event.replace == true {
-                text = delta
-                sawReplaceInLinkEpoch = linkEpoch
-                replaceRevision += 1
-                activityBlocks.removeAll()
-            } else {
-                text += delta
-            }
-            if let message = event.message {
-                let activity = message.content.filter { block in
-                    switch block {
-                    case .thinking, .tool: true
-                    default: false
-                    }
-                }
-                if !activity.isEmpty { activityBlocks = activity }
-            }
-        case .final, .aborted, .error:
-            finalMessage = event.message
-            endState = event.state
-        }
     }
 }

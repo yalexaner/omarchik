@@ -4,7 +4,15 @@ import Observation
 struct ChatMarkdownStreamContext: Equatable, Sendable {
     let turnID: String
     let replaceRevision: Int
+    let stepRevision: Int?
     let isLive: Bool
+
+    init(turnID: String, replaceRevision: Int, stepRevision: Int? = nil, isLive: Bool) {
+        self.turnID = turnID
+        self.replaceRevision = replaceRevision
+        self.stepRevision = stepRevision
+        self.isLive = isLive
+    }
 }
 
 @MainActor
@@ -31,6 +39,8 @@ final class ChatMarkdownPresentation {
     @ObservationIgnored private var latestSource: ChatMarkdownSource?
     @ObservationIgnored private var latestRawSource: ChatMarkdownSource?
     @ObservationIgnored private var lastContext: ChatMarkdownStreamContext?
+    @ObservationIgnored private var lastTurnID: String?
+    @ObservationIgnored private var lastStepRevision: Int?
     @ObservationIgnored private var lineage = 0
     @ObservationIgnored private var parseGeneration = 0
     @ObservationIgnored private var settledGeneration: Int?
@@ -93,23 +103,39 @@ final class ChatMarkdownPresentation {
     }
 
     func elements(for source: ChatMarkdownSource, context: ChatMarkdownStreamContext? = nil) -> [ChatMarkdownElement]? {
+        let currentDisplayed = displayedSource
+        let currentElements = elements
+        _ = resetToken
         let effective = ChatMarkdownSource(text: effectiveOutput(for: source, context: context).visibleText)
-        guard let displayedSource, effective.extends(displayedSource) else { return nil }
-        return !elements.isEmpty || effective == displayedSource ? elements : nil
+        if let ctx = context {
+            if isTurnChanged(for: ctx) || isStepChanged(for: ctx) { return nil }
+            if let currentDisplayed, effective.extends(currentDisplayed) {
+                return !currentElements.isEmpty || effective == currentDisplayed ? currentElements : nil
+            }
+            return !source.text.isEmpty && !currentElements.isEmpty ? currentElements : nil
+        }
+        guard let currentDisplayed, effective.extends(currentDisplayed) else { return nil }
+        return !currentElements.isEmpty || effective == currentDisplayed ? currentElements : nil
     }
 
     func submit(_ source: ChatMarkdownSource, context: ChatMarkdownStreamContext? = nil) {
-        let turnChanged = context.flatMap { ctx in lastContext.map { ctx.turnID != $0.turnID } } ?? false
+        let turnChanged = context.map(isTurnChanged(for:)) ?? false
+        let stepChanged = context.map { !turnChanged && isStepChanged(for: $0) } ?? false
         let replaceChanged =
             context.flatMap { ctx in lastContext.map { !turnChanged && ctx.replaceRevision != $0.replaceRevision } }
             ?? false
         let isSettled = context?.isLive == false || (lastContext?.isLive == true && context == nil)
-        let forceFullParse = context == nil || isSettled || turnChanged || replaceChanged
         let rawChanged = latestRawSource != source
-        lastContext = context
+        updateTrackedContext(context, turnChanged: turnChanged)
         latestRawSource = source
 
-        if turnChanged || replaceChanged || isSettled {
+        if context != nil, source.text.isEmpty {
+            resetForLineageBreak(clearClocks: true)
+            latestSource = nil
+            cancelPendingWork()
+            return
+        }
+        if turnChanged || stepChanged || replaceChanged || isSettled {
             flushedMinUTF8 = 0
             cancelFlushTimer()
         }
@@ -117,14 +143,11 @@ final class ChatMarkdownPresentation {
         let filtered = effectiveOutput(for: source, context: context)
         let target = ChatMarkdownSource(text: filtered.visibleText)
         let diverges = latestSource.map { !target.extends($0) } ?? false
-
-        if turnChanged || diverges {
-            resetForLineageBreak(clearClocks: turnChanged)
-        } else if replaceChanged, !isSettled {
-            settledGeneration = nil
-            displayedIsSettled = false
-        }
-
+        let forceFullParse = context == nil || isSettled || turnChanged || stepChanged || replaceChanged || diverges
+        applyLineageTransition(
+            hasContext: context != nil, resetStep: turnChanged || stepChanged,
+            replaceChanged: replaceChanged, diverges: diverges, isSettled: isSettled
+        )
         updateFlushSchedule(
             filtered: filtered, isSettled: isSettled, isLive: context?.isLive == true, rawChanged: rawChanged
         )
@@ -133,16 +156,17 @@ final class ChatMarkdownPresentation {
             latestSource = target
             return
         }
+        enqueueParse(target: target, forceFullParse: effectiveForceFull, isSettled: isSettled)
+    }
 
-        latestSource = target
-        parseGeneration += 1
-        if isSettled { settledGeneration = parseGeneration }
-        requested = ParseRequest(
-            source: target, forceFullParse: effectiveForceFull, isSettled: isSettled, generation: parseGeneration
-        )
-        if worker == nil {
-            worker = Task { [weak self] in await self?.render() }
-        }
+    func resetForEmptyClear() {
+        cancelPendingWork()
+        resetForLineageBreak(clearClocks: true)
+        latestSource = nil
+        latestRawSource = nil
+        lastContext = nil
+        lastTurnID = nil
+        lastStepRevision = nil
     }
 
     func cancelPendingWork() {
@@ -154,6 +178,69 @@ final class ChatMarkdownPresentation {
 
     func cancel() {
         cancelPendingWork()
+    }
+
+    private func isTurnChanged(for context: ChatMarkdownStreamContext) -> Bool {
+        guard let lastTurnID else { return false }
+        return context.turnID != lastTurnID
+    }
+
+    private func isStepChanged(for context: ChatMarkdownStreamContext) -> Bool {
+        guard let incomingStep = context.stepRevision, let activeStep = lastStepRevision else { return false }
+        return incomingStep != activeStep
+    }
+
+    private func updateTrackedContext(_ context: ChatMarkdownStreamContext?, turnChanged: Bool) {
+        lastContext = context
+        guard let context else { return }
+        if turnChanged {
+            lastTurnID = context.turnID
+            lastStepRevision = context.stepRevision
+            return
+        }
+        if lastTurnID == nil { lastTurnID = context.turnID }
+        if let incomingStep = context.stepRevision { lastStepRevision = incomingStep }
+    }
+
+    private func applyLineageTransition(
+        hasContext: Bool, resetStep: Bool, replaceChanged: Bool, diverges: Bool, isSettled: Bool
+    ) {
+        if resetStep {
+            resetForLineageBreak(clearClocks: true)
+        } else if diverges {
+            if hasContext, !elements.isEmpty {
+                retainDisplayAcrossRewrite(isSettled: isSettled)
+            } else {
+                resetForLineageBreak(clearClocks: false)
+            }
+        } else if replaceChanged, !isSettled {
+            settledGeneration = nil
+            displayedIsSettled = false
+        }
+    }
+
+    private func retainDisplayAcrossRewrite(isSettled: Bool) {
+        lineage += 1
+        deferredFirstPrefix = false
+        flushedMinUTF8 = 0
+        cachedFiltered = nil
+        cancelFlushTimer()
+        if !isSettled {
+            settledGeneration = nil
+            displayedIsSettled = false
+        }
+    }
+
+    private func enqueueParse(target: ChatMarkdownSource, forceFullParse: Bool, isSettled: Bool) {
+        latestSource = target
+        parseGeneration += 1
+        if isSettled { settledGeneration = parseGeneration }
+        requested = ParseRequest(
+            source: target, forceFullParse: forceFullParse, isSettled: isSettled, generation: parseGeneration
+        )
+        if worker == nil {
+            worker = Task { [weak self] in await self?.render() }
+        }
     }
 
     private func resetForLineageBreak(clearClocks: Bool) {
@@ -231,7 +318,7 @@ final class ChatMarkdownPresentation {
         while !Task.isCancelled, let req = requested {
             let revision = lineage
             let previous: (ChatMarkdownSource, [ChatMarkdownElement])? =
-                if !req.forceFullParse, let displayedSource, !elements.isEmpty {
+                if !req.forceFullParse, let displayedSource, !elements.isEmpty, req.source.extends(displayedSource) {
                     (displayedSource, elements)
                 } else {
                     nil

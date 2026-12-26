@@ -13,6 +13,7 @@ struct ChatMarkdownView: View {
     var stateKey: String?
     var uiState: ChatTranscriptUIState?
     var streamContext: ChatMarkdownStreamContext?
+    var suppressRawFallback = false
     @State private var localPresentation = ChatMarkdownPresentation()
     @State private var mountedKey: String?
     @State private var mountedPresentation: ChatMarkdownPresentation?
@@ -42,7 +43,7 @@ struct ChatMarkdownView: View {
                     elements: elements, uiState: uiState, presentation: activePresentation, isLive: isLive,
                     resetToken: activePresentation.resetToken, isTopLevel: true
                 )
-            } else if !text.isEmpty, !isLive {
+            } else if !text.isEmpty, !isLive, !suppressRawFallback {
                 Text(verbatim: text).textSelection(.enabled)
             }
         }
@@ -56,12 +57,14 @@ struct ChatMarkdownView: View {
                 current.submit(next.source, context: next.context)
             }
         }
-        .onDisappear { unmount(activePresentation: activePresentation) }
+        .onDisappear { unmount() }
     }
 
     private func mount(source: ChatMarkdownSource, context: ChatMarkdownStreamContext?) {
         if let previousKey = mountedKey, previousKey != stateKey {
-            uiState?.releaseMarkdownPresentation(for: previousKey)
+            if let previous = mountedPresentation {
+                uiState?.releaseMarkdownPresentation(for: previousKey, matching: previous)
+            }
             mountedKey = nil
             mountedPresentation = nil
         }
@@ -71,7 +74,9 @@ struct ChatMarkdownView: View {
             if mountedKey == stateKey, let mountedPresentation, mountedPresentation === existing {
                 active = mountedPresentation
             } else {
-                if let previousKey = mountedKey { uiState.releaseMarkdownPresentation(for: previousKey) }
+                if let previousKey = mountedKey, let previous = mountedPresentation {
+                    uiState.releaseMarkdownPresentation(for: previousKey, matching: previous)
+                }
                 active = uiState.retainMarkdownPresentation(for: stateKey)
                 mountedKey = stateKey
                 mountedPresentation = active
@@ -82,12 +87,13 @@ struct ChatMarkdownView: View {
         }
     }
 
-    private func unmount(activePresentation: ChatMarkdownPresentation) {
-        (mountedPresentation ?? activePresentation).cancelPendingWork()
-        if let key = mountedKey {
-            uiState?.releaseMarkdownPresentation(for: key)
+    private func unmount() {
+        if let key = mountedKey, let mounted = mountedPresentation {
+            uiState?.releaseMarkdownPresentation(for: key, matching: mounted)
             mountedKey = nil
             mountedPresentation = nil
+        } else if stateKey == nil || uiState == nil {
+            localPresentation.cancelPendingWork()
         }
     }
 }
