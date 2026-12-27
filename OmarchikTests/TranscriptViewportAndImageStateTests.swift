@@ -119,9 +119,9 @@ struct TranscriptViewportAndImageStateTests {
 
     @MainActor
     @Test func spacerSnapshotPendingConfigLaysOutCompletionAndDropsStaleScope() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         var chat = Chat()
@@ -132,29 +132,27 @@ struct TranscriptViewportAndImageStateTests {
         ]
         let turn2 = LocalUserTurn(draftID: "d2", text: "Turn two", imagePreviews: [])
         chat.upsertLocalTurn(turn2)
-        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat))
-        try await awaitSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller)
 
         // 1) beginLocalSendAnchor with same-scope pendingConfig keeps spacer layout and anchor bottom accurate.
-        let intent2 = LocalSendIntent(
-            sessionKey: "s1", attemptID: turn2.attemptID, draftID: turn2.draftID,
-            userPresentationID: turn2.presentationID
-        )
-        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat, intent: intent2))
+        let intent2 = TranscriptTestHost.makeSendIntent(turn2)
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat, intent: intent2))
         #expect(controller.isApplyingSnapshot)
         var sendingChat = chat
         sendingChat.sending = true
-        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: sendingChat, intent: intent2))
+        controller.apply(
+            TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: sendingChat, intent: intent2))
         #expect(controller.pendingConfig?.scopeKey == "c1::s1")
-        try await awaitSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller)
         #expect(controller.footerSpacerHeight > 0 && controller.spacerAnchor != nil)
 
         // 2) performJumpToBottom with same-scope pendingConfig lays out deleted spacer before computing offset.
         controller.requestJumpToBottom()
         #expect(controller.isApplyingSnapshot)
-        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat))
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat))
         #expect(controller.pendingConfig?.scopeKey == "c1::s1")
-        try await awaitSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller)
         let afterJump = controller.currentViewport(listView)
         #expect(controller.footerSpacerHeight == 0)
         #expect(abs(listView.contentOffset.y - afterJump.targetOffsetForRealBottom) <= 1.0)
@@ -166,23 +164,23 @@ struct TranscriptViewportAndImageStateTests {
         var otherChat = Chat()
         otherChat.hasCompletedInitialLoad = true
         otherChat.messages = [ChatMessage(role: "user", id: "o1", content: [.text("Other session")])]
-        controller.apply(makeConfig(scope: "c1::s2", state: state, chat: otherChat))
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s2", state: state, chat: otherChat))
         #expect(controller.pendingConfig?.scopeKey == "c1::s2")
-        try await awaitSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller)
         #expect(!staleCompletionRan && controller.lastScopeKey == "c1::s2")
     }
 
     @MainActor
     @Test func cancelledSendDispatchTaskDoesNotClearReplacementOrProcessIntent() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
 
         var chat = Chat()
         chat.hasCompletedInitialLoad = true
         chat.messages = [ChatMessage(role: "user", id: "o1", content: [.text("Session")])]
-        controller.apply(makeConfig(scope: "c1::s2", state: state, chat: chat))
-        try await awaitSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s2", state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller)
 
         let orphanIntent = LocalSendIntent(
             sessionKey: "s2", attemptID: UUID(), draftID: "orphan", userPresentationID: "missing-row"
@@ -214,7 +212,7 @@ struct TranscriptViewportAndImageStateTests {
         let host = UIHostingController(
             rootView: ChatMarkdownView(text: "Hello **wor", stateKey: key, uiState: uiState, streamContext: ctx)
         )
-        let window = attachToWindow(host)
+        let window = TranscriptTestHost.attachToWindow(host)
         defer {
             window?.isHidden = true
             window?.rootViewController = nil
@@ -222,12 +220,14 @@ struct TranscriptViewportAndImageStateTests {
         }
 
         // First live delta triggers .onAppear even when elements == nil && isLive == true.
-        try await waitUntil { presentation.displayedSource != nil }
+        try await TranscriptTestHost.waitUntil { presentation.displayedSource != nil }
         host.view.setNeedsLayout()
         host.view.layoutIfNeeded()
 
         // Branch switch (nil -> [ChatMarkdownElement]) must NOT fire unmount (flush timer survives & stays retained).
-        try await waitUntil { presentation.displayedSource == ChatMarkdownSource(text: "Hello **wor") }
+        try await TranscriptTestHost.waitUntil {
+            presentation.displayedSource == ChatMarkdownSource(text: "Hello **wor")
+        }
         for idx in 0..<60 {
             _ = uiState.markdownPresentation(for: "idle-\(idx)")
         }
@@ -239,11 +239,12 @@ struct TranscriptViewportAndImageStateTests {
         let state = ChatTranscriptUIState()
         let detached = ChatTranscriptViewController(uiState: state)
         detached.loadViewIfNeeded()
+        defer { detached.teardown() }
         var chat = Chat()
         chat.hasCompletedInitialLoad = true
         chat.messages = [ChatMessage(role: "user", id: "u1", content: [.text("Line 1\n2\n3\n4\n5")])]
-        detached.apply(makeConfig(scope: "c1::s1", state: state, chat: chat, reduceMotion: false))
-        try await awaitSettled(detached)
+        detached.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat, reduceMotion: false))
+        try await TranscriptTestHost.awaitSettled(detached)
         let rowID = try #require(detached.lastItemIDs.first)
         let cellID = ChatTranscriptViewController.CellID.row(scope: "c1::s1", id: rowID)
 
@@ -253,10 +254,11 @@ struct TranscriptViewportAndImageStateTests {
         #expect(state.isUserBubbleExpanded(rowID: rowID))
 
         // Attached, isApplyingSnapshot == true: runs mutation directly without conflicting batch update.
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
-        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat, reduceMotion: false))
-        try await awaitSettled(controller)
+        let host = TranscriptTestHost.make(state: state)
+        defer { host.tearDown() }
+        let controller = host.controller
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat, reduceMotion: false))
+        try await TranscriptTestHost.awaitSettled(controller)
         controller.isApplyingSnapshot = true
         controller.animateRowResize(rowID: cellID) { state.toggleUserBubbleExpanded(rowID: rowID) }
         controller.isApplyingSnapshot = false
@@ -270,23 +272,23 @@ struct TranscriptViewportAndImageStateTests {
 
     @MainActor
     @Test func animateRowResizeAttachedPreservesScrollAndWiresOnSelectText() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         var selectedTexts: [String] = []
         let chat = makeMultiTurnChat(turns: 8)
         let applyConfig: (Bool) -> Void = { reduceMotion in
             controller.apply(
-                self.makeConfig(
+                TranscriptTestHost.makeConfig(
                     scope: "c1::s1", state: state, chat: chat, reduceMotion: reduceMotion,
                     onSelectText: { selectedTexts.append($0) }
                 )
             )
         }
         applyConfig(true)
-        try await awaitSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller)
         listView.layoutIfNeeded()
 
         controller.onSelectText?("User bubble text")
@@ -325,18 +327,16 @@ struct TranscriptViewportAndImageStateTests {
 
     @MainActor
     @Test func rolledBackTurnTwoAfterIdleAlignmentClearsPhantomSpacer() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
         var chat = makeMultiTurnChat(turns: 1)
         let turn2 = LocalUserTurn(draftID: "d2", text: "Turn two", imagePreviews: [])
         chat.upsertLocalTurn(turn2)
-        let intent2 = LocalSendIntent(
-            sessionKey: "s1", attemptID: turn2.attemptID, draftID: "d2", userPresentationID: turn2.presentationID
-        )
-        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat, intent: intent2))
-        try await awaitSettled(controller)
+        let intent2 = TranscriptTestHost.makeSendIntent(turn2)
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat, intent: intent2))
+        try await TranscriptTestHost.awaitSettled(controller)
         #expect(controller.scrollState.operation == .idle)
         #expect(
             controller.footerSpacerHeight > 0 && controller.spacerAnchor?.rowID == turn2.presentationID
@@ -344,8 +344,8 @@ struct TranscriptViewportAndImageStateTests {
         )
 
         chat.removeLocalTurn(draftID: turn2.draftID)
-        controller.apply(makeConfig(scope: "c1::s1", state: state, chat: chat))
-        try await awaitSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller)
         #expect(controller.footerSpacerHeight == 0 && controller.spacerAnchor == nil)
         #expect(controller.dataSource?.snapshot().sectionIdentifiers == [.main])
         #expect(abs(listView.contentOffset.y - (-listView.adjustedContentInset.top)) <= 1.0)
@@ -369,70 +369,5 @@ struct TranscriptViewportAndImageStateTests {
             ]
         }
         return chat
-    }
-
-    @MainActor
-    private func makeConfig(
-        scope: String, state: ChatTranscriptUIState, chat: Chat,
-        intent: LocalSendIntent? = nil,
-        reduceMotion: Bool = true, onSelectText: @escaping (String) -> Void = { _ in }
-    ) -> ChatTranscriptCollectionView {
-        ChatTranscriptCollectionView(
-            scopeKey: scope, chat: chat, isConnected: true,
-            hasMeasuredComposerInset: true, composerInset: 60,
-            pendingLocalSendIntent: intent, reduceMotion: reduceMotion, uiState: state,
-            loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onSelectText: onSelectText, onLoadEarlier: {},
-            onRefresh: {}, onConsumeLocalSendIntent: { _ in }
-        )
-    }
-
-    @MainActor
-    private func makeController(state: ChatTranscriptUIState) -> (ChatTranscriptViewController, UIWindow?) {
-        let controller = ChatTranscriptViewController(uiState: state)
-        let window = attachToWindow(controller)
-        return (controller, window)
-    }
-
-    @MainActor
-    private func attachToWindow(_ controller: UIViewController) -> UIWindow? {
-        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
-            let window = UIWindow(windowScene: scene)
-            window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-            window.rootViewController = controller
-            window.isHidden = false
-            controller.view.layoutIfNeeded()
-            return window
-        }
-        controller.loadViewIfNeeded()
-        controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-        controller.view.layoutIfNeeded()
-        return nil
-    }
-
-    @MainActor
-    private func tearDown(_ controller: ChatTranscriptViewController, window: UIWindow?) {
-        controller.teardown()
-        window?.isHidden = true
-        window?.rootViewController = nil
-    }
-
-    @MainActor
-    private func awaitSettled(_ controller: ChatTranscriptViewController) async throws {
-        for _ in 0..<80 {
-            let idle = !controller.isApplyingSnapshot && controller.scrollState.operation == .idle
-            if idle, controller.pendingConfig == nil, controller.sendDispatchTask == nil { return }
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        Issue.record("Timed out awaiting settled transcript")
-        throw GatewayError.timedOut
-    }
-
-    @MainActor
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(3)
-        while !condition() {
-            if ContinuousClock.now >= deadline { throw GatewayError.timedOut }
-            try await Task.sleep(for: .milliseconds(5))
-        }
     }
 }

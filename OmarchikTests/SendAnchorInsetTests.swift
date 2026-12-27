@@ -5,150 +5,33 @@ import UIKit
 @testable import Omarchik
 
 extension TranscriptDeviceLayoutTests {
-    @MainActor
-    private struct KeyboardHostFixture {
-        let controller: ChatTranscriptViewController
-        let container: UIViewController
-        let window: UIWindow?
-        let center: NotificationCenter
-
-        func setControllerHeight(_ height: CGFloat) {
-            controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: height)
-            controller.view.setNeedsLayout()
-            controller.view.layoutIfNeeded()
-            controller.collectionView?.layoutIfNeeded()
-        }
-
-        func screenKeyboardFrame(overlap: CGFloat) -> CGRect {
-            let local = CGRect(x: 0, y: 700 - overlap, width: 390, height: max(overlap, 306))
-            return window.map { $0.convert(local, to: $0.screen.coordinateSpace) } ?? local
-        }
-
-        func postKeyboard(_ name: Notification.Name, begin: CGFloat? = nil, end: CGFloat) {
-            var info: [AnyHashable: Any] = [UIResponder.keyboardFrameEndUserInfoKey: screenKeyboardFrame(overlap: end)]
-            if let begin { info[UIResponder.keyboardFrameBeginUserInfoKey] = screenKeyboardFrame(overlap: begin) }
-            center.post(name: name, object: nil, userInfo: info)
-        }
-
-        func postWillChange(from begin: CGFloat, to end: CGFloat) {
-            postKeyboard(UIResponder.keyboardWillChangeFrameNotification, begin: begin, end: end)
-        }
-        func postDidChange(to end: CGFloat) {
-            postKeyboard(UIResponder.keyboardDidChangeFrameNotification, end: end)
-        }
-        func openKeyboard(overlap: CGFloat = 306) {
-            postWillChange(from: 0, to: overlap)
-            setControllerHeight(700 - overlap)
-            postDidChange(to: overlap)
-        }
-        func tearDown() {
-            controller.teardown()
-            controller.willMove(toParent: nil)
-            controller.view.removeFromSuperview()
-            controller.removeFromParent()
-            window?.isHidden = true
-            window?.rootViewController = nil
-        }
-    }
-
-    @MainActor
-    private func makeKeyboardHost(state: ChatTranscriptUIState) -> KeyboardHostFixture {
-        let frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-        let (center, container, controller) = (
-            NotificationCenter(), UIViewController(), ChatTranscriptViewController(uiState: state)
-        )
-        controller.keyboardNotificationCenter = center
-        container.addChild(controller)
-        (container.view.frame, controller.view.frame) = (frame, frame)
-        container.view.addSubview(controller.view)
-        controller.didMove(toParent: container)
-        let window: UIWindow? = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }.first.map { scene in
-                let hosted = UIWindow(windowScene: scene)
-                (hosted.frame, hosted.rootViewController, hosted.isHidden) = (frame, container, false)
-                return hosted
-            }
-        container.view.layoutIfNeeded()
-        controller.view.layoutIfNeeded()
-        return KeyboardHostFixture(controller: controller, container: container, window: window, center: center)
-    }
-
-    @MainActor
-    private func waitForAnchor(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(4)
-        while !condition() {
-            if ContinuousClock.now >= deadline { throw GatewayError.timedOut }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-    }
-
-    @MainActor
-    private func makeAnchorConfig(
-        scope: String = "c1::s1", state: ChatTranscriptUIState, chat: Chat,
-        composerInset: CGFloat = 60, resting: CGFloat? = 60, intent: LocalSendIntent? = nil
-    ) -> ChatTranscriptCollectionView {
-        ChatTranscriptCollectionView(
-            scopeKey: scope, chat: chat, isConnected: true, hasMeasuredComposerInset: true,
-            composerInset: composerInset, restingComposerInset: resting,
-            pendingLocalSendIntent: intent, reduceMotion: true, uiState: state,
-            loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {}, onRefresh: {},
-            onConsumeLocalSendIntent: { _ in }
-        )
-    }
-
-    @MainActor
-    private func awaitAnchorSettled(_ controller: ChatTranscriptViewController) async throws {
-        try await waitForAnchor {
-            !controller.isApplyingSnapshot && controller.scrollState.operation == .idle
-                && controller.nextPendingConfig == nil && controller.sendDispatchTask == nil
-                && controller.spacerReconcileTask == nil && !controller.needsSpacerAnchorReconcile
-        }
-    }
-
-    @MainActor
-    private func anchorRowTopOffset(
-        rowID: String, scope: String = "c1::s1", in controller: ChatTranscriptViewController
-    ) throws -> CGFloat {
-        let listView = try #require(controller.collectionView)
-        let path = try #require(controller.dataSource?.indexPath(for: .row(scope: scope, id: rowID)))
-        let attrs = try #require(listView.layoutAttributesForItem(at: path))
-        return attrs.frame.minY - listView.contentOffset.y - listView.adjustedContentInset.top
-    }
-
-    private func makeTwoTurnBaseChat(turnOneLines: Int = 6) -> Chat {
-        let body = (1...turnOneLines).map { "Turn one line \($0) pushing Turn 2 below top." }.joined(separator: "\n")
-        return Chat(
-            messages: [
-                ChatMessage(role: "user", id: "u1", content: [.text("First prompt")]),
-                ChatMessage(role: "assistant", id: "a1", content: [.text(body)], runId: "r1", stopReason: "stop")
-            ],
-            hasCompletedInitialLoad: true
-        )
-    }
-
-    private func makeSendIntent(_ turn: LocalUserTurn) -> LocalSendIntent {
-        .init(
-            sessionKey: "s1", attemptID: turn.attemptID, draftID: turn.draftID, userPresentationID: turn.presentationID)
+    enum PullDownSnapshotMode: CaseIterable, Sendable {
+        case none
+        case structural
+        case spacer
     }
 
     @Test @MainActor func tallComposerCollapseAndHistoryEchoPreservesSendAnchorWithoutDoubleAdding() async throws {
-        let state = ChatTranscriptUIState()
-        let host = makeKeyboardHost(state: state)
+        let host = TranscriptTestHost.make()
         defer { host.tearDown() }
-        let controller = host.controller
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
-        var chat = makeTwoTurnBaseChat()
-        controller.apply(makeAnchorConfig(state: state, chat: chat, composerInset: 148))
-        try await awaitAnchorSettled(controller)
+        var chat = TranscriptTestHost.makeTwoTurnChat(lines: 6)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, composerInset: 148, resting: 60))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         host.openKeyboard()
 
         let turn2 = LocalUserTurn(draftID: "d2", text: "Turn two prompt from tall composer", imagePreviews: [])
         chat.upsertLocalTurn(turn2)
-        controller.apply(makeAnchorConfig(state: state, chat: chat, composerInset: 148, intent: makeSendIntent(turn2)))
-        try await awaitAnchorSettled(controller)
+        controller.apply(
+            TranscriptTestHost.makeConfig(
+                state: state, chat: chat, composerInset: 148, resting: 60,
+                intent: TranscriptTestHost.makeSendIntent(turn2)
+            ))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(controller.spacerAnchor == .init(rowID: turn2.presentationID, sendGeneration: 0))
-        #expect(abs((try anchorRowTopOffset(rowID: turn2.presentationID, in: controller)) - 12) <= 1.0)
+        #expect(abs((try TranscriptTestHost.rowTopOffset(rowID: turn2.presentationID, in: controller)) - 12) <= 1.0)
 
         // Simultaneous .accepted composer shrink (148 -> 60) + history echo + short reply.
         chat.messages += [
@@ -156,26 +39,25 @@ extension TranscriptDeviceLayoutTests {
             ChatMessage(role: "assistant", id: "a2", content: [.text("Short reply.")], runId: "d2", stopReason: "stop")
         ]
         chat.localTurns = []
-        controller.apply(makeAnchorConfig(state: state, chat: chat, composerInset: 60))
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, composerInset: 60, resting: 60))
         #expect(controller.lastComposerInset == 148 && controller.scheduledConfig != nil)
-        try await awaitAnchorSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
 
         let expected = try #require(controller.measuredSendTarget(rowID: turn2.presentationID, in: listView))
         #expect(controller.lastComposerInset == 60 && controller.spacerAnchor?.rowID == turn2.presentationID)
-        #expect(abs((try anchorRowTopOffset(rowID: turn2.presentationID, in: controller)) - 12) <= 1.0)
+        #expect(abs((try TranscriptTestHost.rowTopOffset(rowID: turn2.presentationID, in: controller)) - 12) <= 1.0)
         #expect(abs(controller.footerSpacerHeight - expected.spacerHeight) <= 1.0)
     }
 
     @Test @MainActor func boundsOnlyKeyboardShowHideRetainsZeroDeficitAnchorAndHandlesCancelledHide() async throws {
-        let state = ChatTranscriptUIState()
-        let host = makeKeyboardHost(state: state)
+        let host = TranscriptTestHost.make()
         defer { host.tearDown() }
-        let controller = host.controller
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
-        var chat = makeTwoTurnBaseChat()
-        controller.apply(makeAnchorConfig(state: state, chat: chat))
-        try await awaitAnchorSettled(controller)
+        var chat = TranscriptTestHost.makeTwoTurnChat(lines: 6)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, resting: 60))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         host.openKeyboard()
         #expect(abs(listView.adjustedContentInset.bottom - controller.view.safeAreaInsets.bottom) <= 0.5)
         #expect(abs(listView.adjustedContentInset.bottom - 60) <= 0.5)
@@ -187,8 +69,11 @@ extension TranscriptDeviceLayoutTests {
         chat.messages.append(
             ChatMessage(role: "assistant", id: "a2", content: [.text(reply)], runId: "d2", stopReason: "stop")
         )
-        controller.apply(makeAnchorConfig(state: state, chat: chat, intent: makeSendIntent(turn2)))
-        try await awaitAnchorSettled(controller)
+        controller.apply(
+            TranscriptTestHost.makeConfig(
+                state: state, chat: chat, resting: 60, intent: TranscriptTestHost.makeSendIntent(turn2)
+            ))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(controller.footerSpacerHeight == 0 && controller.spacerAnchor?.rowID == turn2.presentationID)
         controller.clearSettledSpacerIfSafe()
         #expect(controller.spacerAnchor?.rowID == turn2.presentationID)
@@ -198,73 +83,97 @@ extension TranscriptDeviceLayoutTests {
         #expect(controller.footerSpacerHeight > 100)
         host.postWillChange(from: 140, to: 306)
         host.postDidChange(to: 306)
-        try await awaitAnchorSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(controller.footerSpacerHeight == 0 && controller.spacerAnchor?.rowID == turn2.presentationID)
 
         // Full keyboard hide preserves offset without clamp and pins Turn 2 at 12 pt.
         let offsetBeforeHide = listView.contentOffset.y
         host.postWillChange(from: 306, to: 0)
         #expect(controller.footerSpacerHeight > 100)
-        host.setControllerHeight(700)
+        host.setHeight(700)
         #expect(abs(listView.contentOffset.y - offsetBeforeHide) <= 1.0)
         host.postDidChange(to: 0)
-        try await awaitAnchorSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(abs(listView.adjustedContentInset.bottom - 60) <= 0.5 && controller.footerSpacerHeight > 100)
-        #expect(abs((try anchorRowTopOffset(rowID: turn2.presentationID, in: controller)) - 12) <= 1.0)
+        #expect(abs((try TranscriptTestHost.rowTopOffset(rowID: turn2.presentationID, in: controller)) - 12) <= 1.0)
     }
 
-    @Test @MainActor func manualPullDownDragDuringKeyboardHidePreservesDisplacementWithoutClamp() async throws {
-        let state = ChatTranscriptUIState()
-        let host = makeKeyboardHost(state: state)
+    @Test(arguments: PullDownSnapshotMode.allCases)
+    @MainActor func pullDownDragDuringKeyboardHidePreservesDisplacementAcrossSnapshotModes(
+        mode: PullDownSnapshotMode
+    ) async throws {
+        let host = TranscriptTestHost.make()
         defer { host.tearDown() }
         let controller = host.controller
         let listView = try #require(controller.collectionView)
 
-        var chat = makeTwoTurnBaseChat(turnOneLines: 14)
-        controller.apply(makeAnchorConfig(state: state, chat: chat))
-        try await awaitAnchorSettled(controller)
+        var chat = TranscriptTestHost.makeTwoTurnChat(lines: 14)
+        host.apply(chat: chat, resting: 60)
+        try await host.awaitFullySettled()
         host.openKeyboard()
 
-        let turn2 = LocalUserTurn(draftID: "d2", text: "Turn two before pull down", imagePreviews: [])
+        let turn2 = LocalUserTurn(draftID: "d2", text: "Turn two pull-down", imagePreviews: [])
         chat.upsertLocalTurn(turn2)
-        controller.apply(makeAnchorConfig(state: state, chat: chat, intent: makeSendIntent(turn2)))
-        try await awaitAnchorSettled(controller)
+        host.apply(chat: chat, resting: 60, intent: TranscriptTestHost.makeSendIntent(turn2))
+        try await host.awaitFullySettled()
         let anchorOffset = listView.contentOffset.y
         #expect(anchorOffset > 140)
 
-        // Pull down 120 pt into Turn 1 during a 306 pt keyboard dismissal -> zero 186 pt clamp, no snap back.
+        // Pull down 120 pt into Turn 1 during a 306 pt keyboard dismissal -> zero clamp, no snap back.
         controller.scrollViewWillBeginDragging(listView)
         let draggedOffset = anchorOffset - 120
         listView.setContentOffset(CGPoint(x: 0, y: draggedOffset), animated: false)
         controller.scrollViewDidScroll(listView)
 
+        var maxDrift: CGFloat = 0
+        let observer = listView.observe(\.contentOffset, options: [.new]) { _, change in
+            guard let offsetY = change.newValue?.y else { return }
+            MainActor.assumeIsolated { maxDrift = max(maxDrift, abs(offsetY - draggedOffset)) }
+        }
+        defer { observer.invalidate() }
+
+        switch mode {
+        case .none: break
+        case .structural:
+            chat.messages.append(
+                ChatMessage(role: "assistant", id: "a2", content: [.text("Short")], runId: "d2", stopReason: "stop"))
+            host.apply(chat: chat, resting: 60)
+            #expect(controller.isApplyingSnapshot)
+        case .spacer:
+            controller.applySpacerSnapshot(height: max(40, controller.footerSpacerHeight + 20))
+            #expect(controller.isApplyingSnapshot)
+        }
+
         host.postWillChange(from: 306, to: 0)
-        host.setControllerHeight(700)
+        if mode != .none { #expect(controller.keyboardState.temporaryBottomReserveInset > 100) }
+        host.setHeight(700)
         #expect(abs(listView.contentOffset.y - draggedOffset) <= 1.0)
 
         host.postDidChange(to: 0)
         controller.scrollViewDidEndDragging(listView, willDecelerate: false)
-        try await awaitAnchorSettled(controller)
-        #expect(abs(listView.contentOffset.y - draggedOffset) <= 1.0)
+        try await host.awaitFullySettled()
+        #expect(maxDrift <= 1.0 && controller.keyboardState.temporaryBottomReserveInset == 0)
+        #expect(listView.contentInset.bottom == 0 && abs(listView.contentOffset.y - draggedOffset) <= 1.0)
         #expect(controller.spacerAnchor?.sendGeneration != controller.scrollState.userInteractionGeneration)
     }
 
     @Test @MainActor func dynamicTypeRestingComposerAndUnknownKeyboardGateSpacerRetirement() async throws {
-        let state = ChatTranscriptUIState()
-        let host = makeKeyboardHost(state: state)
+        let host = TranscriptTestHost.make()
         defer { host.tearDown() }
-        let controller = host.controller
+        let (state, controller) = (host.state, host.controller)
 
-        var chat = makeTwoTurnBaseChat()
-        controller.apply(makeAnchorConfig(state: state, chat: chat, composerInset: 148, resting: 88))
-        try await awaitAnchorSettled(controller)
+        var chat = TranscriptTestHost.makeTwoTurnChat(lines: 6)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, composerInset: 148, resting: 88))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
 
         let turn2 = LocalUserTurn(draftID: "d2", text: "Dynamic type turn", imagePreviews: [])
         chat.upsertLocalTurn(turn2)
         controller.apply(
-            makeAnchorConfig(state: state, chat: chat, composerInset: 148, resting: 88, intent: makeSendIntent(turn2))
-        )
-        try await awaitAnchorSettled(controller)
+            TranscriptTestHost.makeConfig(
+                state: state, chat: chat, composerInset: 148, resting: 88,
+                intent: TranscriptTestHost.makeSendIntent(turn2)
+            ))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(controller.footerSpacerHeight > 0)
 
         // Settled long reply while composer > resting (148 > 88) holds; resting 88 (> 72 pt) retires cleanly.
@@ -274,12 +183,12 @@ extension TranscriptDeviceLayoutTests {
             ChatMessage(role: "assistant", id: "a2", content: [.text(longBody)], runId: "d2", stopReason: "stop")
         ]
         chat.localTurns = []
-        controller.apply(makeAnchorConfig(state: state, chat: chat, composerInset: 148, resting: 88))
-        try await awaitAnchorSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, composerInset: 148, resting: 88))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(controller.footerSpacerHeight > 0 && controller.spacerAnchor != nil)
 
-        controller.apply(makeAnchorConfig(state: state, chat: chat, composerInset: 88, resting: 88))
-        try await awaitAnchorSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, composerInset: 88, resting: 88))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(controller.footerSpacerHeight == 0 && controller.spacerAnchor == nil)
 
         // Unknown keyboard (window == nil) holds retirement until attached to a resting window.
@@ -289,11 +198,11 @@ extension TranscriptDeviceLayoutTests {
         detached.view.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
         detached.view.layoutIfNeeded()
         defer { detached.teardown() }
-        detached.apply(makeAnchorConfig(state: detachedState, chat: chat, composerInset: 88, resting: 88))
-        try await awaitAnchorSettled(detached)
+        detached.apply(TranscriptTestHost.makeConfig(state: detachedState, chat: chat, composerInset: 88, resting: 88))
+        try await TranscriptTestHost.awaitSettled(detached, includeSpacerReconcile: true)
         detached.spacerAnchor = .init(rowID: turn2.presentationID, sendGeneration: 0)
         detached.applySpacerSnapshot(height: 180)
-        try await awaitAnchorSettled(detached)
+        try await TranscriptTestHost.awaitSettled(detached, includeSpacerReconcile: true)
         detached.clearSettledSpacerIfSafe()
         #expect(detached.footerSpacerHeight == 180 && detached.spacerAnchor != nil)
 
@@ -301,22 +210,24 @@ extension TranscriptDeviceLayoutTests {
         detached.view.layoutIfNeeded()
         #expect(detached.view.window != nil)
         detached.clearSettledSpacerIfSafe()
-        try await awaitAnchorSettled(detached)
+        try await TranscriptTestHost.awaitSettled(detached, includeSpacerReconcile: true)
         #expect(detached.footerSpacerHeight == 0 && detached.spacerAnchor == nil)
     }
 
     @Test @MainActor func prependAsyncMeasurementAndDecelerationEndRetireSpacerSafely() async throws {
-        let state = ChatTranscriptUIState()
-        let host = makeKeyboardHost(state: state)
+        let host = TranscriptTestHost.make()
         defer { host.tearDown() }
-        let controller = host.controller
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
-        var chat = makeTwoTurnBaseChat()
+        var chat = TranscriptTestHost.makeTwoTurnChat(lines: 6)
         let turn2 = LocalUserTurn(draftID: "d2", text: "Turn two for prepend", imagePreviews: [])
         chat.upsertLocalTurn(turn2)
-        controller.apply(makeAnchorConfig(state: state, chat: chat, intent: makeSendIntent(turn2)))
-        try await awaitAnchorSettled(controller)
+        controller.apply(
+            TranscriptTestHost.makeConfig(
+                state: state, chat: chat, resting: 60, intent: TranscriptTestHost.makeSendIntent(turn2)
+            ))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         let spacerAtSend = controller.footerSpacerHeight
         #expect(spacerAtSend > 0)
 
@@ -324,8 +235,8 @@ extension TranscriptDeviceLayoutTests {
         for idx in 0..<4 {
             chat.messages.insert(ChatMessage(role: "user", id: "old-\(idx)", content: [.text("Older \(idx)")]), at: 0)
         }
-        controller.apply(makeAnchorConfig(state: state, chat: chat))
-        try await awaitAnchorSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, resting: 60))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(controller.footerSpacerHeight == spacerAtSend && controller.spacerAnchor != nil)
 
         // Async Markdown measurement while decelerating & viewing inside extra spacer holds retirement.
@@ -337,12 +248,12 @@ extension TranscriptDeviceLayoutTests {
             ChatMessage(role: "assistant", id: "a2", content: [.text(longBody)], runId: "d2", stopReason: "stop")
         ]
         chat.localTurns = []
-        controller.apply(makeAnchorConfig(state: state, chat: chat))
-        try await awaitAnchorSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, resting: 60))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         let assistantID = try #require(controller.lastItemIDs.last)
         let markdown = state.markdownPresentation(
             for: ChatTranscriptUIState.scopedKey(rowID: assistantID, child: "prose-0"))
-        try await waitForAnchor { markdown.displayedSource == ChatMarkdownSource(text: longBody) }
+        try await TranscriptTestHost.waitUntil { markdown.displayedSource == ChatMarkdownSource(text: longBody) }
         try await Task.sleep(for: .milliseconds(30))
         #expect(controller.footerSpacerHeight == spacerAtSend)
 
@@ -359,42 +270,50 @@ extension TranscriptDeviceLayoutTests {
         controller.scrollViewWillBeginDragging(listView)
         controller.scrollViewDidEndDragging(listView, willDecelerate: true)
         controller.scrollViewDidEndDecelerating(listView)
-        try await awaitAnchorSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(controller.footerSpacerHeight == 0 && controller.spacerAnchor == nil)
         #expect(abs(listView.contentOffset.y - safeOffset) <= 0.5)
     }
 
     @Test @MainActor func scopeSwitchAndRemovedAnchorSkipComposerShrinkPreflight() async throws {
-        let state = ChatTranscriptUIState()
-        let host = makeKeyboardHost(state: state)
+        let host = TranscriptTestHost.make()
         defer { host.tearDown() }
-        let controller = host.controller
+        let (state, controller) = (host.state, host.controller)
 
-        var chat = makeTwoTurnBaseChat()
+        var chat = TranscriptTestHost.makeTwoTurnChat(lines: 6)
         let turn2 = LocalUserTurn(draftID: "d2", text: "Turn two rollback", imagePreviews: [])
         chat.upsertLocalTurn(turn2)
-        controller.apply(makeAnchorConfig(state: state, chat: chat, composerInset: 148, intent: makeSendIntent(turn2)))
-        try await awaitAnchorSettled(controller)
+        controller.apply(
+            TranscriptTestHost.makeConfig(
+                state: state, chat: chat, composerInset: 148, resting: 60,
+                intent: TranscriptTestHost.makeSendIntent(turn2)
+            ))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(controller.spacerAnchor?.rowID == turn2.presentationID)
 
         // Removed anchor + composer shrink skips preflight and clears spacer cleanly.
         chat.removeLocalTurn(draftID: turn2.draftID)
-        controller.apply(makeAnchorConfig(state: state, chat: chat, composerInset: 60))
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, composerInset: 60, resting: 60))
         #expect(
             controller.scheduledConfig == nil && controller.spacerAnchor == nil && controller.footerSpacerHeight == 0)
-        try await awaitAnchorSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
 
         // Scope switch + composer shrink skips preflight and resets cleanly.
         let turn3 = LocalUserTurn(draftID: "d3", text: "Turn three before scope switch", imagePreviews: [])
         chat.upsertLocalTurn(turn3)
-        controller.apply(makeAnchorConfig(state: state, chat: chat, composerInset: 148, intent: makeSendIntent(turn3)))
-        try await awaitAnchorSettled(controller)
+        controller.apply(
+            TranscriptTestHost.makeConfig(
+                state: state, chat: chat, composerInset: 148, resting: 60,
+                intent: TranscriptTestHost.makeSendIntent(turn3)
+            ))
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(controller.spacerAnchor?.rowID == turn3.presentationID)
-        let other = makeTwoTurnBaseChat()
-        controller.apply(makeAnchorConfig(scope: "c1::s2", state: state, chat: other, composerInset: 60))
+        let other = TranscriptTestHost.makeTwoTurnChat(lines: 6)
+        controller.apply(
+            TranscriptTestHost.makeConfig(scope: "c1::s2", state: state, chat: other, composerInset: 60, resting: 60))
         #expect(
             controller.scheduledConfig == nil && controller.lastScopeKey == "c1::s2" && controller.spacerAnchor == nil)
-        try await awaitAnchorSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller, includeSpacerReconcile: true)
         #expect(controller.footerSpacerHeight == 0)
     }
 }
