@@ -38,6 +38,7 @@ struct LiveTurnState: Equatable, Sendable {
     let replaceRevision: Int
     let stepRevision: Int
     let clearedPreambles: [String]
+    let hasPendingClearedStep: Bool
 
     init(
         runId: String,
@@ -48,7 +49,8 @@ struct LiveTurnState: Equatable, Sendable {
         endState: ChatEvent.State?,
         replaceRevision: Int = 0,
         stepRevision: Int = 0,
-        clearedPreambles: [String] = []
+        clearedPreambles: [String] = [],
+        hasPendingClearedStep: Bool = false
     ) {
         self.runId = runId
         self.logicalID = logicalID ?? runId
@@ -59,6 +61,7 @@ struct LiveTurnState: Equatable, Sendable {
         self.replaceRevision = replaceRevision
         self.stepRevision = stepRevision
         self.clearedPreambles = clearedPreambles
+        self.hasPendingClearedStep = hasPendingClearedStep
     }
 
     var isActive: Bool { endState == nil }

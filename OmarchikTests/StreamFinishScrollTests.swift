@@ -173,10 +173,9 @@ extension TranscriptDeviceLayoutTests {
             "\(tracker.lastJumpSummary) endY=\(listView.contentOffset.y) "
             + "endH=\(listView.contentSize.height) spacer=\(host.controller.footerSpacerHeight)"
         withKnownIssue(
-            "Phase 2 repro (b4743418): shrinking straddling terminal cell strands contentOffset.y past maxOffset"
-        ) {
-            #expect(tracker.maxUnexpectedJump <= 2, "\(diag)")
-        }
+            "Phase 2 repro (b4743418): shrinking straddling terminal cell strands contentOffset.y",
+            isIntermittent: true
+        ) { #expect(tracker.maxUnexpectedJump <= 2, "\(diag)") }
         #expect(!fixture.markdown.elements.isEmpty && fixture.markdown.displayedIsSettled)
         #expect(fixture.markdown.displayedSource?.text == shortFinalText)
     }

@@ -6,11 +6,7 @@ import Observation
 final class ChatTranscriptRowBox {
     var item: ChatTimelineItem
     var isConnected: Bool
-
-    init(item: ChatTimelineItem, isConnected: Bool) {
-        self.item = item
-        self.isConnected = isConnected
-    }
+    init(item: ChatTimelineItem, isConnected: Bool) { (self.item, self.isConnected) = (item, isConnected) }
 }
 
 @MainActor
@@ -31,6 +27,64 @@ final class ChatTranscriptUIState {
         let hasHistoryError: Bool
     }
 
+    private struct EmptyClearHold {
+        let generation: Int
+        var pendingTurn: AssistantTurn
+        let task: Task<Void, Never>
+    }
+
+    private struct MountedCache<Value> {
+        var entries: [String: Value] = [:]
+        var order: [String] = []
+        var mounted: [String: Int] = [:]
+
+        mutating func touch(_ key: String) {
+            if let idx = order.firstIndex(of: key) { order.remove(at: idx) }
+            order.append(key)
+        }
+        mutating func remove(_ key: String) {
+            entries.removeValue(forKey: key)
+            order.removeAll { $0 == key }
+        }
+        mutating func retain(_ key: String) { mounted[key, default: 0] += 1 }
+        mutating func release(
+            _ key: String, limit: Int, onZero: (Value) -> Void = { _ in }, onEvict: (Value) -> Void = { _ in }
+        ) {
+            if let count = mounted[key], count > 1 {
+                mounted[key] = count - 1
+            } else if mounted.removeValue(forKey: key) != nil, let value = entries[key] {
+                onZero(value)
+            }
+            evictIdle(limit: limit, onEvict: onEvict)
+        }
+        mutating func evictIdle(limit: Int, onEvict: (Value) -> Void = { _ in }) {
+            var idle = order.count { (mounted[$0] ?? 0) == 0 }
+            var index = 0
+            while idle > limit, index < order.count {
+                let key = order[index]
+                if (mounted[key] ?? 0) == 0 {
+                    order.remove(at: index)
+                    if let removed = entries.removeValue(forKey: key) { onEvict(removed) }
+                    idle -= 1
+                } else {
+                    index += 1
+                }
+            }
+        }
+        mutating func prune(keeping keep: (String) -> Bool, onRemove: (Value) -> Void = { _ in }) {
+            for (key, value) in entries where !keep(key) {
+                onRemove(value)
+                entries.removeValue(forKey: key)
+            }
+            mounted = mounted.filter { keep($0.key) }
+            order.removeAll { entries[$0] == nil }
+        }
+        mutating func removeAll(onRemove: (Value) -> Void = { _ in }) {
+            entries.values.forEach(onRemove)
+            (entries, order, mounted) = ([:], [], [:])
+        }
+    }
+
     private(set) var scopeKey: String = ""
     private(set) var expandedLiveTurns: Set<String> = []
     private(set) var expandedCompletedTurns: Set<String> = []
@@ -44,20 +98,24 @@ final class ChatTranscriptUIState {
     @ObservationIgnored private var currentItemIDs: [String] = []
     @ObservationIgnored private var activeRunRowID: String?
     @ObservationIgnored private var rowBoxes: [String: ChatTranscriptRowBox] = [:]
-    @ObservationIgnored private var imagePreviewsByKey: [String: ChatImagePreviews] = [:]
-    @ObservationIgnored private var imagePreviewOrder: [String] = []
-    @ObservationIgnored private var mountedImagePreviewCounts: [String: Int] = [:]
-    @ObservationIgnored private var markdownByKey: [String: ChatMarkdownPresentation] = [:]
-    @ObservationIgnored private var markdownOrder: [String] = []
-    @ObservationIgnored private var mountedMarkdownCounts: [String: Int] = [:]
+    @ObservationIgnored private var imagePreviewCache = MountedCache<ChatImagePreviews>()
+    @ObservationIgnored private var markdownCache = MountedCache<ChatMarkdownPresentation>()
     @ObservationIgnored private var highlightCache: [ChatCodeHighlightRequest: AttributedString] = [:]
     @ObservationIgnored private var highlightOrder: [ChatCodeHighlightRequest] = []
+    @ObservationIgnored private var emptyClearHolds: [String: EmptyClearHold] = [:]
+    @ObservationIgnored private var emptyClearHoldGeneration = 0
+    @ObservationIgnored private let emptyClearHoldDuration: Duration
+    @ObservationIgnored private let holdSleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private let makeMarkdownPresentation: @MainActor () -> ChatMarkdownPresentation
 
     init(
-        makeMarkdownPresentation: @escaping @MainActor () -> ChatMarkdownPresentation = { ChatMarkdownPresentation() }
+        makeMarkdownPresentation: @escaping @MainActor () -> ChatMarkdownPresentation = { ChatMarkdownPresentation() },
+        emptyClearHoldDuration: Duration = .milliseconds(150),
+        holdSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.makeMarkdownPresentation = makeMarkdownPresentation
+        self.emptyClearHoldDuration = emptyClearHoldDuration
+        self.holdSleep = holdSleep
     }
 
     func syncScope(_ nextScope: String) {
@@ -70,27 +128,18 @@ final class ChatTranscriptUIState {
     func syncTimeline(scopeKey: String, chat: Chat, isConnected: Bool) -> [String] {
         syncScope(scopeKey)
         let structural = StructuralSnapshot(
-            scopeKey: scopeKey,
-            messages: chat.messages,
-            finishedReplies: chat.finishedReplies,
-            localTurns: chat.localTurns,
-            localTurnIdentities: chat.localTurnIdentities,
-            activeRunID: chat.run?.id,
-            activeRunLogicalID: chat.run?.logicalID,
+            scopeKey: scopeKey, messages: chat.messages, finishedReplies: chat.finishedReplies,
+            localTurns: chat.localTurns, localTurnIdentities: chat.localTurnIdentities,
+            activeRunID: chat.run?.id, activeRunLogicalID: chat.run?.logicalID,
             hasHistoryError: chat.historyError != nil
         )
-        if structural == lastStructural, let run = chat.run, let rowID = activeRunRowID, let box = rowBoxes[rowID] {
+        if structural == lastStructural {
             if lastIsConnected != isConnected {
                 updateConnectionFlag(isConnected)
                 lastIsConnected = isConnected
             }
-            patchLiveRow(box, run: run, isConnected: isConnected)
-            return currentItemIDs
-        }
-        if structural == lastStructural, chat.run == nil {
-            if lastIsConnected != isConnected {
-                updateConnectionFlag(isConnected)
-                lastIsConnected = isConnected
+            if let run = chat.run, let rowID = activeRunRowID, let box = rowBoxes[rowID] {
+                patchLiveRow(box, run: run, isConnected: isConnected)
             }
             return currentItemIDs
         }
@@ -98,18 +147,15 @@ final class ChatTranscriptUIState {
         lastIsConnected = isConnected
         structuralBuildCount += 1
         let items = ChatTimelineBuilder.build(
-            messages: chat.messages,
-            activeRun: chat.run,
-            finishedReplies: chat.finishedReplies,
-            localTurns: chat.localTurns,
-            localTurnIdentities: chat.localTurnIdentities,
+            messages: chat.messages, activeRun: chat.run, finishedReplies: chat.finishedReplies,
+            localTurns: chat.localTurns, localTurnIdentities: chat.localTurnIdentities,
             allowPendingProjection: chat.historyError == nil
         )
         updateRows(items, isConnected: isConnected)
         currentItemIDs = items.map(\.id)
         activeRunRowID =
-            items.last { item in
-                if case .assistantTurn(let turn) = item, turn.liveState?.isActive == true { return true }
+            items.last {
+                if case .assistantTurn(let turn) = $0 { return turn.liveState?.isActive == true }
                 return false
             }?.id
         return currentItemIDs
@@ -121,17 +167,19 @@ final class ChatTranscriptUIState {
         for item in items {
             let id = item.id
             activeIDs.insert(id)
-            if case .assistantTurn(let nextTurn) = item {
-                if nextTurn.liveState != nil, !liveTurnIDs.contains(nextTurn.id) { liveTurnIDs.insert(nextTurn.id) }
-                if let existingBox = rowBoxes[id], case .assistantTurn(let oldTurn) = existingBox.item {
-                    invalidatePrimaryProseIfCleared(previous: oldTurn.liveState, next: nextTurn.liveState, turnID: id)
-                }
+            if case .assistantTurn(let nextTurn) = item, nextTurn.liveState != nil, !liveTurnIDs.contains(id) {
+                liveTurnIDs.insert(id)
             }
-            if let box = rowBoxes[id] {
+            guard let box = rowBoxes[id] else {
+                rowBoxes[id] = ChatTranscriptRowBox(item: item, isConnected: isConnected)
+                continue
+            }
+            if case .assistantTurn(let nextTurn) = item {
+                applyAssistantTurn(nextTurn, to: box, isConnected: isConnected)
+            } else {
+                cancelEmptyClearHold(for: id)
                 if box.item != item { box.item = item }
                 if box.isConnected != isConnected { box.isConnected = isConnected }
-            } else {
-                rowBoxes[id] = ChatTranscriptRowBox(item: item, isConnected: isConnected)
             }
         }
         prune(keeping: activeIDs)
@@ -150,31 +198,25 @@ final class ChatTranscriptUIState {
     func toggleUserBubbleExpanded(rowID: String) { toggle(rowID, in: &expandedUserBubbles) }
 
     func imagePreviews(for key: String, images: [ChatImageAttachment]) -> ChatImagePreviews {
-        let hasRemote = images.contains {
-            if case .remote = $0.content { return true }
-            return false
-        }
+        let hasRemote = images.contains { if case .remote = $0.content { true } else { false } }
         guard hasRemote else {
-            imagePreviewsByKey.removeValue(forKey: key)
-            imagePreviewOrder.removeAll { $0 == key }
+            imagePreviewCache.remove(key)
             return ChatImagePreviews()
         }
-        if var existing = imagePreviewsByKey[key] {
+        if var existing = imagePreviewCache.entries[key] {
             existing.update(images)
-            imagePreviewsByKey[key] = existing
-            touch(key, in: &imagePreviewOrder)
+            imagePreviewCache.entries[key] = existing
+            imagePreviewCache.touch(key)
             return existing
         }
         let created = ChatImagePreviews(images)
-        imagePreviewsByKey[key] = created
-        touch(key, in: &imagePreviewOrder)
-        evictImagePreviewsIfNeeded()
+        imagePreviewCache.entries[key] = created
+        imagePreviewCache.touch(key)
+        imagePreviewCache.evictIdle(limit: Self.maxImageStripEntries)
         return created
     }
 
-    func hasImagePreviewEntry(for key: String) -> Bool {
-        imagePreviewsByKey[key] != nil
-    }
+    func hasImagePreviewEntry(for key: String) -> Bool { imagePreviewCache.entries[key] != nil }
 
     func storeImagePreview(
         _ data: Data, for attachment: ChatImageAttachment, key: String, images: [ChatImageAttachment]
@@ -182,199 +224,173 @@ final class ChatTranscriptUIState {
         if let prefix = Self.rowIDPrefix(of: key), rowBoxes[prefix] == nil { return }
         var current = imagePreviews(for: key, images: images)
         current.store(data, for: attachment)
-        imagePreviewsByKey[key] = current
+        imagePreviewCache.entries[key] = current
     }
 
-    func retainImagePreviews(for key: String) {
-        mountedImagePreviewCounts[key, default: 0] += 1
-    }
-
-    func releaseImagePreviews(for key: String) {
-        if let count = mountedImagePreviewCounts[key] {
-            if count <= 1 {
-                mountedImagePreviewCounts.removeValue(forKey: key)
-            } else {
-                mountedImagePreviewCounts[key] = count - 1
-            }
-        }
-        evictImagePreviewsIfNeeded()
-    }
+    func retainImagePreviews(for key: String) { imagePreviewCache.retain(key) }
+    func releaseImagePreviews(for key: String) { imagePreviewCache.release(key, limit: Self.maxImageStripEntries) }
 
     func markdownPresentation(for key: String) -> ChatMarkdownPresentation {
-        if let existing = markdownByKey[key] {
-            touch(key, in: &markdownOrder)
+        if let existing = markdownCache.entries[key] {
+            markdownCache.touch(key)
             return existing
         }
         let created = makeMarkdownPresentation()
-        markdownByKey[key] = created
-        touch(key, in: &markdownOrder)
-        evictIdleMarkdownIfNeeded()
+        markdownCache.entries[key] = created
+        markdownCache.touch(key)
+        markdownCache.evictIdle(limit: Self.maxMarkdownEntries) { $0.cancel() }
         return created
     }
-
     func retainMarkdownPresentation(for key: String) -> ChatMarkdownPresentation {
-        mountedMarkdownCounts[key, default: 0] += 1
+        markdownCache.retain(key)
         return markdownPresentation(for: key)
     }
-
     func releaseMarkdownPresentation(for key: String, matching expected: ChatMarkdownPresentation) {
-        guard let current = markdownByKey[key], current === expected else {
+        guard let current = markdownCache.entries[key], current === expected else {
             expected.cancelPendingWork()
             return
         }
-        if let count = mountedMarkdownCounts[key] {
-            if count <= 1 {
-                mountedMarkdownCounts.removeValue(forKey: key)
-                current.cancelPendingWork()
-            } else {
-                mountedMarkdownCounts[key] = count - 1
-            }
-        }
-        evictIdleMarkdownIfNeeded()
+        markdownCache.release(
+            key, limit: Self.maxMarkdownEntries, onZero: { $0.cancelPendingWork() }, onEvict: { $0.cancel() }
+        )
     }
-
-    func invalidateMarkdownPresentation(for key: String) {
-        markdownByKey[key]?.resetForEmptyClear()
-    }
+    func invalidateMarkdownPresentation(for key: String) { markdownCache.entries[key]?.resetForEmptyClear() }
 
     func cachedHighlight(for request: ChatCodeHighlightRequest) -> AttributedString? {
         guard let hit = highlightCache[request] else { return nil }
         touch(request, in: &highlightOrder)
         return hit
     }
-
     func storeHighlight(_ text: AttributedString, for request: ChatCodeHighlightRequest) {
         highlightCache[request] = text
         touch(request, in: &highlightOrder)
         while highlightOrder.count > Self.maxHighlightEntries {
-            let evicted = highlightOrder.removeFirst()
-            highlightCache.removeValue(forKey: evicted)
+            highlightCache.removeValue(forKey: highlightOrder.removeFirst())
         }
     }
 
     func reset() {
-        for presentation in markdownByKey.values { presentation.cancel() }
-        markdownByKey.removeAll()
-        markdownOrder.removeAll()
-        mountedMarkdownCounts.removeAll()
-        imagePreviewsByKey.removeAll()
-        imagePreviewOrder.removeAll()
-        mountedImagePreviewCounts.removeAll()
-        highlightCache.removeAll()
-        highlightOrder.removeAll()
-        rowBoxes.removeAll()
-        lastStructural = nil
-        lastIsConnected = nil
-        currentItemIDs = []
-        activeRunRowID = nil
-        expandedLiveTurns.removeAll()
-        expandedCompletedTurns.removeAll()
-        expandedTools.removeAll()
-        expandedUserBubbles.removeAll()
-        liveTurnIDs.removeAll()
+        for hold in emptyClearHolds.values { hold.task.cancel() }
+        emptyClearHolds.removeAll()
+        markdownCache.removeAll { $0.cancel() }
+        imagePreviewCache.removeAll()
+        (highlightCache, highlightOrder, rowBoxes) = ([:], [], [:])
+        (lastStructural, lastIsConnected, currentItemIDs, activeRunRowID) = (nil, nil, [], nil)
+        (expandedLiveTurns, expandedCompletedTurns, expandedTools, expandedUserBubbles, liveTurnIDs) =
+            ([], [], [], [], [])
     }
 
     private func patchLiveRow(_ box: ChatTranscriptRowBox, run: StreamingReply, isConnected: Bool) {
-        if box.isConnected != isConnected { box.isConnected = isConnected }
-        guard case .assistantTurn(let turn) = box.item else { return }
+        guard case .assistantTurn(let displayedTurn) = box.item else {
+            if box.isConnected != isConnected { box.isConnected = isConnected }
+            return
+        }
+        let base = emptyClearHolds[displayedTurn.id]?.pendingTurn ?? displayedTurn
         let updatedLive = run.liveTurnState(allowProjection: true, activeOnly: true)
-        invalidatePrimaryProseIfCleared(previous: turn.liveState, next: updatedLive, turnID: turn.id)
-        guard turn.liveState != updatedLive else { return }
         let patched = AssistantTurn(
-            id: turn.id, runId: turn.runId, workSteps: turn.workSteps,
-            finalMessage: turn.finalMessage, liveState: updatedLive,
-            summaryLabel: turn.summaryLabel, notices: turn.notices,
-            finalRemoteImageMessageIDs: turn.finalRemoteImageMessageIDs
+            id: base.id, runId: base.runId, workSteps: base.workSteps, finalMessage: base.finalMessage,
+            liveState: updatedLive, summaryLabel: base.summaryLabel, notices: base.notices,
+            finalRemoteImageMessageIDs: base.finalRemoteImageMessageIDs
         )
-        box.item = .assistantTurn(patched)
+        applyAssistantTurn(patched, to: box, isConnected: isConnected)
+    }
+
+    private func applyAssistantTurn(_ nextTurn: AssistantTurn, to box: ChatTranscriptRowBox, isConnected: Bool) {
+        if box.isConnected != isConnected { box.isConnected = isConnected }
+        let id = nextTurn.id
+        let prevTurn: AssistantTurn? = if case .assistantTurn(let existing) = box.item { existing } else { nil }
+        if shouldHoldEmptyClear(previous: prevTurn, next: nextTurn) {
+            stageEmptyClearHold(for: id, pendingTurn: nextTurn)
+            return
+        }
+        let wasHolding = cancelEmptyClearHold(for: id)
+        invalidatePrimaryProseIfCleared(
+            previous: prevTurn?.liveState, next: nextTurn.liveState, turnID: id, forceActiveInvalidation: wasHolding
+        )
+        let nextItem = ChatTimelineItem.assistantTurn(nextTurn)
+        if box.item != nextItem { box.item = nextItem }
+    }
+
+    private func shouldHoldEmptyClear(previous: AssistantTurn?, next: AssistantTurn) -> Bool {
+        guard let previous, previous.id == next.id,
+            let prev = previous.liveState, prev.isActive, !prev.text.isEmpty,
+            let incoming = next.liveState, incoming.isActive
+        else { return false }
+        return prev.stepRevision == incoming.stepRevision && incoming.text.isEmpty
+            && !incoming.activityBlocks.contains(where: \.isVisible)
+    }
+
+    private func stageEmptyClearHold(for id: String, pendingTurn: AssistantTurn) {
+        if var hold = emptyClearHolds[id] {
+            hold.pendingTurn = pendingTurn
+            emptyClearHolds[id] = hold
+            return
+        }
+        emptyClearHoldGeneration += 1
+        let (generation, delay, sleep) = (emptyClearHoldGeneration, emptyClearHoldDuration, holdSleep)
+        let task = Task { @MainActor [weak self] in
+            do { try await sleep(delay) } catch { return }
+            self?.completeEmptyClearHold(rowID: id, generation: generation)
+        }
+        emptyClearHolds[id] = EmptyClearHold(generation: generation, pendingTurn: pendingTurn, task: task)
+    }
+
+    @discardableResult
+    private func cancelEmptyClearHold(for rowID: String) -> Bool {
+        guard let hold = emptyClearHolds.removeValue(forKey: rowID) else { return false }
+        hold.task.cancel()
+        return true
+    }
+
+    private func completeEmptyClearHold(rowID: String, generation: Int) {
+        guard !Task.isCancelled,
+            let hold = emptyClearHolds[rowID], hold.generation == generation, let box = rowBoxes[rowID]
+        else { return }
+        emptyClearHolds.removeValue(forKey: rowID)
+        invalidateMarkdownPresentation(for: Self.scopedKey(rowID: rowID, child: "prose-0"))
+        let nextItem = ChatTimelineItem.assistantTurn(hold.pendingTurn)
+        if box.item != nextItem { box.item = nextItem }
     }
 
     private func invalidatePrimaryProseIfCleared(
-        previous: LiveTurnState?, next: LiveTurnState?, turnID: String
+        previous: LiveTurnState?, next: LiveTurnState?, turnID: String, forceActiveInvalidation: Bool = false
     ) {
         guard let next, next.isActive else { return }
         let clearedText = next.text.isEmpty && previous?.text.isEmpty == false
         let advancedStep = previous.map { $0.stepRevision != next.stepRevision } ?? false
-        guard clearedText || advancedStep else { return }
+        guard forceActiveInvalidation || clearedText || advancedStep else { return }
         invalidateMarkdownPresentation(for: Self.scopedKey(rowID: turnID, child: "prose-0"))
     }
 
     private func updateConnectionFlag(_ isConnected: Bool) {
-        for box in rowBoxes.values where box.isConnected != isConnected {
-            box.isConnected = isConnected
-        }
+        for box in rowBoxes.values where box.isConnected != isConnected { box.isConnected = isConnected }
     }
 
     private func prune(keeping activeRowIDs: Set<String>) {
-        if rowBoxes.count > activeRowIDs.count {
-            rowBoxes = rowBoxes.filter { activeRowIDs.contains($0.key) }
+        for (id, hold) in emptyClearHolds where !activeRowIDs.contains(id) {
+            hold.task.cancel()
+            emptyClearHolds.removeValue(forKey: id)
         }
-        expandedLiveTurns = expandedLiveTurns.filter { activeRowIDs.contains($0) }
-        expandedCompletedTurns = expandedCompletedTurns.filter { activeRowIDs.contains($0) }
-        expandedUserBubbles = expandedUserBubbles.filter { activeRowIDs.contains($0) }
-        let keptLive = liveTurnIDs.filter { activeRowIDs.contains($0) }
+        if rowBoxes.count > activeRowIDs.count { rowBoxes = rowBoxes.filter { activeRowIDs.contains($0.key) } }
+        expandedLiveTurns = expandedLiveTurns.filter(activeRowIDs.contains)
+        expandedCompletedTurns = expandedCompletedTurns.filter(activeRowIDs.contains)
+        expandedUserBubbles = expandedUserBubbles.filter(activeRowIDs.contains)
+        let keptLive = liveTurnIDs.filter(activeRowIDs.contains)
         if keptLive != liveTurnIDs { liveTurnIDs = keptLive }
-        expandedTools = expandedTools.filter { Self.rowIDPrefix(of: $0).map(activeRowIDs.contains) ?? false }
-        imagePreviewsByKey = imagePreviewsByKey.filter {
-            Self.rowIDPrefix(of: $0.key).map(activeRowIDs.contains) ?? false
-        }
-        mountedImagePreviewCounts = mountedImagePreviewCounts.filter {
-            Self.rowIDPrefix(of: $0.key).map(activeRowIDs.contains) ?? false
-        }
-        imagePreviewOrder.removeAll { imagePreviewsByKey[$0] == nil }
-        for (key, presentation) in markdownByKey where Self.rowIDPrefix(of: key).map(activeRowIDs.contains) == false {
-            presentation.cancel()
-            markdownByKey.removeValue(forKey: key)
-            mountedMarkdownCounts.removeValue(forKey: key)
-        }
-        markdownOrder.removeAll { markdownByKey[$0] == nil }
-    }
-
-    private func evictIdleMarkdownIfNeeded() {
-        var idleCount = markdownOrder.count { (mountedMarkdownCounts[$0] ?? 0) == 0 }
-        guard idleCount > Self.maxMarkdownEntries else { return }
-        var index = 0
-        while idleCount > Self.maxMarkdownEntries, index < markdownOrder.count {
-            let key = markdownOrder[index]
-            if (mountedMarkdownCounts[key] ?? 0) == 0 {
-                markdownOrder.remove(at: index)
-                markdownByKey.removeValue(forKey: key)?.cancel()
-                idleCount -= 1
-            } else {
-                index += 1
-            }
-        }
-    }
-
-    private func evictImagePreviewsIfNeeded() {
-        var idleCount = imagePreviewOrder.count { (mountedImagePreviewCounts[$0] ?? 0) == 0 }
-        guard idleCount > Self.maxImageStripEntries else { return }
-        var index = 0
-        while idleCount > Self.maxImageStripEntries, index < imagePreviewOrder.count {
-            let key = imagePreviewOrder[index]
-            if (mountedImagePreviewCounts[key] ?? 0) == 0 {
-                imagePreviewOrder.remove(at: index)
-                imagePreviewsByKey.removeValue(forKey: key)
-                idleCount -= 1
-            } else {
-                index += 1
-            }
-        }
+        let keepsKey: (String) -> Bool = { Self.rowIDPrefix(of: $0).map(activeRowIDs.contains) == true }
+        expandedTools = expandedTools.filter(keepsKey)
+        imagePreviewCache.prune(keeping: keepsKey)
+        markdownCache.prune(keeping: keepsKey) { $0.cancel() }
     }
 
     private func toggle(_ key: String, in set: inout Set<String>) {
-        if set.contains(key) { set.remove(key) } else { set.insert(key) }
+        if !set.insert(key).inserted { set.remove(key) }
     }
-
     private func touch<K: Equatable>(_ key: K, in order: inout [K]) {
         if let idx = order.firstIndex(of: key) { order.remove(at: idx) }
         order.append(key)
     }
-
-    nonisolated static func scopedKey(rowID: String, child: String) -> String {
-        "\(rowID)\u{1F}\(child)"
-    }
-
+    nonisolated static func scopedKey(rowID: String, child: String) -> String { "\(rowID)\u{1F}\(child)" }
     private static func rowIDPrefix(of key: String) -> String? {
         key.split(separator: "\u{1F}", maxSplits: 1).first.map(String.init)
     }

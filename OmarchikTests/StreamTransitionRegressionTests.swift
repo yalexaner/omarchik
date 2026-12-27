@@ -96,13 +96,13 @@ struct StreamTransitionRegressionTests {
 
     @MainActor
     @Test(.timeLimit(.minutes(1)))
-    func genuineEmptyClearInvalidatesPrimaryProseImmediatelyAndNeverResurrects() async throws {
-        let uiState = ChatTranscriptUIState()
-        var chat = Chat()
-        chat.messages = [ChatMessage(role: "user", id: "u1", content: [.text("Prompt")])]
+    func genuineEmptyClearInvalidatesPrimaryProseAfterHoldAndNeverResurrects() async throws {
+        let clock = ControlledFlushClock()
+        let uiState = ChatTranscriptUIState(holdSleep: clock.sleep)
+        defer { clock.cancelAll() }
         var run = StreamingReply(id: "r1")
         run.apply(deltaEvent("r1", seq: 1, text: "Checking **files**"))
-        chat.run = run
+        var chat = Chat(messages: [ChatMessage(role: "user", id: "u1", content: [.text("Prompt")])], run: run)
         let turnID = try #require(uiState.syncTimeline(scopeKey: "s1", chat: chat, isConnected: true).last)
         let proseKey = ChatTranscriptUIState.scopedKey(rowID: turnID, child: "prose-0")
         let presentation = uiState.retainMarkdownPresentation(for: proseKey)
@@ -115,7 +115,10 @@ struct StreamTransitionRegressionTests {
         run.apply(deltaEvent("r1", seq: 2, text: "", replace: true))
         chat.run = run
         _ = uiState.syncTimeline(scopeKey: "s1", chat: chat, isConnected: true)
-        #expect(presentation.elements.isEmpty && presentation.displayedSource == nil)
+        try await waitForCondition { clock.activeCount == 1 }
+        #expect(!presentation.elements.isEmpty)
+        clock.fireLatest()
+        try await waitForCondition { presentation.elements.isEmpty && presentation.displayedSource == nil }
         let step1Ctx = ChatMarkdownStreamContext(turnID: turnID, replaceRevision: 1, stepRevision: 1, isLive: true)
         #expect(presentation.elements(for: .init(text: "Checking **files** again"), context: step1Ctx) == nil)
     }

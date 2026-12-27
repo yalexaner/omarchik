@@ -332,7 +332,9 @@ struct ChatTimelineBuildState {
         let resolved = ChatTimelineBuilder.resolveFinal(
             rows: draft.rows, historyFinal: findFinalMessage(in: draft.rows), overlayFinal: draft.overlayFinal
         )
-        let steps = collectSteps(id: id, from: draft, finalIndex: resolved.finalIndex)
+        let steps = collectSteps(
+            id: id, from: draft, finalIndex: resolved.finalIndex, terminalFinal: resolved.rawFinal
+        )
         let notices = collectNotices(from: draft)
         let cleanedFinal = resolved.rawFinal.map(stripWorkBlocks(from:))
         let isLive = draft.liveState?.isActive == true
