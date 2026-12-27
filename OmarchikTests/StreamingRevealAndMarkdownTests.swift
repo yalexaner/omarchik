@@ -329,31 +329,49 @@ struct StreamingRevealAndMarkdownTests {
     @MainActor
     @Test(.timeLimit(.minutes(1))) func presentationHoldsLinkURLAndDowngradesToFlushDelay() async throws {
         let live = ChatMarkdownStreamContext(turnID: "t-link", replaceRevision: 0, isLive: true)
-        let presentation = ChatMarkdownPresentation(flushDelay: .milliseconds(45), linkFlushDelay: .milliseconds(180))
-        defer { presentation.cancel() }
+        let linkClock = ControlledFlushClock()
+        let presentation = ChatMarkdownPresentation(
+            flushDelay: .milliseconds(45), linkFlushDelay: .milliseconds(180), flushSleep: linkClock.sleep
+        )
+        defer {
+            presentation.cancel()
+            linkClock.cancelAll()
+        }
 
-        // Active URL deltas reset the idle-only linkFlushDelay timer past its initial window, then flush when idle.
+        // Active URL deltas cancel and reschedule the idle-only linkFlushDelay timer, then flush once idle fires.
         let prefix = ChatMarkdownSource(text: "See ")
         presentation.submit(.init(text: "See [doc](https://a"), context: live)
-        try await waitUntil { presentation.displayedSource == prefix }
-        for suffix in ["ab", "abc", "abcd"] {
-            try await Task.sleep(for: .milliseconds(80))
+        try await waitUntil { presentation.displayedSource == prefix && linkClock.scheduledDelays.count == 1 }
+        #expect(linkClock.scheduledDelays == [.milliseconds(180)])
+        for (idx, suffix) in ["ab", "abc", "abcd"].enumerated() {
             presentation.submit(.init(text: "See [doc](https://\(suffix)"), context: live)
-            #expect(presentation.displayedSource == prefix)
+            try await waitUntil { linkClock.scheduledDelays.count == idx + 2 && linkClock.activeCount == 1 }
+            #expect(presentation.displayedSource == prefix && linkClock.cancelledCount == idx + 1)
         }
+        #expect(linkClock.scheduledDelays == Array(repeating: .milliseconds(180), count: 4))
+        linkClock.fireLatest()
         let stalled = ChatMarkdownSource(text: "See [doc](https://abcd")
         try await waitUntil { presentation.displayedSource == stalled }
 
-        // Dropping link-destination hold while an earlier `**` stays open downgrades from 5 s back to 45 ms.
-        let downgrade = ChatMarkdownPresentation(flushDelay: .milliseconds(45), linkFlushDelay: .seconds(5))
-        defer { downgrade.cancel() }
+        // Dropping link-destination hold while an earlier `**` stays open cancels 5 s and schedules 45 ms.
+        let downgradeClock = ControlledFlushClock()
+        let downgrade = ChatMarkdownPresentation(
+            flushDelay: .milliseconds(45), linkFlushDelay: .seconds(5), flushSleep: downgradeClock.sleep
+        )
+        defer {
+            downgrade.cancel()
+            downgradeClock.cancelAll()
+        }
         downgrade.submit(.init(text: "See **bold [doc](https://a"), context: live)
-        try await waitUntil { downgrade.displayedSource == prefix }
+        try await waitUntil { downgrade.displayedSource == prefix && downgradeClock.scheduledDelays == [.seconds(5)] }
         let stillBold = ChatMarkdownSource(text: "See **bold [doc](https://a) still")
-        let started = ContinuousClock.now
         downgrade.submit(stillBold, context: live)
+        try await waitUntil {
+            downgradeClock.scheduledDelays == [.seconds(5), .milliseconds(45)]
+                && downgradeClock.cancelledCount == 1 && downgradeClock.activeCount == 1
+        }
+        downgradeClock.fireLatest()
         try await waitUntil { downgrade.displayedSource == stillBold }
-        #expect(ContinuousClock.now - started < .seconds(2))
     }
 
     @MainActor

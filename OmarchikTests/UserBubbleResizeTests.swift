@@ -7,42 +7,6 @@ import UIKit
 
 extension TranscriptDeviceLayoutTests {
     @MainActor
-    private func makeConfig(
-        scope: String = "c1::s1", state: ChatTranscriptUIState, chat: Chat, reduceMotion: Bool = false
-    ) -> ChatTranscriptCollectionView {
-        ChatTranscriptCollectionView(
-            scopeKey: scope, chat: chat, isConnected: true, hasMeasuredComposerInset: true, composerInset: 60,
-            pendingLocalSendIntent: nil, reduceMotion: reduceMotion, uiState: state,
-            loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {}, onRefresh: {},
-            onConsumeLocalSendIntent: { _ in }
-        )
-    }
-
-    @MainActor
-    private func makeController(state: ChatTranscriptUIState) -> (ChatTranscriptViewController, UIWindow?) {
-        let controller = ChatTranscriptViewController(uiState: state)
-        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
-            let window = UIWindow(windowScene: scene)
-            window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-            window.rootViewController = controller
-            window.makeKeyAndVisible()
-            controller.view.layoutIfNeeded()
-            return (controller, window)
-        }
-        controller.loadViewIfNeeded()
-        controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-        controller.view.layoutIfNeeded()
-        return (controller, nil)
-    }
-
-    @MainActor
-    private func tearDown(_ controller: ChatTranscriptViewController, window: UIWindow?) {
-        controller.teardown()
-        window?.isHidden = true
-        window?.rootViewController = nil
-    }
-
-    @MainActor
     private func mount(
         _ messages: [ChatMessage], state: ChatTranscriptUIState,
         controller: ChatTranscriptViewController, reduceMotion: Bool = true
@@ -50,27 +14,15 @@ extension TranscriptDeviceLayoutTests {
         var chat = Chat()
         chat.hasCompletedInitialLoad = true
         chat.messages = messages
-        controller.apply(makeConfig(state: state, chat: chat, reduceMotion: reduceMotion))
-        try await waitUntil {
-            !controller.isApplyingSnapshot && controller.scrollState.operation == .idle
-                && controller.pendingConfig == nil && controller.sendDispatchTask == nil
-        }
-    }
-
-    @MainActor
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(4)
-        while !condition() {
-            if ContinuousClock.now >= deadline { throw GatewayError.timedOut }
-            try await Task.sleep(for: .milliseconds(10))
-        }
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, reduceMotion: reduceMotion))
+        try await TranscriptTestHost.awaitSettled(controller)
     }
 
     @MainActor
     private func waitForRowHeight(
         _ listView: UICollectionView, at path: IndexPath, above threshold: CGFloat
     ) async throws -> CGFloat {
-        try await waitUntil {
+        try await TranscriptTestHost.waitUntil {
             listView.layoutIfNeeded()
             return (listView.layoutAttributesForItem(at: path)?.frame.height ?? 0) > threshold
         }
@@ -113,9 +65,9 @@ extension TranscriptDeviceLayoutTests {
     }
 
     @Test @MainActor func shortUnprobedMessageKeepsNaturalVisibleHeight() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         try await mount(
@@ -130,9 +82,9 @@ extension TranscriptDeviceLayoutTests {
     }
 
     @Test @MainActor func twentyTwoLineBubbleResizesOnFrameOneAndCompletesCleanly() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         try await mount(
@@ -163,7 +115,9 @@ extension TranscriptDeviceLayoutTests {
         }
         runToggle(true)
         #expect((listView.layoutAttributesForItem(at: path)?.frame.height ?? 0) > collapsedHeight + 200)
-        try await waitUntil { doneCount == 1 && !controller.isAnimatingExplicitResize(rowID: cellID) }
+        try await TranscriptTestHost.waitUntil {
+            doneCount == 1 && !controller.isAnimatingExplicitResize(rowID: cellID)
+        }
         let cell = try #require(listView.cellForItem(at: path))
         let minSubY = cell.contentView.subviews.map { $0.convert($0.bounds, to: cell.contentView).minY }.min() ?? 0
         #expect(cell.clipsToBounds && cell.contentView.clipsToBounds && minSubY >= -0.5)
@@ -171,7 +125,9 @@ extension TranscriptDeviceLayoutTests {
         runToggle(false)
         let collapsedFrame1 = try #require(listView.layoutAttributesForItem(at: path)?.frame.height)
         #expect(toggle.isCollapsing && abs(collapsedFrame1 - collapsedHeight) <= 2.0)
-        try await waitUntil { doneCount == 2 && !controller.isAnimatingExplicitResize(rowID: cellID) }
+        try await TranscriptTestHost.waitUntil {
+            doneCount == 2 && !controller.isAnimatingExplicitResize(rowID: cellID)
+        }
         let settledHeight = try #require(listView.layoutAttributesForItem(at: path)?.frame.height)
         #expect(!toggle.isCollapsing && abs(settledHeight - collapsedHeight) <= 2.0)
     }
@@ -202,9 +158,9 @@ extension TranscriptDeviceLayoutTests {
     }
 
     @Test @MainActor func rapidReversalCancelsStaleTokensAndBalancesResizeCounts() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         try await mount(
@@ -232,16 +188,16 @@ extension TranscriptDeviceLayoutTests {
                 )
             )
         }
-        try await waitUntil { !controller.isAnimatingExplicitResize(rowID: cellID) }
+        try await TranscriptTestHost.waitUntil { !controller.isAnimatingExplicitResize(rowID: cellID) }
         let finalHeight = try #require(listView.layoutAttributesForItem(at: path)?.frame.height)
         #expect(state.isUserBubbleExpanded(rowID: rowID) && !toggle.isCollapsing)
         #expect(completedTokens == [toggle.toggleToken] && finalHeight > collapsedHeight + 200)
     }
 
     @Test @MainActor func pillClearanceRevealOffTopRevealAndNoCollapseScroll() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         try await mount(
@@ -295,9 +251,9 @@ extension TranscriptDeviceLayoutTests {
     }
 
     @Test @MainActor func tallImageStripAndOverOneScreenTopCapReveal() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
         let png = tinyPNGData()
 
@@ -346,6 +302,7 @@ extension TranscriptDeviceLayoutTests {
         let state = ChatTranscriptUIState()
         let detached = ChatTranscriptViewController(uiState: state)
         detached.loadViewIfNeeded()
+        defer { detached.teardown() }
         let messages = [
             ChatMessage(role: "user", id: "u1", content: [.text(longUserText(lines: 10))]),
             ChatMessage(
@@ -371,8 +328,9 @@ extension TranscriptDeviceLayoutTests {
         )
         #expect(!sawAnimated && completed && state.isUserBubbleExpanded(rowID: userID))
 
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(state: state, makeKey: true)
+        defer { host.tearDown() }
+        let controller = host.controller
         let listView = try #require(controller.collectionView)
         try await mount(messages, state: state, controller: controller, reduceMotion: true)
         let turnID = try #require(controller.lastItemIDs.last)

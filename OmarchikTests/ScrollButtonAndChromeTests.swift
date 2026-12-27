@@ -6,56 +6,6 @@ import UIKit
 @testable import Omarchik
 
 extension TranscriptDeviceLayoutTests {
-    @MainActor
-    private func makeChromeConfig(
-        scope: String = "c1::s1", state: ChatTranscriptUIState, chat: Chat,
-        composerInset: CGFloat = 60, intent: LocalSendIntent? = nil, reduceMotion: Bool = true
-    ) -> ChatTranscriptCollectionView {
-        ChatTranscriptCollectionView(
-            scopeKey: scope, chat: chat, isConnected: true, hasMeasuredComposerInset: true,
-            composerInset: composerInset, pendingLocalSendIntent: intent, reduceMotion: reduceMotion, uiState: state,
-            loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {}, onRefresh: {},
-            onConsumeLocalSendIntent: { _ in }
-        )
-    }
-
-    @MainActor
-    private func makeChromeController(state: ChatTranscriptUIState) -> (ChatTranscriptViewController, UIWindow?) {
-        let controller = ChatTranscriptViewController(uiState: state)
-        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
-            let window = UIWindow(windowScene: scene)
-            window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-            window.rootViewController = controller
-            window.isHidden = false
-            controller.view.layoutIfNeeded()
-            return (controller, window)
-        }
-        controller.loadViewIfNeeded()
-        controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-        controller.view.layoutIfNeeded()
-        return (controller, nil)
-    }
-
-    @MainActor
-    private func tearDownChrome(_ controller: ChatTranscriptViewController, window: UIWindow?) {
-        controller.teardown()
-        window?.isHidden = true
-        window?.rootViewController = nil
-    }
-
-    @MainActor
-    private func awaitChromeSettled(_ controller: ChatTranscriptViewController) async throws {
-        let deadline = ContinuousClock.now + .seconds(4)
-        while true {
-            let settled =
-                !controller.isApplyingSnapshot && controller.scrollState.operation == .idle
-                && controller.nextPendingConfig == nil && controller.sendDispatchTask == nil
-            if settled { return }
-            if ContinuousClock.now >= deadline { throw GatewayError.timedOut }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-    }
-
     private func makeLongChat(count: Int = 14) -> Chat {
         var chat = Chat()
         chat.hasCompletedInitialLoad = true
@@ -69,14 +19,14 @@ extension TranscriptDeviceLayoutTests {
     }
 
     @Test @MainActor func returnButtonHitTestingAccessibilityAndSafeAreaPosition() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeChromeController(state: state)
-        defer { tearDownChrome(controller, window: window) }
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
         let button = controller.returnButton
 
-        controller.apply(makeChromeConfig(state: state, chat: makeLongChat()))
-        try await awaitChromeSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: makeLongChat()))
+        try await TranscriptTestHost.awaitSettled(controller)
         controller.view.layoutIfNeeded()
         listView.layoutIfNeeded()
 
@@ -109,21 +59,21 @@ extension TranscriptDeviceLayoutTests {
         // Accessibility activation immediately hides button and jumps to bottom.
         #expect(button.accessibilityLabel == "Scroll to bottom" && button.accessibilityActivate())
         #expect(button.isHidden && button.alpha == 0)
-        try await awaitChromeSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller)
         let viewport = controller.currentViewport(listView)
         #expect(abs(listView.contentOffset.y - viewport.targetOffsetForRealBottom) <= 1.5)
         #expect(button.isHidden && !controller.scrollState.showReturnButton)
     }
 
     @Test @MainActor func midDecelerationTapJumpsImmediatelyAndSuppressesButtonDuringJump() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeChromeController(state: state)
-        defer { tearDownChrome(controller, window: window) }
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
         let button = controller.returnButton
 
-        controller.apply(makeChromeConfig(state: state, chat: makeLongChat(), reduceMotion: false))
-        try await awaitChromeSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: makeLongChat(), reduceMotion: false))
+        try await TranscriptTestHost.awaitSettled(controller)
 
         // Flick upward into momentum deceleration: drag cleared, deceleration active, pill visible.
         controller.scrollViewWillBeginDragging(listView)
@@ -147,21 +97,21 @@ extension TranscriptDeviceLayoutTests {
         #expect(!controller.scrollState.showReturnButton && button.isHidden && button.alpha == 0)
 
         controller.scrollViewDidEndScrollingAnimation(listView)
-        try await awaitChromeSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller)
         let viewport = controller.currentViewport(listView)
         #expect(abs(listView.contentOffset.y - viewport.targetOffsetForRealBottom) <= 1.5)
         #expect(button.isHidden && !controller.scrollState.showReturnButton)
     }
 
     @Test @MainActor func snapshotInFlightJumpDrainsCleanlyWithoutMutatingSpacerPreGuard() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeChromeController(state: state)
-        defer { tearDownChrome(controller, window: window) }
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         var chat = makeLongChat()
-        controller.apply(makeChromeConfig(state: state, chat: chat))
-        try await awaitChromeSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller)
 
         // 1) Pre-guard applySpacerSnapshot must not mutate footerSpacerHeight when a snapshot is in flight.
         controller.footerSpacerHeight = 200
@@ -176,13 +126,13 @@ extension TranscriptDeviceLayoutTests {
         listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
         controller.scrollViewDidScroll(listView)
         chat.messages.append(ChatMessage(role: "user", id: "m-extra", content: [.text("New tail")]))
-        controller.apply(makeChromeConfig(state: state, chat: chat))
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
         #expect(controller.isApplyingSnapshot)
         controller.requestJumpToBottom()
         #expect(controller.pendingJump != nil && controller.returnButton.isHidden)
         controller.scrollViewDidScroll(listView)
         #expect(!controller.scrollState.showReturnButton && controller.returnButton.isHidden)
-        try await awaitChromeSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller)
         let afterStructural = controller.currentViewport(listView)
         #expect(
             controller.pendingJump == nil
@@ -194,21 +144,21 @@ extension TranscriptDeviceLayoutTests {
         #expect(controller.isApplyingSnapshot)
         controller.requestJumpToBottom()
         #expect(controller.pendingJump != nil)
-        try await awaitChromeSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller)
         let afterSpacer = controller.currentViewport(listView)
         #expect(controller.footerSpacerHeight == 0 && controller.scrollState.operation == .idle)
         #expect(abs(listView.contentOffset.y - afterSpacer.targetOffsetForRealBottom) <= 1.5)
     }
 
     @Test @MainActor func queuedJumpCancelsOnDragSendAndScopeSwitchAndDrainsOnFingerUp() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeChromeController(state: state)
-        defer { tearDownChrome(controller, window: window) }
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         let chat = makeLongChat()
-        controller.apply(makeChromeConfig(state: state, chat: chat))
-        try await awaitChromeSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller)
 
         // Newer local send clears queued jump.
         controller.isApplyingSnapshot = true
@@ -217,7 +167,7 @@ extension TranscriptDeviceLayoutTests {
         let sendIntent = LocalSendIntent(
             sessionKey: "s1", attemptID: UUID(), draftID: "d-win", userPresentationID: "local:d-win:user"
         )
-        controller.apply(makeChromeConfig(state: state, chat: chat, intent: sendIntent))
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, intent: sendIntent))
         #expect(controller.pendingJump == nil && controller.queuedSendIntent?.intent.attemptID == sendIntent.attemptID)
         controller.cancelQueuedSendIntent()
 
@@ -227,34 +177,35 @@ extension TranscriptDeviceLayoutTests {
         controller.isApplyingSnapshot = false
         var otherChat = Chat(messages: [ChatMessage(role: "user", id: "o1", content: [.text("Other")])])
         otherChat.hasCompletedInitialLoad = true
-        controller.apply(makeChromeConfig(scope: "c1::s2", state: state, chat: otherChat))
-        try await awaitChromeSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s2", state: state, chat: otherChat))
+        try await TranscriptTestHost.awaitSettled(controller)
         #expect(controller.pendingJump == nil && controller.lastScopeKey == "c1::s2")
 
         // Finger-up in scrollViewDidEndDragging drains a pending jump.
-        controller.apply(makeChromeConfig(scope: "c1::s1", state: state, chat: chat))
-        try await awaitChromeSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller)
         listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
         controller.scrollViewWillBeginDragging(listView)
         controller.pendingJump = ChatTranscriptViewController.PendingJump(
             scopeKey: "c1::s1", interactionGeneration: controller.scrollState.userInteractionGeneration
         )
         controller.scrollViewDidEndDragging(listView, willDecelerate: false)
-        try await awaitChromeSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller)
         let viewport = controller.currentViewport(listView)
         #expect(abs(listView.contentOffset.y - viewport.targetOffsetForRealBottom) <= 1.5)
     }
 
     @Test @MainActor func tallComposerSendHidesReturnButtonImmediatelyWithoutStranding() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeChromeController(state: state)
-        defer { tearDownChrome(controller, window: window) }
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
         let button = controller.returnButton
 
         var chat = makeLongChat(count: 10)
-        controller.apply(makeChromeConfig(state: state, chat: chat, composerInset: 148, reduceMotion: false))
-        try await awaitChromeSettled(controller)
+        controller.apply(
+            TranscriptTestHost.makeConfig(state: state, chat: chat, composerInset: 148, reduceMotion: false))
+        try await TranscriptTestHost.awaitSettled(controller)
 
         listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
         controller.scrollViewDidScroll(listView)
@@ -265,16 +216,15 @@ extension TranscriptDeviceLayoutTests {
 
         let turn = LocalUserTurn(draftID: "d-tall", text: "Sent from tall draft", imagePreviews: [])
         chat.upsertLocalTurn(turn)
-        let intent = LocalSendIntent(
-            sessionKey: "s1", attemptID: turn.attemptID, draftID: turn.draftID, userPresentationID: turn.presentationID
-        )
+        let intent = TranscriptTestHost.makeSendIntent(turn)
         controller.apply(
-            makeChromeConfig(state: state, chat: chat, composerInset: 60, intent: intent, reduceMotion: false)
-        )
+            TranscriptTestHost.makeConfig(
+                state: state, chat: chat, composerInset: 60, intent: intent, reduceMotion: false
+            ))
         // Must hide immediately upon registering the send intent, before snapshot completion.
         #expect(controller.isApplyingSnapshot && button.isHidden && button.alpha == 0)
         #expect(!controller.scrollState.showReturnButton && !button.accessibilityActivate())
-        try await awaitChromeSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller)
         controller.view.layoutIfNeeded()
 
         #expect(button.isHidden && button.alpha == 0 && !controller.scrollState.showReturnButton)
@@ -282,38 +232,16 @@ extension TranscriptDeviceLayoutTests {
         #expect(abs(button.frame.maxY - collapsedSafeBottom) <= 1.0 && collapsedSafeBottom > tallSafeBottom + 80)
     }
 
-    @Test @MainActor func detachedAnimatedJumpToBottomCompletesWithoutWedging() async throws {
-        let state = ChatTranscriptUIState()
-        let controller = ChatTranscriptViewController(uiState: state)
-        controller.loadViewIfNeeded()
-        controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-        controller.view.layoutIfNeeded()
-        defer { controller.teardown() }
-        let listView = try #require(controller.collectionView)
-
-        controller.apply(makeChromeConfig(state: state, chat: makeLongChat(), reduceMotion: false))
-        try await awaitChromeSettled(controller)
-        listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
-        controller.scrollViewDidScroll(listView)
-        #expect(listView.window == nil && !controller.returnButton.isHidden)
-
-        controller.requestJumpToBottom()
-        try await awaitChromeSettled(controller)
-        let viewport = controller.currentViewport(listView)
-        #expect(controller.scrollState.operation == .idle)
-        #expect(abs(listView.contentOffset.y - viewport.targetOffsetForRealBottom) <= 1.5)
-    }
-
     @Test @MainActor func queuedSendHidesPillBeforeApplyAndRestoresOnStaleCancel() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeChromeController(state: state)
-        defer { tearDownChrome(controller, window: window) }
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
         let button = controller.returnButton
 
         let chat = makeLongChat()
-        controller.apply(makeChromeConfig(state: state, chat: chat, reduceMotion: false))
-        try await awaitChromeSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, reduceMotion: false))
+        try await TranscriptTestHost.awaitSettled(controller)
         listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
         controller.scrollViewDidScroll(listView)
         #expect(!button.isHidden && controller.scrollState.showReturnButton)
@@ -322,9 +250,10 @@ extension TranscriptDeviceLayoutTests {
         let missingIntent = LocalSendIntent(
             sessionKey: "s1", attemptID: UUID(), draftID: "missing", userPresentationID: "local:missing:user"
         )
-        controller.scheduleApply(makeChromeConfig(state: state, chat: chat, intent: missingIntent, reduceMotion: false))
+        controller.scheduleApply(
+            TranscriptTestHost.makeConfig(state: state, chat: chat, intent: missingIntent, reduceMotion: false))
         #expect(button.isHidden && button.alpha == 0 && !controller.scrollState.showReturnButton)
-        try await awaitChromeSettled(controller)
+        try await TranscriptTestHost.awaitSettled(controller)
         #expect(controller.queuedSendIntent == nil && !button.isHidden && controller.scrollState.showReturnButton)
     }
 

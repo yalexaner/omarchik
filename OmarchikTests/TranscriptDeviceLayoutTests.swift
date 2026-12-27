@@ -16,60 +16,6 @@ struct TranscriptDeviceLayoutTests {
     }
 
     @MainActor
-    private func makeConfig(
-        scope: String = "c1::s1", state: ChatTranscriptUIState, chat: Chat, reduceMotion: Bool = true
-    ) -> ChatTranscriptCollectionView {
-        ChatTranscriptCollectionView(
-            scopeKey: scope, chat: chat, isConnected: true, hasMeasuredComposerInset: true, composerInset: 60,
-            pendingLocalSendIntent: nil, reduceMotion: reduceMotion, uiState: state,
-            loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onLoadEarlier: {}, onRefresh: {},
-            onConsumeLocalSendIntent: { _ in }
-        )
-    }
-
-    @MainActor
-    private func makeController(state: ChatTranscriptUIState) -> (ChatTranscriptViewController, UIWindow?) {
-        let controller = ChatTranscriptViewController(uiState: state)
-        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
-            let window = UIWindow(windowScene: scene)
-            window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-            window.rootViewController = controller
-            window.makeKeyAndVisible()
-            controller.view.layoutIfNeeded()
-            return (controller, window)
-        }
-        controller.loadViewIfNeeded()
-        controller.view.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-        controller.view.layoutIfNeeded()
-        return (controller, nil)
-    }
-
-    @MainActor
-    private func tearDown(_ controller: ChatTranscriptViewController, window: UIWindow?) {
-        controller.teardown()
-        window?.isHidden = true
-        window?.rootViewController = nil
-    }
-
-    @MainActor
-    private func awaitSettled(_ controller: ChatTranscriptViewController) async throws {
-        try await waitUntil {
-            !controller.isApplyingSnapshot && controller.scrollState.operation == .idle
-                && controller.pendingConfig == nil && controller.sendDispatchTask == nil
-        }
-    }
-
-    @MainActor
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(4)
-        while !condition() {
-            if ContinuousClock.now >= deadline { throw GatewayError.timedOut }
-            CATransaction.flush()
-            try await Task.sleep(for: .milliseconds(10))
-        }
-    }
-
-    @MainActor
     private func minHostedSubviewY(in contentView: UIView) -> CGFloat {
         contentView.subviews.map { $0.convert($0.bounds, to: contentView).minY }.min() ?? 0
     }
@@ -91,8 +37,8 @@ struct TranscriptDeviceLayoutTests {
         liveRun.text = (0..<24).map { "Turn 2 streaming paragraph \($0) with extra detail." }.joined(separator: "\n\n")
         chat.run = liveRun
 
-        controller.apply(makeConfig(state: state, chat: chat))
-        try await awaitSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller)
         let turn1RowID = try #require(controller.lastItemIDs.dropFirst().first)
         let turn1Markdown = state.markdownPresentation(
             for: ChatTranscriptUIState.scopedKey(rowID: turn1RowID, child: "prose-0")
@@ -100,11 +46,11 @@ struct TranscriptDeviceLayoutTests {
         let rowID = try #require(controller.lastItemIDs.last)
         let path = try #require(controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: rowID)))
         let markdown = state.markdownPresentation(for: ChatTranscriptUIState.scopedKey(rowID: rowID, child: "prose-0"))
-        try await waitUntil {
+        try await TranscriptTestHost.waitUntil {
             turn1Markdown.displayedSource == ChatMarkdownSource(text: turn1Text) && turn1Markdown.displayedIsSettled
                 && markdown.displayedSource == ChatMarkdownSource(text: liveRun.text)
         }
-        try await waitUntil {
+        try await TranscriptTestHost.waitUntil {
             listView.layoutIfNeeded()
             return (listView.layoutAttributesForItem(at: path)?.frame.height ?? 0) > 800
                 && controller.passiveFlush.pendingRows.isEmpty && controller.passiveFlush.flushTask == nil
@@ -115,9 +61,9 @@ struct TranscriptDeviceLayoutTests {
     }
 
     @Test @MainActor func streamingCellIsClippedTopAlignedAndLeavesPriorUserRowInvariant() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         var chat = Chat()
@@ -126,8 +72,8 @@ struct TranscriptDeviceLayoutTests {
         var liveRun = StreamingReply(id: "r1")
         liveRun.text = "Initial streaming sentence."
         chat.run = liveRun
-        controller.apply(makeConfig(state: state, chat: chat))
-        try await awaitSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller)
         let buildsBeforePatch = state.structuralBuildCount
 
         let userID = try #require(controller.lastItemIDs.first)
@@ -137,7 +83,7 @@ struct TranscriptDeviceLayoutTests {
         let markdown = state.markdownPresentation(
             for: ChatTranscriptUIState.scopedKey(rowID: assistantID, child: "prose-0")
         )
-        try await waitUntil { markdown.displayedSource == ChatMarkdownSource(text: liveRun.text) }
+        try await TranscriptTestHost.waitUntil { markdown.displayedSource == ChatMarkdownSource(text: liveRun.text) }
         listView.layoutIfNeeded()
 
         let userCell = try #require(listView.cellForItem(at: userPath))
@@ -151,10 +97,10 @@ struct TranscriptDeviceLayoutTests {
 
         liveRun.text += "\n\n" + (1...8).map { "Streaming paragraph \($0) with extra prose." }.joined(separator: "\n\n")
         chat.run = liveRun
-        controller.apply(makeConfig(state: state, chat: chat))
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
         #expect(state.structuralBuildCount == buildsBeforePatch)
-        try await waitUntil { markdown.displayedSource == ChatMarkdownSource(text: liveRun.text) }
-        try await waitUntil {
+        try await TranscriptTestHost.waitUntil { markdown.displayedSource == ChatMarkdownSource(text: liveRun.text) }
+        try await TranscriptTestHost.waitUntil {
             (listView.layoutAttributesForItem(at: assistantPath)?.frame.height ?? 0) > heightBefore + 100
         }
 
@@ -166,9 +112,9 @@ struct TranscriptDeviceLayoutTests {
     }
 
     @Test @MainActor func coalescedPassiveFlushRetriesAfterSnapshotAndSkipsExplicitResize() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         var chat = Chat()
@@ -177,8 +123,8 @@ struct TranscriptDeviceLayoutTests {
         var liveRun = StreamingReply(id: "r1")
         liveRun.text = "Short start."
         chat.run = liveRun
-        controller.apply(makeConfig(state: state, chat: chat))
-        try await awaitSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller)
 
         let assistantID = try #require(controller.lastItemIDs.last)
         let cellID = ChatTranscriptViewController.CellID.row(scope: "c1::s1", id: assistantID)
@@ -186,7 +132,7 @@ struct TranscriptDeviceLayoutTests {
         let markdown = state.markdownPresentation(
             for: ChatTranscriptUIState.scopedKey(rowID: assistantID, child: "prose-0")
         )
-        try await waitUntil { markdown.displayedSource == ChatMarkdownSource(text: liveRun.text) }
+        try await TranscriptTestHost.waitUntil { markdown.displayedSource == ChatMarkdownSource(text: liveRun.text) }
         listView.layoutIfNeeded()
 
         let heightBefore = try #require(listView.layoutAttributesForItem(at: path)?.frame.height)
@@ -203,22 +149,22 @@ struct TranscriptDeviceLayoutTests {
         liveRun.text += "\n\n" + (1...8).map { "Queued paragraph \($0) during snapshot." }.joined(separator: "\n\n")
         chat.run = liveRun
         _ = state.syncTimeline(scopeKey: "c1::s1", chat: chat, isConnected: true)
-        try await waitUntil { markdown.displayedSource == ChatMarkdownSource(text: liveRun.text) }
-        try await waitUntil { controller.passiveFlush.pendingRows.contains(cellID) }
+        try await TranscriptTestHost.waitUntil { markdown.displayedSource == ChatMarkdownSource(text: liveRun.text) }
+        try await TranscriptTestHost.waitUntil { controller.passiveFlush.pendingRows.contains(cellID) }
         #expect(controller.passiveFlush.flushTask == nil)
         #expect(cell.clipsToBounds && cell.contentView.clipsToBounds && minHostedSubviewY(in: cell.contentView) >= -0.5)
 
         controller.isApplyingSnapshot = false
-        try await waitUntil {
+        try await TranscriptTestHost.waitUntil {
             controller.passiveFlush.pendingRows.isEmpty
                 && (listView.layoutAttributesForItem(at: path)?.frame.height ?? 0) > heightBefore + 100
         }
     }
 
     @Test @MainActor func straddlingAssistantGrowthKeepsOffsetStationaryAndPreservesGuardExceptions() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
         let layout = try #require(listView.collectionViewLayout as? TranscriptCompositionalLayout)
         var fixture = try await mountTallStreamingTurn(state: state, controller: controller)
@@ -234,9 +180,11 @@ struct TranscriptDeviceLayoutTests {
         fixture.liveRun.text +=
             "\n\n" + (24..<36).map { "Appended streaming paragraph \($0) growing cell." }.joined(separator: "\n\n")
         fixture.chat.run = fixture.liveRun
-        controller.apply(makeConfig(state: state, chat: fixture.chat))
-        try await waitUntil { fixture.presentation.displayedSource == ChatMarkdownSource(text: fixture.liveRun.text) }
-        try await waitUntil {
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: fixture.chat))
+        try await TranscriptTestHost.waitUntil {
+            fixture.presentation.displayedSource == ChatMarkdownSource(text: fixture.liveRun.text)
+        }
+        try await TranscriptTestHost.waitUntil {
             controller.passiveFlush.pendingRows.isEmpty && controller.passiveFlush.flushTask == nil
                 && (listView.layoutAttributesForItem(at: fixture.assistantPath)?.frame.height ?? 0)
                     > initialFrame.height + 100
@@ -264,9 +212,9 @@ struct TranscriptDeviceLayoutTests {
     }
 
     @Test @MainActor func rowWhollyAboveViewportPreservesOffsetCompensation() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
         _ = try await mountTallStreamingTurn(state: state, controller: controller)
 
@@ -294,7 +242,7 @@ struct TranscriptDeviceLayoutTests {
                 )
             )
         }
-        try await waitUntil {
+        try await TranscriptTestHost.waitUntil {
             listView.layoutIfNeeded()
             return listView.contentOffset.y > offsetBeforeAbove + 100
         }
@@ -302,9 +250,9 @@ struct TranscriptDeviceLayoutTests {
     }
 
     @Test @MainActor func streamedGrowthDuringExplicitDisclosureResizeFlushesAfterAnimation() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         var chat = Chat(hasCompletedInitialLoad: true)
@@ -318,14 +266,14 @@ struct TranscriptDeviceLayoutTests {
             )
         )
         chat.run = run
-        controller.apply(makeConfig(state: state, chat: chat, reduceMotion: false))
-        try await awaitSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, reduceMotion: false))
+        try await TranscriptTestHost.awaitSettled(controller)
 
         let turnID = try #require(controller.lastItemIDs.last)
         let cellID = ChatTranscriptViewController.CellID.row(scope: "c1::s1", id: turnID)
         let path = try #require(controller.dataSource?.indexPath(for: cellID))
         let markdown = state.markdownPresentation(for: ChatTranscriptUIState.scopedKey(rowID: turnID, child: "prose-0"))
-        try await waitUntil { markdown.displayedSource?.text == "Initial line." }
+        try await TranscriptTestHost.waitUntil { markdown.displayedSource?.text == "Initial line." }
         listView.layoutIfNeeded()
         controller.animateRowResize(rowID: cellID) { state.toggleLiveExpanded(turnID: turnID) }
         #expect(controller.isAnimatingExplicitResize(rowID: cellID))
@@ -333,9 +281,9 @@ struct TranscriptDeviceLayoutTests {
 
         run.text += "\n\n" + (1...12).map { "Deferred growth paragraph \($0)." }.joined(separator: "\n\n")
         chat.run = run
-        controller.apply(makeConfig(state: state, chat: chat, reduceMotion: false))
-        try await waitUntil { markdown.displayedSource?.text == run.text }
-        try await waitUntil {
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, reduceMotion: false))
+        try await TranscriptTestHost.waitUntil { markdown.displayedSource?.text == run.text }
+        try await TranscriptTestHost.waitUntil {
             !controller.isAnimatingExplicitResize(rowID: cellID) && controller.passiveFlush.pendingRows.isEmpty
                 && (listView.layoutAttributesForItem(at: path)?.frame.height ?? 0) > heightAfterExpand + 120
         }
@@ -343,9 +291,9 @@ struct TranscriptDeviceLayoutTests {
     }
 
     @Test @MainActor func sameIDUserReplacementKeepsExpansionAndTallerButtonClearance() async throws {
-        let state = ChatTranscriptUIState()
-        let (controller, window) = makeController(state: state)
-        defer { tearDown(controller, window: window) }
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
         let listView = try #require(controller.collectionView)
 
         let fourLines = (1...4).map { "Line \($0) fits." }.joined(separator: "\n")
@@ -355,14 +303,14 @@ struct TranscriptDeviceLayoutTests {
         var chat = Chat(hasCompletedInitialLoad: true)
         chat.messages = [ChatMessage(role: "user", id: "u-four", content: [.text(fourLines)])]
         chat.upsertLocalTurn(LocalUserTurn(draftID: "d-same", text: sixLines, imagePreviews: []))
-        controller.apply(makeConfig(state: state, chat: chat))
-        try await awaitSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller)
 
         let fourPath = try #require(
             controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: controller.lastItemIDs[0])))
         let rowID = try #require(controller.lastItemIDs.last)
         let path = try #require(controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: rowID)))
-        try await waitUntil {
+        try await TranscriptTestHost.waitUntil {
             listView.layoutIfNeeded()
             let fourH = listView.layoutAttributesForItem(at: fourPath)?.frame.height ?? 0
             let sixH = listView.layoutAttributesForItem(at: path)?.frame.height ?? 0
@@ -378,8 +326,8 @@ struct TranscriptDeviceLayoutTests {
                 ChatMessage(role: "user", id: "u-echo", content: [.text(echoed)], idempotencyKey: "d-same:user")
             ]
             chat.localTurns = []
-            controller.apply(makeConfig(state: state, chat: chat))
-            try await awaitSettled(controller)
+            controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
+            try await TranscriptTestHost.awaitSettled(controller)
             try await Task.sleep(for: .milliseconds(30))
             listView.layoutIfNeeded()
             let echoedHeight = try #require(listView.layoutAttributesForItem(at: path)?.frame.height)

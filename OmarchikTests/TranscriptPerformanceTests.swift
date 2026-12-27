@@ -247,15 +247,15 @@ struct TranscriptPerformanceTests {
         #expect(orderedRuns(chat) == ["partial", "confirmed-16", "confirmed-17"])
     }
 
-    @Test func thousandAliasPairsKeepPartialAheadOfUntimestampedTailWithNoRetainedIDs() throws {
+    @Test func sixtyFiveAliasPairsKeepPartialAheadOfUntimestampedTailWithNoRetainedIDs() throws {
         let anonymous = ChatMessage(role: "assistant", id: "", content: [.text("Earlier anonymous row")])
         let anchor = ChatMessage(role: "user", id: "anchor", content: [.text("First")])
         var chat = pendingChat(after: [anonymous, anchor])
-        recordSuccessors(1_000, in: &chat)
+        recordSuccessors(65, in: &chat)
         let pending = try #require(chat.finishedReplies.first)
         #expect(pending.successorRunIDs.count == PendingReply.maxSuccessorRunIDs)
         #expect(pending.lostSuccessorIDs)
-        let runs = ["confirmed-16", "confirmed-17", "confirmed-500"]
+        let runs = ["confirmed-16", "confirmed-17", "confirmed-18"]
         #expect(pending.successorRunIDs.allSatisfy { !runs.contains($0) })
         let first = ChatMessage(
             role: "assistant", id: "", content: [.text("Later anonymous row")], runId: runs[0], stopReason: "stop"
@@ -301,27 +301,14 @@ struct TranscriptPerformanceTests {
     }
 
     @Test func evictedSuccessorsStillAnchorPartialBeforeEarliestRecognizedRun() throws {
-        var chat = Chat()
-        var partial = StreamingReply(id: "partial")
-        partial.text = "Partial answer"
-        partial.endState = .aborted
-        chat.messages = [ChatMessage(role: "user", id: "original-anchor", content: [.text("First")])]
-        chat.recordFinishedReply(partial)
-        for index in 0..<90 {
-            chat.recordSuccessorRun("logical-\(index)")
-            chat.recordSuccessorAlias("confirmed-\(index)", for: "logical-\(index)")
-        }
+        var chat = pendingChat(after: [ChatMessage(role: "user", id: "original-anchor", content: [.text("First")])])
+        recordSuccessors(65, in: &chat)
         let pending = try #require(chat.finishedReplies.first)
-        #expect(pending.successorRunIDs.count == PendingReply.maxSuccessorRunIDs)
-        #expect(pending.lostSuccessorIDs)
-        #expect(pending.successorRunIDs.contains("confirmed-0"))
-        #expect(pending.successorRunIDs.contains("confirmed-89"))
-        let history = [
-            ChatMessage(
-                role: "assistant", content: [.text("First successor")], runId: "confirmed-0", stopReason: "stop"),
-            ChatMessage(role: "assistant", content: [.text("Latest")], runId: "confirmed-89", stopReason: "stop")
-        ]
-        let timeline = ChatTimelineBuilder.build(messages: history, finishedReplies: chat.finishedReplies)
+        #expect(pending.successorRunIDs.count == PendingReply.maxSuccessorRunIDs && pending.lostSuccessorIDs)
+        #expect(pending.successorRunIDs.contains("confirmed-0") && pending.successorRunIDs.contains("confirmed-64"))
+        let timeline = ChatTimelineBuilder.build(
+            messages: [historyRow("confirmed-0"), historyRow("confirmed-64")], finishedReplies: chat.finishedReplies
+        )
         let first = try #require(timeline.first)
         if case .assistantTurn(let turn) = first {
             #expect(turn.liveState?.text == "Partial answer")

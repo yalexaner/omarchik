@@ -22,6 +22,7 @@ extension TranscriptDeviceLayoutTests {
         private weak var listView: UICollectionView?
         private var token: NSKeyValueObservation?
         private(set) var maxUnexpectedJump: CGFloat = 0
+        private(set) var lastJumpSummary = ""
 
         init(listView: UICollectionView, expectedOffset: CGFloat) {
             self.expectedOffset = expectedOffset
@@ -40,7 +41,14 @@ extension TranscriptDeviceLayoutTests {
                 scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
             )
             let currentY = offsetY ?? scrollView.contentOffset.y
-            maxUnexpectedJump = max(maxUnexpectedJump, abs(currentY - min(expectedOffset, maxOffset)))
+            let clampedExpected = min(expectedOffset, maxOffset)
+            let jump = abs(currentY - clampedExpected)
+            if jump > maxUnexpectedJump {
+                maxUnexpectedJump = jump
+                lastJumpSummary =
+                    "jump=\(jump) y=\(currentY) exp=\(expectedOffset) max=\(maxOffset) "
+                    + "h=\(scrollView.contentSize.height)"
+            }
         }
 
         func stop() { token?.invalidate() }
@@ -48,10 +56,10 @@ extension TranscriptDeviceLayoutTests {
 
     @Test(.timeLimit(.minutes(1)))
     @MainActor func turnTwoBottomScrolledStreamFinishAndCoalescedStepRender() async throws {
-        let state = ChatTranscriptUIState()
-        let host = try makeReviewHost(state: state)
+        let host = TranscriptTestHost.make()
         defer { host.tearDown() }
-        let (controller, listView) = (host.controller, try #require(host.controller.collectionView))
+        let (state, controller) = (host.state, host.controller)
+        let listView = try #require(controller.collectionView)
         let preambles = (1...4).map { "Tool preamble \($0) explaining intermediate step." }
         let line = "with detailed multi-line analysis and enough trailing words to wrap cleanly."
         let baseBody = (0..<24).map { "Final **paragraph \($0)** \(line)" }.joined(separator: "\n\n")
@@ -70,15 +78,15 @@ extension TranscriptDeviceLayoutTests {
             role: "assistant", id: "a2", content: [.text((preambles + [pendingBody]).joined(separator: "\n\n"))],
             runId: "r2", recordTimestampMs: 93_000, stopReason: "stop"
         )
-        fixture.run.apply(reviewFinal("r2", seq: 50, message: overlayFinal))
+        fixture.run.apply(TranscriptTestHost.makeFinalEvent("r2", seq: 50, message: overlayFinal))
         fixture.chat.run = nil
         fixture.chat.recordFinishedReply(fixture.run)
-        controller.apply(reviewConfig(state: state, chat: fixture.chat))
-        let pendingHeight = try await waitForSettledVisibleRowLayout(
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: fixture.chat, resting: 60))
+        let pendingHeight = try await waitForNaturalSettledRowLayout(
             controller, listView: listView, fixture: fixture, text: pendingBody, minimumHeight: fixture.liveHeight + 10
         )
         tracker.sample(listView)
-        #expect(tracker.maxUnexpectedJump <= 2 && !fixture.markdown.elements.isEmpty)
+        #expect(tracker.maxUnexpectedJump <= 2 && !fixture.markdown.elements.isEmpty, "\(tracker.lastJumpSummary)")
         if case .assistantTurn(let pendingTurn) = state.box(for: fixture.turnID)?.item {
             #expect(pendingTurn.summaryLabel == "Worked for 1m 23s" && pendingTurn.workSteps.count == 4)
         }
@@ -94,12 +102,119 @@ extension TranscriptDeviceLayoutTests {
         )
         fixture.chat.messages += [work, finalRow]
         fixture.chat.reconcileFinishedReplies()
-        controller.apply(reviewConfig(state: state, chat: fixture.chat))
-        _ = try await waitForSettledVisibleRowLayout(
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: fixture.chat, resting: 60))
+        _ = try await waitForNaturalSettledRowLayout(
             controller, listView: listView, fixture: fixture, text: committedBody, minimumHeight: pendingHeight + 10
         )
         tracker.sample(listView)
-        #expect(tracker.maxUnexpectedJump <= 2 && !fixture.markdown.elements.isEmpty)
+        #expect(tracker.maxUnexpectedJump <= 2 && !fixture.markdown.elements.isEmpty, "\(tracker.lastJumpSummary)")
+    }
+
+    @MainActor
+    private struct AnchoredLiveFixture {
+        var chat: Chat
+        var run: StreamingReply
+        let turn: LocalUserTurn
+        let path: IndexPath
+        let markdown: ChatMarkdownPresentation
+        let tallHeight: CGFloat
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    @MainActor func localSendReserveManualLowerReadShrinkingTerminalAndHistoryCommit() async throws {
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let listView = try #require(host.controller.collectionView)
+        var fixture = try await mountAnchoredTallLiveTurn(on: host, listView: listView)
+
+        // Manual drag down to a lower reading offset straddling the tall live turn.
+        host.controller.scrollViewWillBeginDragging(listView)
+        let readingOffset = scrollNearBottomAndAssertStraddling(listView: listView, path: fixture.path)
+        host.controller.scrollViewDidScroll(listView)
+        host.controller.scrollViewDidEndDragging(listView, willDecelerate: false)
+
+        let tracker = OffsetJumpTracker(listView: listView, expectedOffset: readingOffset)
+        defer { tracker.stop() }
+
+        // Shrinking terminal finish via pending overlay, then authoritative chat.history commit.
+        let shortFinalText = (0..<6).map { "Concise final paragraph \($0) after tool wrap-up." }
+            .joined(separator: "\n\n")
+        let finalMsg = ChatMessage(
+            role: "assistant", id: "a2", content: [.text(shortFinalText)],
+            runId: "d2", recordTimestampMs: 25_000, stopReason: "stop"
+        )
+        fixture.run.apply(TranscriptTestHost.makeDeltaEvent("d2", seq: 2, text: "", replace: true))
+        fixture.run.apply(TranscriptTestHost.makeFinalEvent("d2", seq: 3, message: finalMsg))
+        fixture.chat.run = nil
+        fixture.chat.recordFinishedReply(fixture.run)
+        host.apply(chat: fixture.chat, resting: 60)
+        try await TranscriptTestHost.waitUntil {
+            listView.layoutIfNeeded()
+            let height = listView.layoutAttributesForItem(at: fixture.path)?.frame.height ?? fixture.tallHeight
+            return fixture.markdown.displayedSource?.text == shortFinalText && fixture.markdown.displayedIsSettled
+                && height < fixture.tallHeight - 200 && host.controller.passiveFlush.pendingRows.isEmpty
+                && host.controller.passiveFlush.flushTask == nil
+        }
+        try await host.awaitFullySettled()
+        tracker.sample(listView)
+
+        let echoedUser = ChatMessage(
+            role: "user", id: "u2", content: [.text(fixture.turn.text)], timestamp: 10_000, idempotencyKey: "d2:user"
+        )
+        fixture.chat.messages += [echoedUser, finalMsg]
+        fixture.chat.reconcileLocalTurns(authoritativeTail: true, inFlightRunID: nil)
+        fixture.chat.reconcileFinishedReplies()
+        host.apply(chat: fixture.chat, resting: 60)
+        try await host.awaitFullySettled()
+        listView.layoutIfNeeded()
+        tracker.sample(listView)
+
+        let diag =
+            "\(tracker.lastJumpSummary) endY=\(listView.contentOffset.y) "
+            + "endH=\(listView.contentSize.height) spacer=\(host.controller.footerSpacerHeight)"
+        withKnownIssue(
+            "Phase 2 repro (b4743418): shrinking straddling terminal cell strands contentOffset.y past maxOffset"
+        ) {
+            #expect(tracker.maxUnexpectedJump <= 2, "\(diag)")
+        }
+        #expect(!fixture.markdown.elements.isEmpty && fixture.markdown.displayedIsSettled)
+        #expect(fixture.markdown.displayedSource?.text == shortFinalText)
+    }
+
+    @MainActor
+    private func mountAnchoredTallLiveTurn(
+        on host: TranscriptTestHost, listView: UICollectionView
+    ) async throws -> AnchoredLiveFixture {
+        var chat = TranscriptTestHost.makeTwoTurnChat(lines: 10)
+        host.apply(chat: chat, resting: 60)
+        try await host.awaitFullySettled()
+
+        let turn2 = LocalUserTurn(draftID: "d2", text: "Turn 2 combined natural layout", imagePreviews: [])
+        chat.upsertLocalTurn(turn2)
+        host.apply(chat: chat, resting: 60, intent: TranscriptTestHost.makeSendIntent(turn2))
+        try await host.awaitFullySettled()
+        #expect(host.controller.footerSpacerHeight > 0 && host.controller.spacerAnchor?.rowID == turn2.presentationID)
+
+        let tallLive = (0..<24).map { "Live streaming paragraph \($0) extending well past viewport." }
+            .joined(separator: "\n\n")
+        var run = StreamingReply(id: "d2")
+        run.apply(TranscriptTestHost.makeDeltaEvent("d2", seq: 1, text: tallLive))
+        chat.run = run
+        host.apply(chat: chat, resting: 60)
+        let turnID = try #require(host.controller.lastItemIDs.last)
+        let path = try #require(host.controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: turnID)))
+        let markdown = host.state.markdownPresentation(
+            for: ChatTranscriptUIState.scopedKey(rowID: turnID, child: "prose-0"))
+        try await TranscriptTestHost.waitUntil {
+            listView.layoutIfNeeded()
+            return markdown.displayedSource?.text == tallLive && !markdown.elements.isEmpty
+                && (listView.layoutAttributesForItem(at: path)?.frame.height ?? 0) > 800
+                && host.controller.passiveFlush.pendingRows.isEmpty && host.controller.passiveFlush.flushTask == nil
+        }
+        let tallHeight = try #require(listView.layoutAttributesForItem(at: path)?.frame.height)
+        return AnchoredLiveFixture(
+            chat: chat, run: run, turn: turn2, path: path, markdown: markdown, tallHeight: tallHeight
+        )
     }
 
     @MainActor
@@ -122,22 +237,24 @@ extension TranscriptDeviceLayoutTests {
         var run = StreamingReply(id: "r2")
         var seq = 1
         for text in preambles {
-            run.apply(reviewDelta("r2", seq: seq, text: text))
-            run.apply(reviewDelta("r2", seq: seq + 1, text: "", replace: true))
+            run.apply(TranscriptTestHost.makeDeltaEvent("r2", seq: seq, text: text))
+            run.apply(TranscriptTestHost.makeDeltaEvent("r2", seq: seq + 1, text: "", replace: true))
             seq += 2
         }
-        run.apply(reviewDelta("r2", seq: seq, text: liveBody))
-        var chat = baseTwoTurnChat(lines: 10)
+        run.apply(TranscriptTestHost.makeDeltaEvent("r2", seq: seq, text: liveBody))
+        var chat = TranscriptTestHost.makeTwoTurnChat(lines: 10)
         chat.messages.append(
             ChatMessage(
                 role: "user", id: "u2", content: [.text("Turn 2")], timestamp: 10_000, idempotencyKey: "r2:user"))
         chat.run = run
-        controller.apply(reviewConfig(state: state, chat: chat))
-        try await awaitReviewSettled(controller)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, resting: 60))
+        try await TranscriptTestHost.awaitSettled(
+            controller, includeSpacerReconcile: true, includeTerminalAndPassive: true
+        )
         let turnID = try #require(controller.lastItemIDs.last)
         let path = try #require(controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: turnID)))
         let markdown = state.markdownPresentation(for: ChatTranscriptUIState.scopedKey(rowID: turnID, child: "prose-0"))
-        try await waitForReview {
+        try await TranscriptTestHost.waitUntil {
             listView.layoutIfNeeded()
             return markdown.displayedSource?.text == liveBody && !markdown.elements.isEmpty
                 && (listView.layoutAttributesForItem(at: path)?.frame.height ?? 0) > 800
@@ -150,23 +267,20 @@ extension TranscriptDeviceLayoutTests {
     }
 
     @MainActor
-    private func waitForSettledVisibleRowLayout(
+    private func waitForNaturalSettledRowLayout(
         _ controller: ChatTranscriptViewController, listView: UICollectionView,
         fixture: StreamFinishFixture, text: String, minimumHeight: CGFloat
     ) async throws -> CGFloat {
-        try await waitForReview {
-            if let cell = listView.cellForItem(at: fixture.path) {
-                cell.contentView.setNeedsLayout()
-                cell.contentView.layoutIfNeeded()
-                cell.invalidateIntrinsicContentSize()
-            }
+        try await TranscriptTestHost.waitUntil {
             listView.layoutIfNeeded()
             let height = listView.layoutAttributesForItem(at: fixture.path)?.frame.height ?? 0
             return fixture.markdown.displayedSource?.text == text && fixture.markdown.displayedIsSettled
                 && height >= minimumHeight && !controller.isApplyingSnapshot
                 && controller.passiveFlush.pendingRows.isEmpty && controller.passiveFlush.flushTask == nil
         }
-        try await awaitReviewSettled(controller)
+        try await TranscriptTestHost.awaitSettled(
+            controller, includeSpacerReconcile: true, includeTerminalAndPassive: true
+        )
         listView.layoutIfNeeded()
         return try #require(listView.layoutAttributesForItem(at: fixture.path)?.frame.height)
     }
@@ -204,7 +318,7 @@ extension TranscriptDeviceLayoutTests {
         let pres = liveState.markdownPresentation(
             for: ChatTranscriptUIState.scopedKey(rowID: liveTurn.id, child: "prose-0")
         )
-        try await waitForReview { pres.displayedSource?.text == text && pres.displayedIsSettled }
+        try await TranscriptTestHost.waitUntil { pres.displayedSource?.text == text && pres.displayedIsSettled }
         #expect(!pres.elements.isEmpty && liveHost.sizeThatFits(in: fit).height >= 16)
     }
 
@@ -233,8 +347,6 @@ extension TranscriptDeviceLayoutTests {
 
     @MainActor
     private func mountGatedHosts(_ hosts: [UIViewController]) throws -> UIWindow {
-        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
         let root = UIViewController()
         for host in hosts {
             root.addChild(host)
@@ -242,9 +354,6 @@ extension TranscriptDeviceLayoutTests {
             root.view.addSubview(host.view)
             host.didMove(toParent: root)
         }
-        window.rootViewController = root
-        window.isHidden = false
-        root.view.layoutIfNeeded()
-        return window
+        return try #require(TranscriptTestHost.attachToWindow(root, frame: CGRect(x: 0, y: 0, width: 320, height: 200)))
     }
 }

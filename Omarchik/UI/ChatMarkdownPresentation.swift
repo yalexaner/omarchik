@@ -55,6 +55,7 @@ final class ChatMarkdownPresentation {
     @ObservationIgnored private var worker: Task<Void, Never>?
     private let flushDelay: Duration
     private let linkFlushDelay: Duration
+    private let flushSleep: @Sendable (Duration) async throws -> Void
     private let parse:
         @Sendable (
             ChatMarkdownSource, Bool, (ChatMarkdownSource, [ChatMarkdownElement])?
@@ -63,19 +64,23 @@ final class ChatMarkdownPresentation {
     init(
         flushDelay: Duration = .milliseconds(180),
         linkFlushDelay: Duration = .milliseconds(1_500),
+        flushSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
         parse: @escaping @Sendable (ChatMarkdownSource) async -> [ChatMarkdownElement]
     ) {
         self.flushDelay = flushDelay
         self.linkFlushDelay = linkFlushDelay
+        self.flushSleep = flushSleep
         self.parse = { source, _, _ in await parse(source) }
     }
 
     init(
         flushDelay: Duration = .milliseconds(180),
-        linkFlushDelay: Duration = .milliseconds(1_500)
+        linkFlushDelay: Duration = .milliseconds(1_500),
+        flushSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.flushDelay = flushDelay
         self.linkFlushDelay = linkFlushDelay
+        self.flushSleep = flushSleep
         self.parse = { source, authoritative, previous in
             await ChatMarkdownParser.shared.parse(source, authoritative: authoritative, previous: previous)
         }
@@ -295,9 +300,10 @@ final class ChatMarkdownPresentation {
 
     private func scheduleFlushTimer(lineage expectedLineage: Int, isLink: Bool) {
         let delay = isLink ? linkFlushDelay : flushDelay
+        let sleep = flushSleep
         flushTaskIsLink = isLink
         flushTask = Task { @MainActor [weak self] in
-            do { try await Task.sleep(for: delay) } catch { return }
+            do { try await sleep(delay) } catch { return }
             guard let self, !Task.isCancelled, self.lineage == expectedLineage,
                 self.lastContext?.isLive == true, let raw = self.latestRawSource
             else { return }
