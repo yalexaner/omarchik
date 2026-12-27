@@ -8,7 +8,6 @@ struct ChatTranscriptCollectionView: UIViewControllerRepresentable {
     let isConnected: Bool
     let hasMeasuredComposerInset: Bool
     let composerInset: CGFloat
-    var restingComposerInset: CGFloat?
     let pendingLocalSendIntent: LocalSendIntent?
     let reduceMotion: Bool
     let uiState: ChatTranscriptUIState
@@ -62,18 +61,15 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     var keyboardState = TranscriptKeyboardState()
     var keyboardNotificationCenter: NotificationCenter = .default
     var keyboardObserverTokens: [any NSObjectProtocol] = []
-    var needsSpacerAnchorReconcile = false
-    var spacerReconcileTask: Task<Void, Never>?
     var snapshotGeneration = 0
     var pendingConfig: ChatTranscriptCollectionView?
     var scheduledConfig: ChatTranscriptCollectionView?
     var scheduledApplyTask: Task<Void, Never>?
     var nextPendingConfig: ChatTranscriptCollectionView? { scheduledConfig ?? pendingConfig }
     var reduceMotion = false
-    var footerSpacerHeight: CGFloat = 0
-    var spacerAnchor: SpacerAnchor?
-    var pendingTerminalAnchorRowIDs: Set<String> = []
-    var terminalAnchorSettleTask: Task<Void, Never>?
+    var bottomReserveInset: CGFloat = 0
+    var sendAnchor: SendAnchor?
+    var isApplyingComposerInset = false
     var hasActiveRunOrSend = false
     var queuedSendIntent: QueuedSendIntent?
     var lastConsumedSendAttemptID: UUID?
@@ -107,6 +103,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         listView.backgroundColor = .clear
         listView.keyboardDismissMode = .interactive
         listView.alwaysBounceVertical = true
+        listView.automaticallyAdjustsScrollIndicatorInsets = false
         listView.selfSizingInvalidation = .enabled
         listView.delegate = self
         listView.topEdgeEffect.style = .soft
@@ -120,6 +117,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         setContentScrollView(listView, for: .bottom)
         configureDataSource(for: listView)
         configureReturnButton()
+        syncScrollIndicatorInsets(in: listView)
         startKeyboardObservation()
         if let pending = pendingConfig {
             pendingConfig = nil
@@ -135,7 +133,9 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         updateWindowKeyboardTracking()
-        if spacerAnchor != nil { scheduleSpacerAnchorReconcile() }
+        guard let listView = collectionView else { return }
+        syncScrollIndicatorInsets(in: listView)
+        reconcileBottomReserveIfNeeded(in: listView, alignUntouchedAnchor: true)
     }
 
     func scheduleApply(_ config: ChatTranscriptCollectionView) {
@@ -170,11 +170,9 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         hasMeasuredComposerInset = config.hasMeasuredComposerInset
         hasActiveRunOrSend = config.chat.run != nil || config.chat.sending
         reduceMotion = config.reduceMotion
-        let previousLive = activeLiveSnapshots()
         let itemIDs = uiState.syncTimeline(
             scopeKey: config.scopeKey, chat: config.chat, isConnected: config.isConnected)
         if config.scopeKey == lastScopeKey {
-            trackPendingTerminalRows(previousLive: previousLive, nextItemIDs: itemIDs)
             refreshVisibleUserCells()
         }
         applyStructuralUpdate(config: config, itemIDs: itemIDs)
@@ -183,10 +181,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     private func applyStructuralUpdate(config: ChatTranscriptCollectionView, itemIDs: [String]) {
         let scopeChanged = resetIfScopeChanged(config.scopeKey)
         if !scopeChanged { handleAnchorRowRemovalIfNeeded(nextItemIDs: itemIDs) }
-        if preflightComposerShrinkSpacerIfNeeded(config: config, scopeChanged: scopeChanged) {
-            return
-        }
-        applyComposerInset(config.composerInset, restingInset: config.restingComposerInset)
+        applyComposerInset(config.composerInset)
         let hasOlderPage = config.chat.olderPage != nil
         let isLoading = config.chat.loading
         let historyError = config.chat.historyError
@@ -251,7 +246,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         }
         (refreshTask, recoveryTask, sendDispatchTask, scheduledApplyTask) = (nil, nil, nil, nil)
         (pendingConfig, scheduledConfig, pendingJump, queuedSendIntent) = (nil, nil, nil, nil)
-        clearSpacerTracking()
+        clearSendAnchorTracking()
         cancelActiveEntranceAnimation()
         detachHostedRowControllers()
         setReturnButtonVisible(false, animated: false)
@@ -270,7 +265,10 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         }
         attemptInitialOpenIfReady()
         drainPendingJumpIfReady()
-        reconcileOrClearSettledSpacer()
+        if let listView = collectionView {
+            reconcileBottomReserveIfNeeded(in: listView, alignUntouchedAnchor: true)
+            clampOffsetToLegalMaximumIfNeeded(in: listView)
+        }
         schedulePassiveRowFlushIfNeeded()
         updateReturnButtonVisibility()
     }
@@ -281,8 +279,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         lastItemIDs = []
         prependAnchor = nil
         passiveFlush.reset()
-        footerSpacerHeight = 0
-        clearSpacerTracking()
+        clearSendAnchorTracking()
         sendDispatchTask?.cancel()
         sendDispatchTask = nil
         if pendingJump?.scopeKey != scopeKey { pendingJump = nil }
@@ -298,6 +295,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
 
     private func handleCollectionLayout() {
         guard !isTornDown, let listView = collectionView else { return }
+        syncScrollIndicatorInsets(in: listView)
         observeViewportGeometryChangeIfNeeded(in: listView)
         guard !isApplyingSnapshot, nextPendingConfig == nil else { return }
         reapplyPrependAnchorIfNeeded()

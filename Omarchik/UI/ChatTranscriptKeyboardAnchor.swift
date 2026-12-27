@@ -1,7 +1,7 @@
 import CoreGraphics
 import UIKit
 
-struct TranscriptSpacerAnchor: Equatable, Sendable {
+struct TranscriptSendAnchor: Equatable, Sendable {
     let rowID: String
     let sendGeneration: Int
 }
@@ -10,22 +10,14 @@ struct TranscriptKeyboardState: Equatable, Sendable {
     var currentOverlap: CGFloat = 0
     var targetOverlap: CGFloat = 0
     var layoutBottomGap: CGFloat = 0
-    var temporaryBottomReserveInset: CGFloat = 0
     var isTransitioning = false
-    var hasKnownWindow = false
     var restingBoundsHeight: CGFloat?
     var lastObservedBoundsSize: CGSize = .zero
     var lastObservedAdjustedInset: UIEdgeInsets = .zero
-    var restingComposerInset: CGFloat?
-    var observedMinComposerInset: CGFloat?
 
     var isLayoutShortened: Bool { layoutBottomGap > 0.5 }
     var isVisibleOrTransitioning: Bool {
         currentOverlap > 0.5 || targetOverlap > 0.5 || isTransitioning || isLayoutShortened
-    }
-
-    var canRetireSpacer: Bool {
-        hasKnownWindow && !isVisibleOrTransitioning
     }
 
     func restingBoundsHeightForReservation(currentBoundsHeight: CGFloat, windowHeight: CGFloat) -> CGFloat {
@@ -43,6 +35,65 @@ struct TranscriptKeyboardState: Equatable, Sendable {
 }
 
 extension ChatTranscriptViewController {
+    func clearSendAnchorTracking() {
+        sendAnchor = nil
+        setBottomReserveInset(0, in: collectionView)
+    }
+
+    func isActivelyScrolling(
+        in listView: UICollectionView,
+        ignoreScrollViewDragging: Bool = false
+    ) -> Bool {
+        scrollState.isUserDragging || scrollState.isDecelerating
+            || (!ignoreScrollViewDragging && (listView.isDragging || listView.isTracking))
+            || listView.isDecelerating
+    }
+
+    func syncScrollIndicatorInsets(in listView: UICollectionView) {
+        let top = listView.adjustedContentInset.top
+        let bottom = max(0, listView.adjustedContentInset.bottom - bottomReserveInset)
+        let desired = UIEdgeInsets(top: top, left: 0, bottom: bottom, right: 0)
+        let topDiff = abs(listView.verticalScrollIndicatorInsets.top - desired.top)
+        let bottomDiff = abs(listView.verticalScrollIndicatorInsets.bottom - desired.bottom)
+        if topDiff >= 0.5 || bottomDiff >= 0.5 {
+            listView.verticalScrollIndicatorInsets = desired
+        }
+    }
+
+    func setBottomReserveInset(_ amount: CGFloat, in listView: UICollectionView?) {
+        let rounded = lastItemIDs.isEmpty ? 0 : max(0, (amount * 2).rounded() / 2)
+        bottomReserveInset = rounded
+        guard let listView else { return }
+        if abs(listView.contentInset.bottom - rounded) >= 0.5 {
+            listView.contentInset.bottom = rounded
+        }
+        syncScrollIndicatorInsets(in: listView)
+    }
+
+    func clampOffsetToLegalMaximumIfNeeded(
+        in listView: UICollectionView,
+        ignoreScrollViewDragging: Bool = false
+    ) {
+        guard !isActivelyScrolling(in: listView, ignoreScrollViewDragging: ignoreScrollViewDragging) else { return }
+        let viewport = currentViewport(listView)
+        guard viewport.isLaidOut else { return }
+        if listView.contentOffset.y > viewport.maximumOffsetY + 0.5 {
+            listView.setContentOffset(
+                CGPoint(x: listView.contentOffset.x, y: viewport.maximumOffsetY), animated: false
+            )
+        }
+    }
+
+    func reconcileBoundsHeightOverride(for viewport: TranscriptViewport) -> CGFloat? {
+        guard let window = view.window else { return nil }
+        let hiding = keyboardState.isTransitioning && keyboardState.targetOverlap < keyboardState.currentOverlap - 0.5
+        let awaitingExpand = keyboardState.targetOverlap <= 0.5 && keyboardState.isLayoutShortened
+        guard hiding || awaitingExpand else { return nil }
+        return keyboardState.restingBoundsHeightForReservation(
+            currentBoundsHeight: viewport.boundsHeight, windowHeight: window.bounds.height
+        )
+    }
+
     func startKeyboardObservation() {
         stopKeyboardObservation()
         let center = keyboardNotificationCenter
@@ -74,8 +125,31 @@ extension ChatTranscriptViewController {
         return max(0, window.bounds.maxY - viewBottomInWindow)
     }
 
+    func preflightExplicitResizeShrinkIfNeeded(rowID: CellID, in listView: UICollectionView) {
+        guard let path = dataSource?.indexPath(for: rowID),
+            let attrs = listView.layoutAttributesForItem(at: path),
+            let cell = materializedCell(for: rowID, at: path, in: listView)
+        else { return }
+        let targetHeight = cell.systemLayoutSizeFitting(
+            CGSize(width: attrs.frame.width, height: UIView.layoutFittingCompressedSize.height),
+            withHorizontalFittingPriority: .required, verticalFittingPriority: .fittingSizeLevel
+        ).height
+        UIView.performWithoutAnimation {
+            preflightUntouchedRowShrinkIfNeeded(
+                dirtyRows: [rowID], measuredHeights: [rowID: targetHeight],
+                includeExplicitlyResizing: true, in: listView
+            )
+        }
+    }
+
+    func reconcileExplicitResizeReserve(in listView: UICollectionView, alignUntouchedAnchor: Bool = false) {
+        UIView.performWithoutAnimation {
+            reconcileBottomReserveIfNeeded(in: listView, alignUntouchedAnchor: alignUntouchedAnchor)
+            clampOffsetToLegalMaximumIfNeeded(in: listView)
+        }
+    }
+
     func updateWindowKeyboardTracking() {
-        keyboardState.hasKnownWindow = view.window != nil
         guard let window = view.window, let listView = collectionView, listView.bounds.height > 1 else {
             keyboardState.layoutBottomGap = 0
             return
@@ -90,48 +164,25 @@ extension ChatTranscriptViewController {
         }
     }
 
-    func setTemporaryBottomReserveInset(_ amount: CGFloat, in listView: UICollectionView?) {
-        let rounded = max(0, (amount * 2).rounded() / 2)
-        let changed =
-            abs(rounded - keyboardState.temporaryBottomReserveInset) >= 0.5
-            || (listView.map { abs($0.contentInset.bottom - rounded) >= 0.5 } ?? false)
-        guard changed else { return }
-        keyboardState.temporaryBottomReserveInset = rounded
-        if let listView, abs(listView.contentInset.bottom - rounded) >= 0.5 {
-            listView.contentInset.bottom = rounded
-            if rounded == 0 { listView.layoutIfNeeded() }
-        }
-    }
-
-    func applyComposerInset(_ inset: CGFloat, restingInset: CGFloat?) {
+    func applyComposerInset(_ inset: CGFloat) {
         let rounded = (inset * 2).rounded() / 2
-        updateRestingComposerInset(restingInset, currentComposerInset: rounded)
         guard abs(rounded - lastComposerInset) >= 0.5 else { return }
+        isApplyingComposerInset = true
+        defer { isApplyingComposerInset = false }
+        if lastComposerInset >= 0, rounded < lastComposerInset - 0.5 {
+            preflightComposerShrinkReserveIfNeeded(from: lastComposerInset, to: rounded)
+        }
         lastComposerInset = rounded
         additionalSafeAreaInsets.bottom = rounded
-    }
-
-    func updateRestingComposerInset(_ explicitResting: CGFloat?, currentComposerInset: CGFloat) {
-        if let explicitResting, explicitResting > 0 {
-            keyboardState.restingComposerInset = (explicitResting * 2).rounded() / 2
+        if isViewLoaded {
+            view.setNeedsLayout()
+            view.layoutIfNeeded()
         }
-        guard hasMeasuredComposerInset, currentComposerInset > 0 else { return }
-        keyboardState.observedMinComposerInset =
-            keyboardState.observedMinComposerInset.map { min($0, currentComposerInset) } ?? currentComposerInset
-    }
-
-    var effectiveRestingComposerInset: CGFloat? {
-        keyboardState.restingComposerInset ?? keyboardState.observedMinComposerInset
-    }
-
-    var isComposerAtRestingHeight: Bool {
-        guard lastComposerInset >= 0, let resting = effectiveRestingComposerInset else { return false }
-        return lastComposerInset <= resting + 1.0
+        if let listView = collectionView { syncScrollIndicatorInsets(in: listView) }
     }
 
     func handleKeyboardWillChangeFrame(beginFrame: CGRect?, endFrame: CGRect?) {
         guard !isTornDown, let window = view.window, let endFrame else { return }
-        keyboardState.hasKnownWindow = true
         let beginOverlap = beginFrame.map { TranscriptKeyboardState.windowOverlap(for: $0, in: window) } ?? 0
         let endOverlap = TranscriptKeyboardState.windowOverlap(for: endFrame, in: window)
         let previousOverlap = max(keyboardState.currentOverlap, beginOverlap)
@@ -143,9 +194,9 @@ extension ChatTranscriptViewController {
         (keyboardState.currentOverlap, keyboardState.targetOverlap, keyboardState.isTransitioning) =
             (previousOverlap, endOverlap, true)
         if endOverlap < previousOverlap - 0.5 {
-            preReserveRestingSpacerIfNeeded()
-        } else if spacerAnchor != nil {
-            scheduleSpacerAnchorReconcile()
+            preReserveForKeyboardHideIfNeeded()
+        } else if let listView = collectionView, sendAnchor != nil {
+            reconcileBottomReserveIfNeeded(in: listView)
         }
     }
 
@@ -153,7 +204,6 @@ extension ChatTranscriptViewController {
         guard !isTornDown, let window = view.window, let endFrame else { return }
         let endOverlap = TranscriptKeyboardState.windowOverlap(for: endFrame, in: window)
         let gap = windowLayoutBottomGap()
-        keyboardState.hasKnownWindow = true
         (keyboardState.currentOverlap, keyboardState.targetOverlap) = (endOverlap, endOverlap)
         (keyboardState.layoutBottomGap, keyboardState.isTransitioning) = (gap, false)
         if let height = collectionView?.bounds.height, height > 1 {
@@ -164,7 +214,10 @@ extension ChatTranscriptViewController {
                 keyboardState.restingBoundsHeight = max(keyboardState.restingBoundsHeight ?? 0, estimated)
             }
         }
-        if spacerAnchor != nil { reconcileSpacerAnchorIfNeeded() } else { clearSettledSpacerIfSafe() }
+        guard let listView = collectionView else { return }
+        reconcileBottomReserveIfNeeded(in: listView, alignUntouchedAnchor: true)
+        clampOffsetToLegalMaximumIfNeeded(in: listView)
+        updateReturnButtonVisibility()
     }
 
     private func updateRestingHeightBeforeKeyboardChange(
@@ -180,68 +233,109 @@ extension ChatTranscriptViewController {
         }
     }
 
-    func preflightComposerShrinkSpacerIfNeeded(
-        config: ChatTranscriptCollectionView, scopeChanged: Bool
-    ) -> Bool {
-        let rounded = (config.composerInset * 2).rounded() / 2
-        guard let listView = collectionView, !scopeChanged, queuedSendIntent == nil, let anchor = spacerAnchor,
-            lastComposerInset >= 0, rounded < lastComposerInset - 0.5
-        else { return false }
+    private func preflightComposerShrinkReserveIfNeeded(from previousInset: CGFloat, to nextInset: CGFloat) {
+        guard let listView = collectionView else { return }
         let viewport = currentViewport(listView)
-        guard viewport.isLaidOut else { return false }
-        let targetBottom = max(0, viewport.bottomInset - (lastComposerInset - rounded))
-        let measured = measuredSendTarget(
-            rowID: anchor.rowID, in: listView,
-            boundsHeightOverride: spacerReconcileBoundsHeight(for: viewport), bottomInsetOverride: targetBottom
+        let nextOcclusion = max(0, viewport.composerOcclusion - (previousInset - nextInset))
+        let boundsOverride = reconcileBoundsHeightOverride(for: viewport)
+        preflightReserveIncreaseIfNeeded(
+            in: listView, viewport: viewport,
+            boundsHeightOverride: boundsOverride, composerOcclusionOverride: nextOcclusion
         )
-        guard let measured, measured.spacerHeight > footerSpacerHeight + 0.5 else { return false }
-        scheduledConfig = config
-        applySpacerSnapshot(height: measured.spacerHeight)
-        return true
     }
 
-    func preReserveRestingSpacerIfNeeded() {
-        guard !isTornDown, queuedSendIntent == nil, let anchor = spacerAnchor,
-            let listView = collectionView, let window = view.window
-        else { return }
-        if case .jumpToBottom = scrollState.operation { return }
-        if case .initialOpen = scrollState.operation { return }
+    func preReserveForKeyboardHideIfNeeded() {
+        guard let listView = collectionView, let window = view.window else { return }
         let viewport = currentViewport(listView)
-        guard viewport.isLaidOut else { return }
         let restingHeight = keyboardState.restingBoundsHeightForReservation(
             currentBoundsHeight: viewport.boundsHeight, windowHeight: window.bounds.height
         )
-        let measured = measuredSendTarget(rowID: anchor.rowID, in: listView, boundsHeightOverride: restingHeight)
-        guard let measured, measured.spacerHeight > footerSpacerHeight + 0.5 else { return }
-        if isApplyingSnapshot {
-            needsSpacerAnchorReconcile = true
-            let covered = min(footerSpacerHeight, laidOutSpacerHeight(in: listView))
-            let uncovered = max(keyboardState.temporaryBottomReserveInset, measured.spacerHeight - covered)
-            setTemporaryBottomReserveInset(uncovered, in: listView)
+        preflightReserveIncreaseIfNeeded(
+            in: listView, viewport: viewport,
+            boundsHeightOverride: restingHeight, composerOcclusionOverride: nil
+        )
+    }
+
+    private func preflightReserveIncreaseIfNeeded(
+        in listView: UICollectionView,
+        viewport: TranscriptViewport,
+        boundsHeightOverride: CGFloat?,
+        composerOcclusionOverride: CGFloat?
+    ) {
+        guard !isTornDown, queuedSendIntent == nil, let anchor = sendAnchor, viewport.isLaidOut else { return }
+        if case .jumpToBottom = scrollState.operation { return }
+        if case .initialOpen = scrollState.operation { return }
+        guard
+            let measured = measuredSendTarget(
+                rowID: anchor.rowID, in: listView,
+                boundsHeightOverride: boundsHeightOverride,
+                composerOcclusionOverride: composerOcclusionOverride
+            )
+        else { return }
+        let effectiveBounds = boundsHeightOverride ?? viewport.boundsHeight
+        let effectiveOcclusion = composerOcclusionOverride ?? viewport.composerOcclusion
+        let target: CGFloat
+        if anchor.sendGeneration == scrollState.userInteractionGeneration || hasActiveRunOrSend {
+            target = measured.neededReserve
+        } else if bottomReserveInset > 0.5 {
+            let offsetNeeded = max(
+                0, viewport.offsetY + effectiveBounds - effectiveOcclusion - viewport.realContentHeight
+            )
+            target = min(measured.neededReserve, offsetNeeded)
+        } else {
             return
         }
-        applySpacerSnapshot(height: measured.spacerHeight)
+        if target > bottomReserveInset + 0.5 { setBottomReserveInset(target, in: listView) }
     }
 
     func observeViewportGeometryChangeIfNeeded(in listView: UICollectionView) {
         updateWindowKeyboardTracking()
+        let oldSize = keyboardState.lastObservedBoundsSize
+        let oldInset = keyboardState.lastObservedAdjustedInset
         let size = listView.bounds.size
         let rawInset = listView.adjustedContentInset
         let inset = UIEdgeInsets(
             top: rawInset.top, left: rawInset.left,
-            bottom: max(0, rawInset.bottom - keyboardState.temporaryBottomReserveInset), right: rawInset.right
+            bottom: max(0, rawInset.bottom - bottomReserveInset), right: rawInset.right
         )
-        let widthChanged = abs(size.width - keyboardState.lastObservedBoundsSize.width) >= 0.5
-        let sizeChanged = widthChanged || abs(size.height - keyboardState.lastObservedBoundsSize.height) >= 0.5
+        let widthChanged = abs(size.width - oldSize.width) >= 0.5
+        let sizeChanged = widthChanged || abs(size.height - oldSize.height) >= 0.5
         let insetChanged =
-            abs(inset.top - keyboardState.lastObservedAdjustedInset.top) >= 0.5
-            || abs(inset.bottom - keyboardState.lastObservedAdjustedInset.bottom) >= 0.5
+            abs(inset.top - oldInset.top) >= 0.5 || abs(inset.bottom - oldInset.bottom) >= 0.5
         guard sizeChanged || insetChanged else { return }
+
+        let boundsShrankAtConstantWidth =
+            !widthChanged && oldSize.height > 1 && size.height < oldSize.height - 0.5
+        let priorViewport = TranscriptViewport(
+            offsetY: listView.contentOffset.y, boundsHeight: oldSize.height,
+            topInset: oldInset.top, composerOcclusion: oldInset.bottom,
+            contentHeight: listView.contentSize.height, bottomReserveInset: bottomReserveInset
+        )
         if widthChanged, view.window != nil, !keyboardState.isVisibleOrTransitioning, size.height > 1 {
             keyboardState.restingBoundsHeight = size.height
         }
         keyboardState.lastObservedBoundsSize = size
         keyboardState.lastObservedAdjustedInset = inset
-        if spacerAnchor != nil { scheduleSpacerAnchorReconcile() }
+
+        let canPinRealBottom =
+            boundsShrankAtConstantWidth && !isApplyingSnapshot && nextPendingConfig == nil
+            && queuedSendIntent == nil && pendingJump == nil && scrollState.operation == .idle
+            && !lastItemIDs.isEmpty && bottomReserveInset <= 0.5 && !isActivelyScrolling(in: listView)
+            && priorViewport.isLaidOut
+            && abs(priorViewport.offsetY - priorViewport.targetOffsetForRealBottom) <= 2.0
+        if canPinRealBottom {
+            let nextViewport = currentViewport(listView)
+            if abs(nextViewport.targetOffsetForRealBottom - listView.contentOffset.y) > 0.5 {
+                sendAnchor = nil
+                listView.setContentOffset(
+                    CGPoint(x: listView.contentOffset.x, y: nextViewport.targetOffsetForRealBottom),
+                    animated: false
+                )
+                return
+            }
+        }
+        if sendAnchor != nil {
+            reconcileBottomReserveIfNeeded(in: listView, alignUntouchedAnchor: true)
+        }
     }
 }

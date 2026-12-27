@@ -103,7 +103,7 @@ extension TranscriptDeviceLayoutTests {
         #expect(button.isHidden && !controller.scrollState.showReturnButton)
     }
 
-    @Test @MainActor func snapshotInFlightJumpDrainsCleanlyWithoutMutatingSpacerPreGuard() async throws {
+    @Test @MainActor func snapshotInFlightJumpClearsSendReserveAndDrainsCleanly() async throws {
         let host = TranscriptTestHost.make()
         defer { host.tearDown() }
         let (state, controller) = (host.state, host.controller)
@@ -113,16 +113,7 @@ extension TranscriptDeviceLayoutTests {
         controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
         try await TranscriptTestHost.awaitSettled(controller)
 
-        // 1) Pre-guard applySpacerSnapshot must not mutate footerSpacerHeight when a snapshot is in flight.
-        controller.footerSpacerHeight = 200
-        controller.isApplyingSnapshot = true
-        var droppedCompletionRan = false
-        controller.applySpacerSnapshot(height: 0) { droppedCompletionRan = true }
-        #expect(controller.footerSpacerHeight == 200 && !droppedCompletionRan)
-        controller.footerSpacerHeight = 0
-        controller.isApplyingSnapshot = false
-
-        // 2) Tap during an in-flight structural snapshot queues pendingJump and drains on completion.
+        // 1) Tap during an in-flight structural snapshot queues pendingJump and drains on completion.
         listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
         controller.scrollViewDidScroll(listView)
         chat.messages.append(ChatMessage(role: "user", id: "m-extra", content: [.text("New tail")]))
@@ -138,16 +129,28 @@ extension TranscriptDeviceLayoutTests {
             controller.pendingJump == nil
                 && abs(listView.contentOffset.y - afterStructural.targetOffsetForRealBottom) <= 1.5)
 
-        // 3) Tap during an in-flight spacer snapshot drains on spacer completion without wedging .jumpToBottom.
+        // 2) Active send reserve + tap during an in-flight main-section snapshot clears reserve and lands at bottom.
+        let turn = LocalUserTurn(draftID: "d-jump", text: "Anchored before pill jump", imagePreviews: [])
+        chat.upsertLocalTurn(turn)
+        controller.apply(
+            TranscriptTestHost.makeConfig(state: state, chat: chat, intent: TranscriptTestHost.makeSendIntent(turn)))
+        try await TranscriptTestHost.awaitSettled(controller)
+        #expect(controller.bottomReserveInset > 0 && controller.sendAnchor?.rowID == turn.presentationID)
+
         listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
-        controller.applySpacerSnapshot(height: 240)
+        controller.scrollViewDidScroll(listView)
+        chat.messages.append(
+            ChatMessage(role: "assistant", id: "a-jump", content: [.text("Short reply")], runId: "d-jump"))
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
         #expect(controller.isApplyingSnapshot)
         controller.requestJumpToBottom()
         #expect(controller.pendingJump != nil)
         try await TranscriptTestHost.awaitSettled(controller)
-        let afterSpacer = controller.currentViewport(listView)
-        #expect(controller.footerSpacerHeight == 0 && controller.scrollState.operation == .idle)
-        #expect(abs(listView.contentOffset.y - afterSpacer.targetOffsetForRealBottom) <= 1.5)
+        let afterReserveJump = controller.currentViewport(listView)
+        #expect(
+            controller.bottomReserveInset == 0 && listView.contentInset.bottom == 0
+                && controller.sendAnchor == nil && controller.scrollState.operation == .idle)
+        #expect(abs(listView.contentOffset.y - afterReserveJump.targetOffsetForRealBottom) <= 1.5)
     }
 
     @Test @MainActor func queuedJumpCancelsOnDragSendAndScopeSwitchAndDrainsOnFingerUp() async throws {

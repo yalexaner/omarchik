@@ -6,6 +6,7 @@ struct PasteableTextView: UIViewRepresentable {
     @Binding var text: String
     let acceptsEdits: Bool
     let maximumImages: Int
+    var resignFocusToken: Int = 0
     let onPasteStart: () -> Int
     let onImages: (Int, [Data], Bool, Int) -> Void
 
@@ -34,7 +35,12 @@ struct PasteableTextView: UIViewRepresentable {
     }
 
     func applyConfiguration(to view: ImagePasteTextView) {
-        if view.text != text { view.text = text }
+        let shouldResign = view.lastResignFocusToken.map { $0 != resignFocusToken } ?? false
+        view.lastResignFocusToken = resignFocusToken
+        if view.text != text {
+            view.text = text
+            view.invalidateIntrinsicContentSize()
+        }
         view.updatePlaceholderInsets()
         view.updatePlaceholderVisibility()
         view.isEditable = true
@@ -42,6 +48,7 @@ struct PasteableTextView: UIViewRepresentable {
         view.maximumImages = maximumImages
         view.onPasteStart = onPasteStart
         view.onImages = onImages
+        if shouldResign, view.isFirstResponder { view.resignFirstResponder() }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: ImagePasteTextView, context: Context) -> CGSize? {
@@ -87,6 +94,7 @@ final class ImagePasteTextView: UITextView {
 
     let placeholderLabel = UILabel()
     private var placeholderConstraints: PlaceholderConstraints?
+    var lastResignFocusToken: Int?
     var acceptsEdits = true
     var maximumImages = 8
     var onPasteStart: (() -> Int)?

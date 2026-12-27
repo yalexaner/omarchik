@@ -7,39 +7,38 @@ import UIKit
 
 @Suite(.serialized)
 struct TranscriptViewportAndImageStateTests {
-    @Test func settledSpacerClearRequiresRealContentPastAnchorAndZeroOffsetShift() {
-        // Short reply (realContentEndY = 300 < anchorBottomY = 780) keeps spacer intact.
+    @Test func viewportReserveInsetExtendsMaxOffsetWithoutAlteringRealBottom() {
+        // Short reply (realContentHeight = 300): reserve extends maximumOffsetY while distanceFromRealBottom stays 0.
         let shortReply = TranscriptViewport(
-            offsetY: 0, boundsHeight: 874, topInset: 116, bottomInset: 94,
-            contentHeight: 780, footerSpacerHeight: 480
+            offsetY: 0, boundsHeight: 874, topInset: 116, composerOcclusion: 94,
+            contentHeight: 300, bottomReserveInset: 480
         )
-        #expect(shortReply.realContentEndY == 300)
+        #expect(shortReply.realContentHeight == 300)
         #expect(shortReply.distanceFromRealBottom == 0)
-        #expect(!TranscriptFooterGeometry.shouldClearSpacerOnSettle(anchorBottomY: 780, viewport: shortReply))
+        #expect(shortReply.targetOffsetForRealBottom == -116)
+        #expect(shortReply.maximumOffsetY == 0)
 
-        // Long reply where user scrolled down into the spacer (unobscuredBottomY = 1_100 > realContentEndY = 1_000)
-        // must NOT clear, avoiding an upward offset clamp.
-        let scrolledIntoSpacer = TranscriptViewport(
-            offsetY: 320, boundsHeight: 874, topInset: 116, bottomInset: 94,
-            contentHeight: 1_480, footerSpacerHeight: 480
+        // Long reply scrolled into reserve: real bottom stays anchored to realContentHeight.
+        let scrolledIntoReserve = TranscriptViewport(
+            offsetY: 320, boundsHeight: 874, topInset: 116, composerOcclusion: 94,
+            contentHeight: 1_000, bottomReserveInset: 480
         )
-        #expect(scrolledIntoSpacer.realContentEndY == 1_000)
-        #expect(scrolledIntoSpacer.unobscuredBottomY == 1_100)
-        #expect(!TranscriptFooterGeometry.shouldClearSpacerOnSettle(anchorBottomY: 780, viewport: scrolledIntoSpacer))
+        #expect(scrolledIntoReserve.realContentHeight == 1_000)
+        #expect(scrolledIntoReserve.unobscuredBottomY == 1_100)
+        #expect(scrolledIntoReserve.distanceFromRealBottom == 0)
+        #expect(scrolledIntoReserve.targetOffsetForRealBottom == 220)
+        #expect(scrolledIntoReserve.maximumOffsetY == 700)
 
-        // Long reply parked at anchor (realContentEndY = 1_000 >= 780, unobscuredBottomY = 780 <= 1_000) clears safely.
-        let safeToClear = TranscriptViewport(
-            offsetY: 0, boundsHeight: 874, topInset: 116, bottomInset: 94,
-            contentHeight: 1_480, footerSpacerHeight: 480
+        // Scrolled above real bottom: distanceFromRealBottom is independent of bottomReserveInset.
+        let aboveBottom = TranscriptViewport(
+            offsetY: 120, boundsHeight: 874, topInset: 116, composerOcclusion: 94,
+            contentHeight: 1_000, bottomReserveInset: 480
         )
-        #expect(TranscriptFooterGeometry.shouldClearSpacerOnSettle(anchorBottomY: 780, viewport: safeToClear))
-        #expect(!TranscriptFooterGeometry.shouldClearSpacerOnSettle(anchorBottomY: nil, viewport: safeToClear))
-
-        let noSpacer = TranscriptViewport(
-            offsetY: 0, boundsHeight: 874, topInset: 116, bottomInset: 94,
-            contentHeight: 1_000, footerSpacerHeight: 0
-        )
-        #expect(!TranscriptFooterGeometry.shouldClearSpacerOnSettle(anchorBottomY: 780, viewport: noSpacer))
+        #expect(aboveBottom.distanceFromRealBottom == 100)
+        #expect(
+            TranscriptFooterGeometry.reserveInset(desiredUnobscuredBottomY: 780, realContentHeight: 300) == 480)
+        #expect(
+            TranscriptFooterGeometry.reserveInset(desiredUnobscuredBottomY: 780, realContentHeight: 1_000) == 0)
     }
 
     @MainActor
@@ -118,7 +117,7 @@ struct TranscriptViewportAndImageStateTests {
     }
 
     @MainActor
-    @Test func spacerSnapshotPendingConfigLaysOutCompletionAndDropsStaleScope() async throws {
+    @Test func synchronousReserveSendJumpAndScopeSwitchDrainMainSnapshotsCleanly() async throws {
         let host = TranscriptTestHost.make()
         defer { host.tearDown() }
         let (state, controller) = (host.state, host.controller)
@@ -135,31 +134,28 @@ struct TranscriptViewportAndImageStateTests {
         controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat))
         try await TranscriptTestHost.awaitSettled(controller)
 
-        // 1) beginLocalSendAnchor with same-scope pendingConfig keeps spacer layout and anchor bottom accurate.
+        // 1) beginLocalSendAnchor sets reserve synchronously without a spacer snapshot; same-scope updates keep anchor.
         let intent2 = TranscriptTestHost.makeSendIntent(turn2)
         controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat, intent: intent2))
-        #expect(controller.isApplyingSnapshot)
+        #expect(controller.bottomReserveInset > 0 && controller.sendAnchor?.rowID == turn2.presentationID)
         var sendingChat = chat
         sendingChat.sending = true
         controller.apply(
             TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: sendingChat, intent: intent2))
-        #expect(controller.pendingConfig?.scopeKey == "c1::s1")
         try await TranscriptTestHost.awaitSettled(controller)
-        #expect(controller.footerSpacerHeight > 0 && controller.spacerAnchor != nil)
+        #expect(controller.bottomReserveInset > 0 && controller.sendAnchor?.rowID == turn2.presentationID)
 
-        // 2) performJumpToBottom with same-scope pendingConfig lays out deleted spacer before computing offset.
+        // 2) performJumpToBottom clears reserve synchronously and lands at targetOffsetForRealBottom.
         controller.requestJumpToBottom()
-        #expect(controller.isApplyingSnapshot)
-        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat))
-        #expect(controller.pendingConfig?.scopeKey == "c1::s1")
         try await TranscriptTestHost.awaitSettled(controller)
         let afterJump = controller.currentViewport(listView)
-        #expect(controller.footerSpacerHeight == 0)
+        #expect(controller.bottomReserveInset == 0 && listView.contentInset.bottom == 0 && controller.sendAnchor == nil)
         #expect(abs(listView.contentOffset.y - afterJump.targetOffsetForRealBottom) <= 1.0)
 
-        // 3) Scope switch during applySpacerSnapshot drops stale completion and switches scope cleanly.
-        var staleCompletionRan = false
-        controller.applySpacerSnapshot(height: 240) { staleCompletionRan = true }
+        // 3) Scope switch during an in-flight main-section snapshot drops stale scope and resets reserve cleanly.
+        var expandedChat = chat
+        expandedChat.messages.append(ChatMessage(role: "user", id: "u3", content: [.text("Trigger snapshot")]))
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: expandedChat))
         #expect(controller.isApplyingSnapshot)
         var otherChat = Chat()
         otherChat.hasCompletedInitialLoad = true
@@ -167,7 +163,7 @@ struct TranscriptViewportAndImageStateTests {
         controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s2", state: state, chat: otherChat))
         #expect(controller.pendingConfig?.scopeKey == "c1::s2")
         try await TranscriptTestHost.awaitSettled(controller)
-        #expect(!staleCompletionRan && controller.lastScopeKey == "c1::s2")
+        #expect(controller.lastScopeKey == "c1::s2" && controller.bottomReserveInset == 0)
     }
 
     @MainActor
@@ -339,14 +335,15 @@ struct TranscriptViewportAndImageStateTests {
         try await TranscriptTestHost.awaitSettled(controller)
         #expect(controller.scrollState.operation == .idle)
         #expect(
-            controller.footerSpacerHeight > 0 && controller.spacerAnchor?.rowID == turn2.presentationID
-                && controller.spacerAnchor?.sendGeneration == controller.scrollState.userInteractionGeneration
+            controller.bottomReserveInset > 0 && controller.sendAnchor?.rowID == turn2.presentationID
+                && controller.sendAnchor?.sendGeneration == controller.scrollState.userInteractionGeneration
         )
 
         chat.removeLocalTurn(draftID: turn2.draftID)
         controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: chat))
         try await TranscriptTestHost.awaitSettled(controller)
-        #expect(controller.footerSpacerHeight == 0 && controller.spacerAnchor == nil)
+        #expect(
+            controller.bottomReserveInset == 0 && listView.contentInset.bottom == 0 && controller.sendAnchor == nil)
         #expect(controller.dataSource?.snapshot().sectionIdentifiers == [.main])
         #expect(abs(listView.contentOffset.y - (-listView.adjustedContentInset.top)) <= 1.0)
     }

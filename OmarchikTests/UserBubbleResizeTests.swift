@@ -25,7 +25,7 @@ extension TranscriptDeviceLayoutTests {
         controller.apply(
             ChatTranscriptCollectionView(
                 scopeKey: "c1::s1", chat: chat, isConnected: isConnected, hasMeasuredComposerInset: true,
-                composerInset: 60, restingComposerInset: nil, pendingLocalSendIntent: nil,
+                composerInset: 60, pendingLocalSendIntent: nil,
                 reduceMotion: reduceMotion, uiState: state, loadImage: { _, _, _ in Data() },
                 onOpenImage: { _ in }, onSelectText: onSelectText, onLoadEarlier: {},
                 onRefresh: {}, onConsumeLocalSendIntent: { _ in }
