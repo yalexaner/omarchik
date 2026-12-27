@@ -89,7 +89,7 @@ extension TranscriptDeviceLayoutTests {
         mountedHost.controller.updateWindowKeyboardTracking()
         #expect(
             mountedHost.controller.keyboardState.isLayoutShortened
-                && !mountedHost.controller.keyboardState.canRetireSpacer)
+                && mountedHost.controller.keyboardState.isVisibleOrTransitioning)
         #expect((mountedHost.controller.keyboardState.restingBoundsHeight ?? 0) >= 699)
 
         let host = TranscriptTestHost.make()
@@ -98,7 +98,7 @@ extension TranscriptDeviceLayoutTests {
         let listView = try #require(controller.collectionView)
 
         var chat = TranscriptTestHost.makeTwoTurnChat()
-        host.apply(chat: chat, resting: 60)
+        host.apply(chat: chat)
         try await host.awaitFullySettled()
         host.openKeyboard()
 
@@ -107,21 +107,21 @@ extension TranscriptDeviceLayoutTests {
         chat.upsertLocalTurn(turn2)
         chat.messages.append(
             ChatMessage(role: "assistant", id: "a2", content: [.text(reply)], runId: "d2", stopReason: "stop"))
-        host.apply(chat: chat, resting: 60, intent: TranscriptTestHost.makeSendIntent(turn2))
+        host.apply(chat: chat, intent: TranscriptTestHost.makeSendIntent(turn2))
         try await host.awaitFullySettled()
         let offsetBeforeHide = listView.contentOffset.y
 
         host.postWillChange(from: 306, to: 0)
-        #expect(controller.footerSpacerHeight > 100)
+        #expect(controller.bottomReserveInset > 100 && listView.contentInset.bottom > 100)
         host.postDidChange(to: 0)
         try await host.awaitFullySettled()
-        #expect(controller.keyboardState.isLayoutShortened && controller.spacerAnchor?.rowID == turn2.presentationID)
-        #expect(controller.footerSpacerHeight > 100 && (controller.keyboardState.restingBoundsHeight ?? 0) >= 699)
+        #expect(controller.keyboardState.isLayoutShortened && controller.sendAnchor?.rowID == turn2.presentationID)
+        #expect(controller.bottomReserveInset > 100 && (controller.keyboardState.restingBoundsHeight ?? 0) >= 699)
 
         host.setHeight(700)
         #expect(abs(listView.contentOffset.y - offsetBeforeHide) <= 1.0)
         try await host.awaitFullySettled()
-        #expect(controller.spacerAnchor?.rowID == turn2.presentationID && controller.footerSpacerHeight > 100)
+        #expect(controller.sendAnchor?.rowID == turn2.presentationID && controller.bottomReserveInset > 100)
         #expect(abs((try TranscriptTestHost.rowTopOffset(rowID: turn2.presentationID, in: controller)) - 12) <= 1.0)
     }
 
@@ -132,7 +132,7 @@ extension TranscriptDeviceLayoutTests {
         let listView = try #require(controller.collectionView)
 
         var chat = TranscriptTestHost.makeTwoTurnChat()
-        host.apply(chat: chat, resting: 60)
+        host.apply(chat: chat)
         try await host.awaitFullySettled()
         host.openKeyboard()
 
@@ -142,7 +142,7 @@ extension TranscriptDeviceLayoutTests {
         let tallPreamble = (1...24).map { "Temporary tool preamble line \($0) growing tall." }.joined(separator: "\n")
         run.apply(TranscriptTestHost.makeDeltaEvent("d2", seq: 1, text: tallPreamble))
         chat.run = run
-        host.apply(chat: chat, resting: 60, intent: TranscriptTestHost.makeSendIntent(turn2))
+        host.apply(chat: chat, intent: TranscriptTestHost.makeSendIntent(turn2))
         try await host.awaitFullySettled()
         let turnID = try #require(controller.lastItemIDs.last)
         let markdown = state.markdownPresentation(for: ChatTranscriptUIState.scopedKey(rowID: turnID, child: "prose-0"))
@@ -157,7 +157,7 @@ extension TranscriptDeviceLayoutTests {
 
         run.apply(TranscriptTestHost.makeDeltaEvent("d2", seq: 2, text: "", replace: true))
         chat.run = run
-        host.apply(chat: chat, resting: 60)
+        host.apply(chat: chat)
         try await host.awaitFullySettled()
         #expect(abs((try TranscriptTestHost.rowTopOffset(rowID: turn2.presentationID, in: controller)) - 12) <= 1.0)
 
@@ -166,7 +166,7 @@ extension TranscriptDeviceLayoutTests {
         run.apply(TranscriptTestHost.makeFinalEvent("d2", seq: 3, message: shortFinal))
         chat.run = nil
         chat.messages.append(shortFinal)
-        host.apply(chat: chat, resting: 60)
+        host.apply(chat: chat)
         try await TranscriptTestHost.waitUntil {
             markdown.displayedSource?.text == "Short final." && markdown.displayedIsSettled
         }
@@ -182,7 +182,7 @@ extension TranscriptDeviceLayoutTests {
         let listView = try #require(controller.collectionView)
 
         var chat = TranscriptTestHost.makeTwoTurnChat()
-        host.apply(chat: chat, resting: 60)
+        host.apply(chat: chat)
         try await host.awaitFullySettled()
 
         let turn2 = LocalUserTurn(draftID: "d2", text: "Turn two direct short final", imagePreviews: [])
@@ -192,7 +192,7 @@ extension TranscriptDeviceLayoutTests {
             separator: "\n")
         run.apply(TranscriptTestHost.makeDeltaEvent("d2", seq: 1, text: tallPreamble))
         chat.run = run
-        host.apply(chat: chat, resting: 60, intent: TranscriptTestHost.makeSendIntent(turn2))
+        host.apply(chat: chat, intent: TranscriptTestHost.makeSendIntent(turn2))
         try await host.awaitFullySettled()
         let turnID = try #require(controller.lastItemIDs.last)
         let markdown = state.markdownPresentation(for: ChatTranscriptUIState.scopedKey(rowID: turnID, child: "prose-0"))
@@ -212,16 +212,112 @@ extension TranscriptDeviceLayoutTests {
         run.apply(TranscriptTestHost.makeFinalEvent("d2", seq: 3, message: shortFinal))
         chat.run = nil
         chat.messages.append(shortFinal)
-        host.apply(chat: chat, resting: 60)
-        #expect(controller.spacerAnchor?.rowID == turn2.presentationID)
+        host.apply(chat: chat)
+        #expect(controller.sendAnchor?.rowID == turn2.presentationID)
 
         try await TranscriptTestHost.waitUntil {
-            markdown.displayedSource?.text == "Short final." && markdown.displayedIsSettled
+            listView.layoutIfNeeded()
+            let height = (try? TranscriptTestHost.rowHeight(rowID: turnID, in: controller)) ?? tallHeight
+            return markdown.displayedSource?.text == "Short final." && markdown.displayedIsSettled
+                && height < tallHeight - 200
         }
         try await host.awaitFullySettled()
         listView.layoutIfNeeded()
         #expect((try TranscriptTestHost.rowHeight(rowID: turnID, in: controller)) < tallHeight - 200)
-        #expect(controller.spacerAnchor?.rowID == turn2.presentationID && controller.footerSpacerHeight > 100)
+        #expect(controller.sendAnchor?.rowID == turn2.presentationID && controller.bottomReserveInset > 100)
         #expect(abs((try TranscriptTestHost.rowTopOffset(rowID: turn2.presentationID, in: controller)) - 12) <= 1.0)
+    }
+
+    @Test @MainActor func explicitUserBubbleAndDisclosureResizesReconcileAnchoredTurnTwoReserve() async throws {
+        let host = TranscriptTestHost.make(makeKey: true)
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
+        let listView = try #require(controller.collectionView)
+        let (userRowID, turnID) = try await mountAnchoredCollapsibleTurnTwo(on: host, listView: listView)
+        let userCellID = ChatTranscriptViewController.CellID.row(scope: "c1::s1", id: userRowID)
+        let turnCellID = ChatTranscriptViewController.CellID.row(scope: "c1::s1", id: turnID)
+        let (initialReserve, initialAnchorOffset) = (controller.bottomReserveInset, listView.contentOffset.y)
+        #expect(initialReserve > 150)
+        #expect(abs((try TranscriptTestHost.rowTopOffset(rowID: userRowID, in: controller)) - 12) <= 1.0)
+
+        // (a1/b1) User bubble expand reduces reserve immediately; collapse preflights and holds 12-pt anchor.
+        controller.animateUserBubbleResize(rowID: userCellID)
+        try assertExpandedReserveMatchesMeasured(
+            controller: controller, listView: listView, userRowID: userRowID, initialReserve: initialReserve)
+        try assertCollapsePreflightsAndHoldsAnchor(
+            host: host, userRowID: userRowID, initialReserve: initialReserve, initialAnchorOffset: initialAnchorOffset
+        ) { controller.animateUserBubbleResize(rowID: userCellID) }
+
+        // (a2/b2) Disclosure expand reduces reserve immediately; collapse preflights and holds 12-pt anchor.
+        controller.animateRowResize(rowID: turnCellID) { state.toggleCompletedExpanded(turnID: turnID) }
+        try assertExpandedReserveMatchesMeasured(
+            controller: controller, listView: listView, userRowID: userRowID, initialReserve: initialReserve)
+        try assertCollapsePreflightsAndHoldsAnchor(
+            host: host, userRowID: userRowID, initialReserve: initialReserve, initialAnchorOffset: initialAnchorOffset
+        ) { controller.animateRowResize(rowID: turnCellID) { state.toggleCompletedExpanded(turnID: turnID) } }
+    }
+
+    @MainActor
+    private func mountAnchoredCollapsibleTurnTwo(
+        on host: TranscriptTestHost, listView: UICollectionView
+    ) async throws -> (userRowID: String, turnID: String) {
+        var chat = TranscriptTestHost.makeTwoTurnChat(lines: 10)
+        host.apply(chat: chat)
+        try await host.awaitFullySettled()
+        let longPrompt = (1...24).map { "Collapsible Turn 2 prompt line \($0) with enough detail to grow tall." }
+            .joined(separator: "\n")
+        let longThinking = (1...22).map { "Detailed work step \($0) expanding assistant disclosure height." }
+            .joined(separator: "\n")
+        let turn2 = LocalUserTurn(draftID: "d2", text: longPrompt, imagePreviews: [])
+        chat.upsertLocalTurn(turn2)
+        host.apply(chat: chat, intent: TranscriptTestHost.makeSendIntent(turn2))
+        try await host.awaitFullySettled()
+        chat.messages += [
+            ChatMessage(role: "user", id: "u2", content: [.text(longPrompt)], idempotencyKey: "d2:user"),
+            ChatMessage(
+                role: "assistant", id: "a2", content: [.thinking(longThinking), .text("Brief final.")],
+                runId: "d2", stopReason: "stop"
+            )
+        ]
+        chat.localTurns = []
+        host.apply(chat: chat)
+        try await host.awaitFullySettled()
+        listView.layoutIfNeeded()
+        return (turn2.presentationID, try #require(host.controller.lastItemIDs.last))
+    }
+
+    @MainActor
+    private func assertExpandedReserveMatchesMeasured(
+        controller: ChatTranscriptViewController, listView: UICollectionView,
+        userRowID: String, initialReserve: CGFloat
+    ) throws {
+        listView.layoutIfNeeded()
+        let measured = try #require(controller.measuredSendTarget(rowID: userRowID, in: listView))
+        #expect(controller.bottomReserveInset < initialReserve - 150)
+        #expect(abs(controller.bottomReserveInset - measured.neededReserve) <= 1.0)
+        let viewport = controller.currentViewport(listView)
+        let expectedMax = max(viewport.targetOffsetForRealBottom, measured.targetOffset)
+        #expect(abs(viewport.maximumOffsetY - expectedMax) <= 1.5)
+    }
+
+    @MainActor
+    private func assertCollapsePreflightsAndHoldsAnchor(
+        host: TranscriptTestHost, userRowID: String, initialReserve: CGFloat,
+        initialAnchorOffset: CGFloat, collapse: () -> Void
+    ) throws {
+        let controller = host.controller
+        let listView = try #require(controller.collectionView)
+        var maxDrift: CGFloat = 0
+        let observer = listView.observe(\.contentOffset, options: [.new]) { _, change in
+            guard let offsetY = change.newValue?.y else { return }
+            MainActor.assumeIsolated { maxDrift = max(maxDrift, abs(offsetY - initialAnchorOffset)) }
+        }
+        collapse()
+        observer.invalidate()
+        listView.layoutIfNeeded()
+        let measured = try #require(controller.measuredSendTarget(rowID: userRowID, in: listView))
+        #expect(maxDrift <= 1.0 && abs(controller.bottomReserveInset - measured.neededReserve) <= 1.0)
+        #expect(abs(controller.bottomReserveInset - initialReserve) <= 1.5)
+        #expect(abs((try TranscriptTestHost.rowTopOffset(rowID: userRowID, in: controller)) - 12) <= 1.0)
     }
 }

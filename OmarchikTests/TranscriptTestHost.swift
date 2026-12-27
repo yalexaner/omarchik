@@ -110,7 +110,6 @@ struct TranscriptTestHost {
         scope: String = "c1::s1",
         chat: Chat,
         composerInset: CGFloat = 60,
-        resting: CGFloat? = nil,
         intent: LocalSendIntent? = nil,
         reduceMotion: Bool = true,
         onSelectText: @escaping (String) -> Void = { _ in },
@@ -118,26 +117,20 @@ struct TranscriptTestHost {
     ) {
         controller.apply(
             Self.makeConfig(
-                scope: scope, state: state, chat: chat, composerInset: composerInset, resting: resting,
+                scope: scope, state: state, chat: chat, composerInset: composerInset,
                 intent: intent, reduceMotion: reduceMotion, onSelectText: onSelectText, onConsume: onConsume
             ))
     }
 
     func awaitSettled(
-        includeSpacerReconcile: Bool = false,
-        includeTerminalAndPassive: Bool = false,
+        includePassiveFlush: Bool = false,
         until extra: () -> Bool = { true }
     ) async throws {
-        try await Self.awaitSettled(
-            controller,
-            includeSpacerReconcile: includeSpacerReconcile,
-            includeTerminalAndPassive: includeTerminalAndPassive,
-            until: extra
-        )
+        try await Self.awaitSettled(controller, includePassiveFlush: includePassiveFlush, until: extra)
     }
 
     func awaitFullySettled() async throws {
-        try await awaitSettled(includeSpacerReconcile: true, includeTerminalAndPassive: true)
+        try await awaitSettled(includePassiveFlush: true)
     }
 
     static func makeConfig(
@@ -145,7 +138,6 @@ struct TranscriptTestHost {
         state: ChatTranscriptUIState,
         chat: Chat,
         composerInset: CGFloat = 60,
-        resting: CGFloat? = nil,
         intent: LocalSendIntent? = nil,
         reduceMotion: Bool = true,
         onSelectText: @escaping (String) -> Void = { _ in },
@@ -153,7 +145,7 @@ struct TranscriptTestHost {
     ) -> ChatTranscriptCollectionView {
         ChatTranscriptCollectionView(
             scopeKey: scope, chat: chat, isConnected: true, hasMeasuredComposerInset: true,
-            composerInset: composerInset, restingComposerInset: resting,
+            composerInset: composerInset,
             pendingLocalSendIntent: intent, reduceMotion: reduceMotion, uiState: state,
             loadImage: { _, _, _ in Data() }, onOpenImage: { _ in }, onSelectText: onSelectText,
             onLoadEarlier: {}, onRefresh: {}, onConsumeLocalSendIntent: onConsume
@@ -175,8 +167,7 @@ struct TranscriptTestHost {
 
     static func awaitSettled(
         _ controller: ChatTranscriptViewController,
-        includeSpacerReconcile: Bool = false,
-        includeTerminalAndPassive: Bool = false,
+        includePassiveFlush: Bool = false,
         until extra: () -> Bool = { true }
     ) async throws {
         try await waitUntil {
@@ -185,15 +176,10 @@ struct TranscriptTestHost {
                 && controller.nextPendingConfig == nil && controller.scheduledApplyTask == nil
                 && controller.sendDispatchTask == nil && extra()
             guard base else { return false }
-            if includeSpacerReconcile {
-                guard controller.spacerReconcileTask == nil, !controller.needsSpacerAnchorReconcile else {
+            if includePassiveFlush {
+                guard controller.passiveFlush.pendingRows.isEmpty, controller.passiveFlush.flushTask == nil else {
                     return false
                 }
-            }
-            if includeTerminalAndPassive {
-                guard controller.pendingTerminalAnchorRowIDs.isEmpty, controller.terminalAnchorSettleTask == nil,
-                    controller.passiveFlush.pendingRows.isEmpty, controller.passiveFlush.flushTask == nil
-                else { return false }
             }
             return true
         }

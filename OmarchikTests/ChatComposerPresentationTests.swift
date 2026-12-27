@@ -66,9 +66,7 @@ struct ChatComposerPresentationTests {
         let binding = Binding(get: { draft }, set: { draft = $0 })
         let makeRepresentable: (Bool) -> PasteableTextView = { acceptsEdits in
             PasteableTextView(
-                text: binding,
-                acceptsEdits: acceptsEdits,
-                maximumImages: 8,
+                text: binding, acceptsEdits: acceptsEdits, maximumImages: 8,
                 onPasteStart: {
                     pasteStarts += 1
                     return 0
@@ -95,12 +93,10 @@ struct ChatComposerPresentationTests {
         view.paste(nil)
         #expect(view.text == "Hello" && draft == "Hello" && pasteStarts == 0)
 
-        // Non-keyboard mutations (undo, Writing Tools) are reverted back to parent.text when !acceptsEdits.
         view.text = "Mutated"
         coordinator.textViewDidChange(view)
         #expect(view.text == "Hello" && draft == "Hello")
 
-        // Re-enabling acceptsEdits restores normal editing and paste availability.
         let unlocked = makeRepresentable(true)
         coordinator.parent = unlocked
         unlocked.applyConfiguration(to: view)
@@ -110,6 +106,35 @@ struct ChatComposerPresentationTests {
         view.text = "Hello!"
         coordinator.textViewDidChange(view)
         #expect(draft == "Hello!")
+    }
+
+    @MainActor
+    @Test func pasteableTextViewResignsFocusOnlyOnResignTokenIncrement() {
+        var draft = "Hello"
+        let binding = Binding(get: { draft }, set: { draft = $0 })
+        let makeRepresentable: (Int) -> PasteableTextView = { token in
+            PasteableTextView(
+                text: binding, acceptsEdits: true, maximumImages: 8, resignFocusToken: token,
+                onPasteStart: { 0 }, onImages: { _, _, _, _ in }
+            )
+        }
+        let hostVC = UIViewController()
+        let view = ImagePasteTextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44))
+        hostVC.view.addSubview(view)
+        let window = TranscriptTestHost.attachToWindow(hostVC)
+        defer {
+            window?.isHidden = true
+            window?.rootViewController = nil
+        }
+
+        makeRepresentable(0).applyConfiguration(to: view)
+        #expect(view.becomeFirstResponder() && view.isFirstResponder)
+        makeRepresentable(0).applyConfiguration(to: view)
+        #expect(view.isFirstResponder)
+
+        draft = ""
+        makeRepresentable(1).applyConfiguration(to: view)
+        #expect(!view.isFirstResponder && view.text.isEmpty)
     }
 
     @MainActor
@@ -238,7 +263,7 @@ struct ChatComposerPresentationTests {
     }
 
     @MainActor
-    @Test(.timeLimit(.minutes(1))) func spacerSnapshotDrainPrefersScheduledConfigOverPendingConfig() async throws {
+    @Test(.timeLimit(.minutes(1))) func mainSnapshotDrainPrefersScheduledConfigOverPendingConfig() async throws {
         let host = TranscriptTestHost.make()
         defer { host.tearDown() }
         let (state, controller) = (host.state, host.controller)
@@ -246,6 +271,8 @@ struct ChatComposerPresentationTests {
         var initial = Chat()
         initial.hasCompletedInitialLoad = true
         initial.messages = [ChatMessage(role: "user", id: "u1", content: [.text("One")])]
+        var inFlight = initial
+        inFlight.messages.append(ChatMessage(role: "user", id: "u1b", content: [.text("In-flight")]))
         var older = initial
         older.messages.append(ChatMessage(role: "assistant", id: "a1", content: [.text("Two")], runId: "r1"))
         var newer = older
@@ -258,34 +285,22 @@ struct ChatComposerPresentationTests {
         try await TranscriptTestHost.awaitSettled(controller)
         #expect(controller.lastItemIDs.count == 1)
 
-        // Same-scope newer scheduleApply behind pendingConfig preserves completion and applies newer.
-        var sawSameScopeCompletion = false
-        var sawScheduledDuringCompletion = false
-        controller.applySpacerSnapshot(height: 120) {
-            sawSameScopeCompletion = true
-            sawScheduledDuringCompletion = controller.scheduledConfig != nil
-        }
+        // Same-scope newer scheduleApply behind pendingConfig during a real main snapshot wins and applies newer.
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: inFlight))
         #expect(controller.isApplyingSnapshot)
         controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: older))
-        let sameScopeHold = Task { @MainActor in _ = try? await Task.sleep(for: .seconds(30)) }
-        defer { sameScopeHold.cancel() }
-        controller.scheduledApplyTask = sameScopeHold
+        #expect(controller.pendingConfig?.scopeKey == "c1::s1")
         controller.scheduleApply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: newer))
+        #expect(controller.scheduledConfig?.scopeKey == "c1::s1")
         try await TranscriptTestHost.awaitSettled(controller)
-        #expect(sawSameScopeCompletion && sawScheduledDuringCompletion)
-        #expect(sameScopeHold.isCancelled && controller.lastScopeKey == "c1::s1" && controller.lastItemIDs.count == 3)
+        #expect(controller.lastScopeKey == "c1::s1" && controller.lastItemIDs.count == 3)
 
-        // Cross-scope newer scheduleApply behind same-scope pendingConfig aborts completion and switches scope.
-        var sawCrossScopeCompletion = false
-        controller.applySpacerSnapshot(height: 0) { sawCrossScopeCompletion = true }
+        // Cross-scope newer scheduleApply behind same-scope pendingConfig during a real main snapshot switches scope.
+        controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: initial))
         #expect(controller.isApplyingSnapshot)
         controller.apply(TranscriptTestHost.makeConfig(scope: "c1::s1", state: state, chat: older))
-        let crossScopeHold = Task { @MainActor in _ = try? await Task.sleep(for: .seconds(30)) }
-        defer { crossScopeHold.cancel() }
-        controller.scheduledApplyTask = crossScopeHold
         controller.scheduleApply(TranscriptTestHost.makeConfig(scope: "c1::s2", state: state, chat: otherScope))
         try await TranscriptTestHost.awaitSettled(controller)
-        #expect(!sawCrossScopeCompletion && crossScopeHold.isCancelled)
         #expect(controller.lastScopeKey == "c1::s2" && controller.lastItemIDs.count == 1)
     }
 

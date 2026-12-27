@@ -5,7 +5,6 @@ struct ChatComposerView: View {
     let session: ChatSession
     let store: ChatStore
     let diagnostics: any DiagnosticsSink
-    var onRestingHeightChange: (CGFloat) -> Void = { _ in }
 
     @State private var text = ""
     @State private var images: [DraftImage] = []
@@ -15,7 +14,6 @@ struct ChatComposerView: View {
     @State private var importing = false
     @State private var pendingPastes = 0
     @State private var draftGeneration = 0
-    @State private var composerHeight: CGFloat?
     @Namespace private var composerGlassNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -30,15 +28,6 @@ struct ChatComposerView: View {
             }
         }
         .background { composerBackdrop }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            (proxy.size.height * 2).rounded() / 2
-        } action: { height in
-            composerHeight = height
-            if isAtRestingExtent { onRestingHeightChange(height) }
-        }
-        .onChange(of: isAtRestingExtent) { _, resting in
-            if resting, let composerHeight { onRestingHeightChange(composerHeight) }
-        }
         .onChange(of: selection) { _, selected in
             guard !selected.isEmpty, !importing else { return }
             Task { await importPhotos(selected) }
@@ -101,6 +90,7 @@ struct ChatComposerView: View {
             text: Binding(get: { text }, set: { updateText($0, sending: chat.sending) }),
             acceptsEdits: !chat.sending,
             maximumImages: maximumDraftImages,
+            resignFocusToken: draftGeneration,
             onPasteStart: {
                 pendingPastes += 1
                 return draftGeneration
@@ -139,13 +129,6 @@ struct ChatComposerView: View {
     }
 
     private var shouldShowComposer: Bool { composerState.shouldShowComposer }
-
-    private var isAtRestingExtent: Bool {
-        let chat = store.chat(session.key)
-        let fallback = chat.messages.isEmpty ? nil : chat.historyError
-        let hasNotice = (sendError ?? chat.error ?? chat.activeAbortError ?? fallback) != nil
-        return shouldShowComposer && text.isEmpty && images.isEmpty && !hasNotice
-    }
 
     private var offlineFooter: some View {
         Text("Offline · Read-only")
@@ -192,26 +175,26 @@ struct ChatComposerView: View {
                 .regular.interactive()
             }
 
-        return Button {
-            if isRunning {
-                Task { await store.abort(session: session.key) }
-            } else {
-                Task { await send() }
+        return Image(systemName: isRunning ? "stop.fill" : "arrow.up")
+            .font(.body.weight(.semibold))
+            .foregroundStyle(isRunning || enabled ? .white : .secondary)
+            .contentTransition(.identity)
+            .accessibilityHidden(true)
+            .frame(width: 44, height: 44)
+            .overlay {
+                ComposerActionButton(label: isRunning ? "Stop" : "Send", isEnabled: enabled) {
+                    if isRunning {
+                        Task { await store.abort(session: session.key) }
+                    } else {
+                        Task { await send() }
+                    }
+                }
             }
-        } label: {
-            Image(systemName: isRunning ? "stop.fill" : "arrow.up")
-                .font(.body.weight(.semibold))
-                .foregroundStyle(isRunning || enabled ? .white : .secondary)
-                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
-                .frame(width: 44, height: 44)
-                .contentShape(.circle)
-        }
-        .accessibilityLabel(isRunning ? "Stop" : "Send")
-        .buttonStyle(.plain)
-        .glassEffect(glass, in: .circle)
-        .glassEffectID("composerAction", in: composerGlassNamespace)
-        .disabled(!enabled)
-        .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: isRunning)
+            .contentShape(.circle)
+            .glassEffect(glass, in: .circle)
+            .glassEffectID("composerAction", in: composerGlassNamespace)
+            .disabled(!enabled)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: isRunning)
     }
 
     private var canSend: Bool {
@@ -289,6 +272,35 @@ struct ChatComposerView: View {
         }
         addImages(result, origin: .file, sending: store.chat(session.key).sending)
         if !result.isEmpty, result.count < selected.count { sendError = "Some selected photos couldn’t be opened." }
+    }
+}
+
+private struct ComposerActionButton: UIViewRepresentable {
+    let label: String
+    let isEnabled: Bool
+    let action: @MainActor () -> Void
+
+    final class Coordinator: NSObject {
+        var action: @MainActor () -> Void
+        init(action: @escaping @MainActor () -> Void) { self.action = action }
+        @MainActor @objc func handleTap() { action() }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(action: action) }
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .system)
+        button.backgroundColor = .clear
+        button.addTarget(context.coordinator, action: #selector(Coordinator.handleTap), for: .primaryActionTriggered)
+        button.accessibilityLabel = label
+        button.isEnabled = isEnabled
+        return button
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        context.coordinator.action = action
+        button.accessibilityLabel = label
+        button.isEnabled = isEnabled
     }
 }
 

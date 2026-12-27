@@ -7,7 +7,6 @@ struct ChatTranscriptScrollView: View {
     let isConnected: Bool
     let hasMeasuredComposerInset: Bool
     let composerInset: CGFloat
-    var restingComposerInset: CGFloat?
     let pendingLocalSendIntent: LocalSendIntent?
     let uiState: ChatTranscriptUIState
     let loadImage: ChatImageFetch
@@ -26,7 +25,6 @@ struct ChatTranscriptScrollView: View {
             isConnected: isConnected,
             hasMeasuredComposerInset: hasMeasuredComposerInset,
             composerInset: composerInset,
-            restingComposerInset: restingComposerInset,
             pendingLocalSendIntent: pendingLocalSendIntent,
             reduceMotion: reduceMotion,
             uiState: uiState,
@@ -88,16 +86,13 @@ extension ChatTranscriptViewController {
     typealias PendingJump = TranscriptPendingJump
     typealias SendTarget = TranscriptSendTarget
     typealias QueuedSendIntent = TranscriptQueuedSendIntent
-    typealias SpacerAnchor = TranscriptSpacerAnchor
+    typealias SendAnchor = TranscriptSendAnchor
 
     func makeLayout() -> UICollectionViewLayout {
         var listConfig = UICollectionLayoutListConfiguration(appearance: .plain)
         listConfig.showsSeparators = false
         listConfig.backgroundColor = .clear
-        let layout = TranscriptCompositionalLayout { [weak self] sectionIndex, environment in
-            if self?.dataSource?.sectionIdentifier(for: sectionIndex) == .spacer {
-                return Self.makeSpacerSection(estimatedHeight: self?.footerSpacerHeight ?? 1)
-            }
+        let layout = TranscriptCompositionalLayout { _, environment in
             let section = NSCollectionLayoutSection.list(using: listConfig, layoutEnvironment: environment)
             section.interGroupSpacing = 18
             section.contentInsets = NSDirectionalEdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16)
@@ -208,6 +203,7 @@ extension ChatTranscriptViewController {
             return
         }
         passiveFlush.pendingRows.insert(rowID)
+        passiveFlush.pendingMeasuredHeights[rowID] = measuredHeight
         schedulePassiveRowFlushIfNeeded()
     }
 
@@ -235,9 +231,12 @@ extension ChatTranscriptViewController {
         guard !isTornDown, !isApplyingSnapshot, nextPendingConfig == nil else { return }
         let dirtyRows = passiveFlush.pendingRows
         guard !dirtyRows.isEmpty else { return }
+        let measuredHeights = passiveFlush.pendingMeasuredHeights
         passiveFlush.pendingRows.removeAll()
+        passiveFlush.pendingMeasuredHeights.removeAll()
         guard let listView = collectionView else { return }
 
+        preflightUntouchedRowShrinkIfNeeded(dirtyRows: dirtyRows, measuredHeights: measuredHeights, in: listView)
         var flushedEntries: [(CellID, IndexPath)] = []
         UIView.performWithoutAnimation {
             for cellID in dirtyRows where !isAnimatingExplicitResize(rowID: cellID) {
@@ -252,8 +251,8 @@ extension ChatTranscriptViewController {
             invalidateStaleRowLayouts(at: flushedEntries, in: listView)
         }
         if !flushedEntries.isEmpty {
-            pruneSettledTerminalRows(flushedRowIDs: dirtyRows, in: listView)
-            reconcileOrClearAfterPassiveFlush(in: listView)
+            reconcileBottomReserveIfNeeded(in: listView, alignUntouchedAnchor: true)
+            clampOffsetToLegalMaximumIfNeeded(in: listView)
             updateReturnButtonVisibility()
         }
     }
@@ -265,6 +264,7 @@ extension ChatTranscriptViewController {
             if let deferredHeight = passiveFlush.deferredDuringExplicitResize.removeValue(forKey: rowID) {
                 enqueuePassiveRowFlush(rowID: rowID, measuredHeight: deferredHeight)
             }
+            if let listView = collectionView { reconcileExplicitResizeReserve(in: listView) }
         } else {
             passiveFlush.explicitResizeCounts[rowID] = remaining
         }
@@ -325,9 +325,11 @@ extension ChatTranscriptViewController {
         in listView: UICollectionView, target: UserBubbleRevealTarget,
         isExpanding: Bool, userCell: TranscriptUserCell?
     ) {
+        if !isExpanding { preflightExplicitResizeShrinkIfNeeded(rowID: target.rowID, in: listView) }
         listView.performBatchUpdates(nil)
         userCell?.commitToggleVisualLayout()
         listView.layoutIfNeeded()
+        reconcileExplicitResizeReserve(in: listView, alignUntouchedAnchor: !isExpanding)
         guard isExpanding, !isTornDown, lastScopeKey == target.scopeKey,
             scrollState.userInteractionGeneration == target.interactionGeneration,
             !scrollState.isUserDragging, !listView.isDragging, !listView.isTracking,
@@ -370,18 +372,22 @@ extension ChatTranscriptViewController {
     }
 
     private func runRowResizeBatchUpdate(in listView: UICollectionView, rowID: CellID) {
+        preflightExplicitResizeShrinkIfNeeded(rowID: rowID, in: listView)
+        let applyBatch = {
+            listView.performBatchUpdates(nil)
+            listView.layoutIfNeeded()
+            self.reconcileExplicitResizeReserve(in: listView, alignUntouchedAnchor: true)
+        }
         if reduceMotion {
-            UIView.performWithoutAnimation { listView.performBatchUpdates(nil) }
+            UIView.performWithoutAnimation(applyBatch)
             finishExplicitResize(rowID: rowID)
             updateReturnButtonVisibility()
             return
         }
         UIView.animate(
             withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.92, initialSpringVelocity: 0,
-            options: [.beginFromCurrentState, .allowUserInteraction]
-        ) {
-            listView.performBatchUpdates(nil)
-        } completion: { [weak self] _ in
+            options: [.beginFromCurrentState, .allowUserInteraction], animations: applyBatch
+        ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.isTornDown else { return }
                 self.finishExplicitResize(rowID: rowID)

@@ -5,22 +5,25 @@ import UIKit
 @testable import Omarchik
 
 struct TranscriptPerformanceTests {
-    @Test func viewportDistanceFromRealBottomExcludesFooterAndMatchesUIKitInsets() {
-        // Reproduces the v1.2 210 pt inset bug coordinates with UIKit bounds (874) and adjusted bottom inset (94).
+    @Test func viewportDistanceFromRealBottomExcludesReserveAndMatchesUIKitInsets() {
+        // Reproduces the v1.2 210 pt inset bug coordinates with UIKit bounds (874) and composer occlusion (94).
         let atBottom = TranscriptViewport(
-            offsetY: 3_931, boundsHeight: 874, topInset: 116, bottomInset: 94,
-            contentHeight: 4_711, footerSpacerHeight: 0
+            offsetY: 3_931, boundsHeight: 874, topInset: 116, composerOcclusion: 94,
+            contentHeight: 4_711, bottomReserveInset: 0
         )
         #expect(atBottom.distanceFromRealBottom == 0)
         #expect(atBottom.targetOffsetForRealBottom == 3_931)
+        #expect(atBottom.maximumOffsetY == 3_931)
 
-        // Footer spacer height never counts toward distanceFromRealBottom.
-        let withFooter = TranscriptViewport(
-            offsetY: 3_931, boundsHeight: 874, topInset: 116, bottomInset: 94,
-            contentHeight: 5_211, footerSpacerHeight: 500
+        // Bottom reserve inset extends maximumOffsetY without affecting realContentHeight or distanceFromRealBottom.
+        let withReserve = TranscriptViewport(
+            offsetY: 3_931, boundsHeight: 874, topInset: 116, composerOcclusion: 94,
+            contentHeight: 4_711, bottomReserveInset: 500
         )
-        #expect(withFooter.realContentEndY == 4_711)
-        #expect(withFooter.distanceFromRealBottom == 0)
+        #expect(withReserve.realContentHeight == 4_711)
+        #expect(withReserve.distanceFromRealBottom == 0)
+        #expect(withReserve.targetOffsetForRealBottom == 3_931)
+        #expect(withReserve.maximumOffsetY == 4_431)
     }
 
     @Test func returnButtonHysteresisAndEmptyGuard() {
@@ -204,19 +207,21 @@ struct TranscriptPerformanceTests {
         controller.teardown()
     }
 
-    @Test func footerGeometryComputesSendToTopTargetAndSpacerHeight() {
+    @Test func footerGeometryComputesSendToTopTargetAndReserveInset() {
         // Turn 1 send at top of viewport resolves to minimumOffsetY (-topInset).
         let turn1Target = TranscriptFooterGeometry.sendToTopTargetOffset(anchorMinY: 12, topInset: 116)
         #expect(turn1Target == -116)
 
-        // Turn 2+ send below prior turns computes exact trailing spacer for desiredUnobscuredBottomY.
+        // Turn 2+ send below prior turns computes exact trailing reserve inset for desiredUnobscuredBottomY.
         let turn2Target = TranscriptFooterGeometry.sendToTopTargetOffset(anchorMinY: 220, topInset: 116)
         #expect(turn2Target == 92)
         let desiredBottom = turn2Target + 874 - 94
         #expect(
-            TranscriptFooterGeometry.spacerHeight(desiredUnobscuredBottomY: desiredBottom, realContentEndY: 300) == 572)
+            TranscriptFooterGeometry.reserveInset(desiredUnobscuredBottomY: desiredBottom, realContentHeight: 300)
+                == 572)
         #expect(
-            TranscriptFooterGeometry.spacerHeight(desiredUnobscuredBottomY: desiredBottom, realContentEndY: 900) == 0)
+            TranscriptFooterGeometry.reserveInset(desiredUnobscuredBottomY: desiredBottom, realContentHeight: 900)
+                == 0)
     }
 
     @Test(arguments: [false, true])

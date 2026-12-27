@@ -36,9 +36,12 @@ extension TranscriptDeviceLayoutTests {
         func sample(_ scrollView: UIScrollView? = nil, offsetY: CGFloat? = nil) {
             guard let scrollView = scrollView ?? listView else { return }
             let minOffset = -scrollView.adjustedContentInset.top
+            let layoutHeight = (scrollView as? UICollectionView)?.collectionViewLayout.collectionViewContentSize.height
+            let contentHeight =
+                layoutHeight.map { min(scrollView.contentSize.height, $0) } ?? scrollView.contentSize.height
             let maxOffset = max(
                 minOffset,
-                scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
+                contentHeight - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
             )
             let currentY = offsetY ?? scrollView.contentOffset.y
             let clampedExpected = min(expectedOffset, maxOffset)
@@ -47,7 +50,7 @@ extension TranscriptDeviceLayoutTests {
                 maxUnexpectedJump = jump
                 lastJumpSummary =
                     "jump=\(jump) y=\(currentY) exp=\(expectedOffset) max=\(maxOffset) "
-                    + "h=\(scrollView.contentSize.height)"
+                    + "h=\(contentHeight)"
             }
         }
 
@@ -81,7 +84,7 @@ extension TranscriptDeviceLayoutTests {
         fixture.run.apply(TranscriptTestHost.makeFinalEvent("r2", seq: 50, message: overlayFinal))
         fixture.chat.run = nil
         fixture.chat.recordFinishedReply(fixture.run)
-        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: fixture.chat, resting: 60))
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: fixture.chat))
         let pendingHeight = try await waitForNaturalSettledRowLayout(
             controller, listView: listView, fixture: fixture, text: pendingBody, minimumHeight: fixture.liveHeight + 10
         )
@@ -102,7 +105,7 @@ extension TranscriptDeviceLayoutTests {
         )
         fixture.chat.messages += [work, finalRow]
         fixture.chat.reconcileFinishedReplies()
-        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: fixture.chat, resting: 60))
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: fixture.chat))
         _ = try await waitForNaturalSettledRowLayout(
             controller, listView: listView, fixture: fixture, text: committedBody, minimumHeight: pendingHeight + 10
         )
@@ -147,7 +150,7 @@ extension TranscriptDeviceLayoutTests {
         fixture.run.apply(TranscriptTestHost.makeFinalEvent("d2", seq: 3, message: finalMsg))
         fixture.chat.run = nil
         fixture.chat.recordFinishedReply(fixture.run)
-        host.apply(chat: fixture.chat, resting: 60)
+        host.apply(chat: fixture.chat)
         try await TranscriptTestHost.waitUntil {
             listView.layoutIfNeeded()
             let height = listView.layoutAttributesForItem(at: fixture.path)?.frame.height ?? fixture.tallHeight
@@ -156,7 +159,9 @@ extension TranscriptDeviceLayoutTests {
                 && host.controller.passiveFlush.flushTask == nil
         }
         try await host.awaitFullySettled()
+        listView.layoutIfNeeded()
         tracker.sample(listView)
+        assertZeroReserveAndLegalMaxOffset(on: host.controller, listView: listView)
 
         let echoedUser = ChatMessage(
             role: "user", id: "u2", content: [.text(fixture.turn.text)], timestamp: 10_000, idempotencyKey: "d2:user"
@@ -164,20 +169,32 @@ extension TranscriptDeviceLayoutTests {
         fixture.chat.messages += [echoedUser, finalMsg]
         fixture.chat.reconcileLocalTurns(authoritativeTail: true, inFlightRunID: nil)
         fixture.chat.reconcileFinishedReplies()
-        host.apply(chat: fixture.chat, resting: 60)
+        host.apply(chat: fixture.chat)
         try await host.awaitFullySettled()
         listView.layoutIfNeeded()
         tracker.sample(listView)
 
         let diag =
             "\(tracker.lastJumpSummary) endY=\(listView.contentOffset.y) "
-            + "endH=\(listView.contentSize.height) spacer=\(host.controller.footerSpacerHeight)"
-        withKnownIssue(
-            "Phase 2 repro (b4743418): shrinking straddling terminal cell strands contentOffset.y",
-            isIntermittent: true
-        ) { #expect(tracker.maxUnexpectedJump <= 2, "\(diag)") }
+            + "endH=\(listView.contentSize.height) reserve=\(host.controller.bottomReserveInset)"
+        #expect(tracker.maxUnexpectedJump <= 2, "\(diag)")
+        assertZeroReserveAndLegalMaxOffset(on: host.controller, listView: listView)
         #expect(!fixture.markdown.elements.isEmpty && fixture.markdown.displayedIsSettled)
         #expect(fixture.markdown.displayedSource?.text == shortFinalText)
+    }
+
+    @MainActor
+    private func assertZeroReserveAndLegalMaxOffset(
+        on controller: ChatTranscriptViewController, listView: UICollectionView
+    ) {
+        let rawMax = max(
+            -listView.adjustedContentInset.top,
+            listView.contentSize.height - listView.bounds.height + listView.adjustedContentInset.bottom
+        )
+        let viewport = controller.currentViewport(listView)
+        #expect(controller.bottomReserveInset == 0 && listView.contentInset.bottom == 0)
+        #expect(abs(rawMax - viewport.targetOffsetForRealBottom) <= 0.5)
+        #expect(listView.contentOffset.y <= rawMax + 0.5)
     }
 
     @MainActor
@@ -185,21 +202,21 @@ extension TranscriptDeviceLayoutTests {
         on host: TranscriptTestHost, listView: UICollectionView
     ) async throws -> AnchoredLiveFixture {
         var chat = TranscriptTestHost.makeTwoTurnChat(lines: 10)
-        host.apply(chat: chat, resting: 60)
+        host.apply(chat: chat)
         try await host.awaitFullySettled()
 
         let turn2 = LocalUserTurn(draftID: "d2", text: "Turn 2 combined natural layout", imagePreviews: [])
         chat.upsertLocalTurn(turn2)
-        host.apply(chat: chat, resting: 60, intent: TranscriptTestHost.makeSendIntent(turn2))
+        host.apply(chat: chat, intent: TranscriptTestHost.makeSendIntent(turn2))
         try await host.awaitFullySettled()
-        #expect(host.controller.footerSpacerHeight > 0 && host.controller.spacerAnchor?.rowID == turn2.presentationID)
+        #expect(host.controller.bottomReserveInset > 0 && host.controller.sendAnchor?.rowID == turn2.presentationID)
 
         let tallLive = (0..<24).map { "Live streaming paragraph \($0) extending well past viewport." }
             .joined(separator: "\n\n")
         var run = StreamingReply(id: "d2")
         run.apply(TranscriptTestHost.makeDeltaEvent("d2", seq: 1, text: tallLive))
         chat.run = run
-        host.apply(chat: chat, resting: 60)
+        host.apply(chat: chat)
         let turnID = try #require(host.controller.lastItemIDs.last)
         let path = try #require(host.controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: turnID)))
         let markdown = host.state.markdownPresentation(
@@ -246,10 +263,8 @@ extension TranscriptDeviceLayoutTests {
             ChatMessage(
                 role: "user", id: "u2", content: [.text("Turn 2")], timestamp: 10_000, idempotencyKey: "r2:user"))
         chat.run = run
-        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, resting: 60))
-        try await TranscriptTestHost.awaitSettled(
-            controller, includeSpacerReconcile: true, includeTerminalAndPassive: true
-        )
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller, includePassiveFlush: true)
         let turnID = try #require(controller.lastItemIDs.last)
         let path = try #require(controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: turnID)))
         let markdown = state.markdownPresentation(for: ChatTranscriptUIState.scopedKey(rowID: turnID, child: "prose-0"))
@@ -277,9 +292,7 @@ extension TranscriptDeviceLayoutTests {
                 && height >= minimumHeight && !controller.isApplyingSnapshot
                 && controller.passiveFlush.pendingRows.isEmpty && controller.passiveFlush.flushTask == nil
         }
-        try await TranscriptTestHost.awaitSettled(
-            controller, includeSpacerReconcile: true, includeTerminalAndPassive: true
-        )
+        try await TranscriptTestHost.awaitSettled(controller, includePassiveFlush: true)
         listView.layoutIfNeeded()
         return try #require(listView.layoutAttributesForItem(at: fixture.path)?.frame.height)
     }

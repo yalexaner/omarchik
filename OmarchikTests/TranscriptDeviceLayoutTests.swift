@@ -388,7 +388,7 @@ struct TranscriptDeviceLayoutTests {
             #expect(controller.lastItemIDs.last == rowID && echoedHeight > fourHeight + 8)
             #expect(abs(echoedHeight - collapsedWithChevron) <= 1.5)
         }
-        let view = TranscriptViewport(offsetY: 100, boundsHeight: 600, bottomInset: 60, contentHeight: 1_200)
+        let view = TranscriptViewport(offsetY: 100, boundsHeight: 600, composerOcclusion: 60, contentHeight: 1_200)
         #expect(
             TranscriptBubbleRevealGeometry.targetOffsetY(
                 bubbleMinY: 400, bubbleMaxY: 600, viewport: view, isReturnButtonVisible: true, returnButtonHeight: 64

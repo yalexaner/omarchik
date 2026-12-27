@@ -30,7 +30,7 @@ struct TerminalContinuityTests {
                 ChatMessage(
                     role: "user", id: "u2", content: [.text("T2")], timestamp: 10_000, idempotencyKey: "r-cont:user"))
             chat.run = run
-            host.apply(chat: chat, resting: 60)
+            host.apply(chat: chat)
             try await host.awaitFullySettled()
             turnID = try #require(host.controller.lastItemIDs.last)
             path = try #require(host.controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: turnID)))
@@ -156,7 +156,7 @@ struct TerminalContinuityTests {
 
         mounted.run.apply(delta("r-cont", seq: 40, text: "", replace: true))
         mounted.chat.run = mounted.run
-        mounted.host.apply(chat: mounted.chat, resting: 60)
+        mounted.host.apply(chat: mounted.chat)
         try await TranscriptTestHost.waitUntil { mounted.clock.activeCount == 1 }
         mounted.listView.layoutIfNeeded()
         mounted.sample()
@@ -168,7 +168,7 @@ struct TerminalContinuityTests {
         mounted.run.apply(terminalEvt("r-cont", seq: 41, msg: assistantMsg("a-cont", "r-cont", aggText, stamp: 93_000)))
         mounted.chat.run = nil
         mounted.chat.recordFinishedReply(mounted.run)
-        mounted.host.apply(chat: mounted.chat, resting: 60)
+        mounted.host.apply(chat: mounted.chat)
         try await mounted.waitSettled(text: pendingBody)
         let pending = try mounted.currentTurn()
         #expect(mounted.clock.cancelledCount == 1 && mounted.clock.activeCount == 0)
@@ -181,7 +181,7 @@ struct TerminalContinuityTests {
             runId: "r-cont", stopReason: "toolUse")
         mounted.chat.messages += [work, assistantMsg("a-cont", "r-cont", committedBody, stamp: 93_000)]
         mounted.chat.reconcileFinishedReplies()
-        mounted.host.apply(chat: mounted.chat, resting: 60)
+        mounted.host.apply(chat: mounted.chat)
         try await mounted.waitSettled(text: committedBody)
         #expect(mounted.markdown.resetToken == resetToken && mounted.maxDrift <= 2, "\(mounted.summary)")
     }

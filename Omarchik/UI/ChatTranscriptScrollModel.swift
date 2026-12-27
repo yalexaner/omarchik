@@ -2,13 +2,12 @@ import CoreGraphics
 import Foundation
 import UIKit
 
-enum TranscriptSection: Hashable, Sendable { case main, spacer }
+enum TranscriptSection: Hashable, Sendable { case main }
 
 enum TranscriptCellID: Hashable, Sendable {
     case loadEarlier(scope: String)
     case emptyState(scope: String)
     case row(scope: String, id: String)
-    case spacer(scope: String)
 }
 
 struct TranscriptPrependAnchor: Sendable {
@@ -26,8 +25,8 @@ struct TranscriptPendingJump: Equatable, Sendable {
 struct TranscriptSendTarget: Sendable {
     let targetOffset: CGFloat
     let desiredBottomY: CGFloat
-    let spacerHeight: CGFloat
-    let retainsSpacerAnchor: Bool
+    let neededReserve: CGFloat
+    let retainsSendAnchor: Bool
 }
 
 struct TranscriptQueuedSendIntent: Sendable {
@@ -130,7 +129,7 @@ enum TranscriptBubbleRevealGeometry {
         guard viewport.isLaidOut, bubbleMaxY > bubbleMinY else { return nil }
         let unobscuredMinY = viewport.offsetY + viewport.topInset
         let unobscuredMaxY = viewport.unobscuredBottomY
-        let reservesPill = isReturnButtonVisible || viewport.realContentEndY > unobscuredMaxY + 0.5
+        let reservesPill = isReturnButtonVisible || viewport.realContentHeight > unobscuredMaxY + 0.5
         let effectivePill = max(pillHeight, returnButtonHeight)
         let bottomClearance = reservesPill ? (verticalMargin + effectivePill + verticalMargin) : verticalMargin
         let visibleTop = unobscuredMinY + verticalMargin
@@ -155,6 +154,7 @@ enum TranscriptBubbleRevealGeometry {
 @MainActor
 struct PassiveRowFlushState {
     var pendingRows: Set<TranscriptCellID> = []
+    var pendingMeasuredHeights: [TranscriptCellID: CGFloat] = [:]
     var deferredDuringExplicitResize: [TranscriptCellID: CGFloat] = [:]
     var flushTask: Task<Void, Never>?
     var explicitResizeCounts: [TranscriptCellID: Int] = [:]
@@ -163,6 +163,7 @@ struct PassiveRowFlushState {
         flushTask?.cancel()
         flushTask = nil
         pendingRows.removeAll()
+        pendingMeasuredHeights.removeAll()
         deferredDuringExplicitResize.removeAll()
         explicitResizeCounts.removeAll()
     }
@@ -172,32 +173,36 @@ struct TranscriptViewport: Equatable, Sendable {
     let offsetY: CGFloat
     let boundsHeight: CGFloat
     let topInset: CGFloat
-    let bottomInset: CGFloat
+    let composerOcclusion: CGFloat
     let contentHeight: CGFloat
-    let footerSpacerHeight: CGFloat
+    let bottomReserveInset: CGFloat
 
     init(
         offsetY: CGFloat,
         boundsHeight: CGFloat,
         topInset: CGFloat = 0,
-        bottomInset: CGFloat = 0,
+        composerOcclusion: CGFloat = 0,
         contentHeight: CGFloat,
-        footerSpacerHeight: CGFloat = 0
+        bottomReserveInset: CGFloat = 0
     ) {
         self.offsetY = offsetY
         self.boundsHeight = boundsHeight
         self.topInset = topInset
-        self.bottomInset = bottomInset
+        self.composerOcclusion = max(0, composerOcclusion)
         self.contentHeight = contentHeight
-        self.footerSpacerHeight = max(0, footerSpacerHeight)
+        self.bottomReserveInset = max(0, bottomReserveInset)
     }
 
-    var realContentEndY: CGFloat { max(0, contentHeight - footerSpacerHeight) }
-    var unobscuredBottomY: CGFloat { offsetY + boundsHeight - bottomInset }
-    var distanceFromRealBottom: CGFloat { max(0, realContentEndY - unobscuredBottomY) }
+    var realContentHeight: CGFloat { max(0, contentHeight) }
+    var unobscuredBottomY: CGFloat { offsetY + boundsHeight - composerOcclusion }
+    var distanceFromRealBottom: CGFloat { max(0, realContentHeight - unobscuredBottomY) }
     var minimumOffsetY: CGFloat { -topInset }
-    var maximumOffsetY: CGFloat { max(minimumOffsetY, contentHeight - (boundsHeight - bottomInset)) }
-    var targetOffsetForRealBottom: CGFloat { max(minimumOffsetY, realContentEndY - (boundsHeight - bottomInset)) }
+    var maximumOffsetY: CGFloat {
+        max(minimumOffsetY, realContentHeight + bottomReserveInset - (boundsHeight - composerOcclusion))
+    }
+    var targetOffsetForRealBottom: CGFloat {
+        max(minimumOffsetY, realContentHeight - (boundsHeight - composerOcclusion))
+    }
     var isLaidOut: Bool { boundsHeight > 1 && contentHeight > 0 }
 }
 
@@ -208,17 +213,9 @@ enum TranscriptFooterGeometry {
         max(-topInset, anchorMinY - topInset - topAnchorPadding)
     }
 
-    static func spacerHeight(desiredUnobscuredBottomY: CGFloat, realContentEndY: CGFloat) -> CGFloat {
-        guard realContentEndY > 0 else { return 0 }
-        return max(0, desiredUnobscuredBottomY - realContentEndY)
-    }
-
-    static func shouldClearSpacerOnSettle(
-        anchorBottomY: CGFloat?,
-        viewport: TranscriptViewport
-    ) -> Bool {
-        guard viewport.isLaidOut, viewport.footerSpacerHeight > 0, let anchorBottomY else { return false }
-        return viewport.realContentEndY >= anchorBottomY && viewport.unobscuredBottomY <= viewport.realContentEndY
+    static func reserveInset(desiredUnobscuredBottomY: CGFloat, realContentHeight: CGFloat) -> CGFloat {
+        guard realContentHeight > 0 else { return 0 }
+        return max(0, desiredUnobscuredBottomY - realContentHeight)
     }
 }
 
