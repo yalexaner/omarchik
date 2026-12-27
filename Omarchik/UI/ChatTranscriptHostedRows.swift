@@ -7,9 +7,7 @@ struct TranscriptHostedRow: View {
     let uiState: ChatTranscriptUIState
     let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
-    let onSelectText: ((String) -> Void)?
     let onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void
-    let onUserBubbleResize: (UserBubbleResizeRequest) -> Void
     var onPassiveHeightChange: (CGFloat) -> Void = { _ in }
     var isAnimatingExplicitResize: () -> Bool = { false }
 
@@ -18,8 +16,8 @@ struct TranscriptHostedRow: View {
             if let box = uiState.box(for: rowID) {
                 TranscriptObservedRow(
                     box: box, uiState: uiState, loadImage: loadImage, onOpenImage: onOpenImage,
-                    onSelectText: onSelectText, onAnimatedRowResize: onAnimatedRowResize,
-                    onUserBubbleResize: onUserBubbleResize, onPassiveHeightChange: onPassiveHeightChange
+                    onAnimatedRowResize: onAnimatedRowResize,
+                    onPassiveHeightChange: onPassiveHeightChange
                 )
                 .id(rowID)
             }
@@ -37,9 +35,7 @@ private struct TranscriptObservedRow: View {
     let uiState: ChatTranscriptUIState
     let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
-    let onSelectText: ((String) -> Void)?
     let onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void
-    let onUserBubbleResize: (UserBubbleResizeRequest) -> Void
     let onPassiveHeightChange: (CGFloat) -> Void
     @State private var lastMeasuredHeight: CGFloat?
 
@@ -58,14 +54,8 @@ private struct TranscriptObservedRow: View {
 
     @ViewBuilder private var rowContent: some View {
         switch box.item {
-        case .user(let id, let message):
-            UserMessageView(
-                message: message, isConnected: box.isConnected,
-                loadImage: loadImage, onOpenImage: onOpenImage,
-                onSelectText: onSelectText, onUserBubbleResize: onUserBubbleResize,
-                rowID: id, uiState: uiState
-            )
-            .id(id)
+        case .user:
+            EmptyView()
         case .assistantTurn(let turn):
             AssistantTurnView(
                 turn: turn, isConnected: box.isConnected,
@@ -84,6 +74,7 @@ private struct TranscriptObservedRow: View {
 
 extension ChatTranscriptViewController {
     func configureDataSource(for listView: UICollectionView) {
+        let userReg = makeUserRegistration()
         let rowReg = makeRowRegistration()
         let headerReg = makeHeaderRegistration()
         let emptyReg = makeEmptyRegistration()
@@ -98,7 +89,10 @@ extension ChatTranscriptViewController {
                 )
             case .emptyState:
                 return target.dequeueConfiguredReusableCell(using: emptyReg, for: indexPath, item: ())
-            case .row:
+            case .row(_, let rowID):
+                if case .user = self?.uiState.box(for: rowID)?.item {
+                    return target.dequeueConfiguredReusableCell(using: userReg, for: indexPath, item: cellID)
+                }
                 return target.dequeueConfiguredReusableCell(using: rowReg, for: indexPath, item: cellID)
             case .spacer:
                 return target.dequeueConfiguredReusableCell(
@@ -107,6 +101,19 @@ extension ChatTranscriptViewController {
             }
         }
         dataSource = source
+    }
+
+    private func makeUserRegistration() -> UICollectionView.CellRegistration<TranscriptUserCell, CellID> {
+        UICollectionView.CellRegistration { [weak self] cell, _, cellID in
+            guard let self, case .row(_, let rowID) = cellID,
+                let box = self.uiState.box(for: rowID), case .user(_, let message) = box.item
+            else { return }
+            cell.backgroundConfiguration = .clear()
+            cell.configure(
+                cellID: cellID, message: message, isConnected: box.isConnected,
+                isExpanded: self.uiState.isUserBubbleExpanded(rowID: rowID), in: self
+            )
+        }
     }
 
     private func makeRowRegistration() -> UICollectionView.CellRegistration<TranscriptRowCell, CellID> {
@@ -118,20 +125,12 @@ extension ChatTranscriptViewController {
                 rootView: TranscriptHostedRow(
                     rowID: rowID, uiState: self.uiState,
                     loadImage: self.loadImage, onOpenImage: self.onOpenImage,
-                    onSelectText: { [weak self] text in self?.onSelectText?(text) },
                     onAnimatedRowResize: { [weak self] mutation in
                         guard let self else {
                             mutation()
                             return
                         }
                         self.animateRowResize(rowID: cellID, mutation: mutation)
-                    },
-                    onUserBubbleResize: { [weak self] request in
-                        guard let self else {
-                            request.runImmediate()
-                            return
-                        }
-                        self.animateUserBubbleResize(rowID: cellID, request: request)
                     },
                     onPassiveHeightChange: { [weak self] height in
                         self?.enqueuePassiveRowFlush(rowID: cellID, measuredHeight: height)

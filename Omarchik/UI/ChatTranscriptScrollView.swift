@@ -270,11 +270,21 @@ extension ChatTranscriptViewController {
         }
     }
 
-    func animateUserBubbleResize(rowID: CellID, request: UserBubbleResizeRequest) {
+    func animateUserBubbleResize(rowID: CellID) {
+        guard case .row(_, let itemID) = rowID else { return }
+        let isExpanding = !uiState.isUserBubbleExpanded(rowID: itemID)
         guard !isTornDown, !isApplyingSnapshot, let listView = collectionView, listView.window != nil,
             let indexPath = dataSource?.indexPath(for: rowID)
         else {
-            request.runImmediate()
+            uiState.toggleUserBubbleExpanded(rowID: itemID)
+            if let listView = collectionView, let path = dataSource?.indexPath(for: rowID) {
+                if let userCell = materializedCell(for: rowID, at: path, in: listView) as? TranscriptUserCell {
+                    UIView.performWithoutAnimation {
+                        userCell.prepareForToggle(isExpanded: isExpanding)
+                        userCell.layoutIfNeeded()
+                    }
+                }
+            }
             return
         }
         passiveFlush.pendingRows.remove(rowID)
@@ -283,58 +293,50 @@ extension ChatTranscriptViewController {
         let target = UserBubbleRevealTarget(
             rowID: rowID, scopeKey: lastScopeKey, interactionGeneration: scrollState.userInteractionGeneration
         )
-        if request.isExpanding { prependAnchor = nil }
+        if isExpanding { prependAnchor = nil }
+        let userCell = materializedCell(for: rowID, at: indexPath, in: listView) as? TranscriptUserCell
+        uiState.toggleUserBubbleExpanded(rowID: itemID)
+        userCell?.prepareForToggle(isExpanded: isExpanding, deferVisualLayout: !reduceMotion)
 
+        let applyLayout = {
+            self.applyUserBubbleToggleLayout(
+                in: listView, target: target, isExpanding: isExpanding, userCell: userCell
+            )
+        }
         if reduceMotion {
-            request.mutate(false)
-            flushCellLayout(rowID: rowID, at: indexPath, in: listView)
-            UIView.performWithoutAnimation {
-                applyUserBubbleBatch(in: listView, target: target, request: request, onBatchComplete: nil)
-            }
+            UIView.performWithoutAnimation(applyLayout)
             finishExplicitResize(rowID: rowID)
-            request.onComplete()
             updateReturnButtonVisibility()
             return
         }
-
-        let barrier = ResizeCompletionBarrier(expected: 3) { [weak self] in
-            guard let self, !self.isTornDown else { return }
-            self.finishExplicitResize(rowID: rowID)
-            request.onComplete()
-            self.updateReturnButtonVisibility()
-        }
-        withAnimation(.snappy(duration: 0.22), completionCriteria: .removed) {
-            request.mutate(true)
-        } completion: {
-            Task { @MainActor in barrier.arrive() }
-        }
-        flushCellLayout(rowID: rowID, at: indexPath, in: listView)
-        UIView.animate(.snappy(duration: 0.22)) {
-            applyUserBubbleBatch(
-                in: listView, target: target, request: request, onBatchComplete: { barrier.arrive() }
-            )
-        } completion: {
-            Task { @MainActor in barrier.arrive() }
+        UIView.animate(
+            withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.92, initialSpringVelocity: 0,
+            options: [.beginFromCurrentState, .allowUserInteraction], animations: applyLayout
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, !self.isTornDown else { return }
+                self.finishExplicitResize(rowID: rowID)
+                self.updateReturnButtonVisibility()
+            }
         }
     }
 
-    private func applyUserBubbleBatch(
-        in listView: UICollectionView,
-        target: UserBubbleRevealTarget,
-        request: UserBubbleResizeRequest,
-        onBatchComplete: (@MainActor () -> Void)?
+    private func applyUserBubbleToggleLayout(
+        in listView: UICollectionView, target: UserBubbleRevealTarget,
+        isExpanding: Bool, userCell: TranscriptUserCell?
     ) {
-        listView.performBatchUpdates(nil) { _ in
-            if let onBatchComplete { Task { @MainActor in onBatchComplete() } }
-        }
+        listView.performBatchUpdates(nil)
+        userCell?.commitToggleVisualLayout()
         listView.layoutIfNeeded()
-        guard request.isExpanding, !isTornDown, lastScopeKey == target.scopeKey,
+        guard isExpanding, !isTornDown, lastScopeKey == target.scopeKey,
             scrollState.userInteractionGeneration == target.interactionGeneration,
             !scrollState.isUserDragging, !listView.isDragging, !listView.isTracking,
-            let indexPath = dataSource?.indexPath(for: target.rowID),
-            let attrs = listView.layoutAttributesForItem(at: indexPath)
+            let resolvedPath = dataSource?.indexPath(for: target.rowID),
+            let attrs = listView.layoutAttributesForItem(at: resolvedPath)
         else { return }
-        let clampedOffset = min(max(0, request.textBubbleTopOffset), max(0, attrs.frame.height - 1))
+        let clampedOffset = min(
+            max(0, userCell?.textBubbleTopOffset(forWidth: attrs.frame.width) ?? 0), max(0, attrs.frame.height - 1)
+        )
         let pillHeight =
             returnButton.bounds.height > 0 ? returnButton.bounds.height : returnButton.intrinsicContentSize.height
         guard
