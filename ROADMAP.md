@@ -1,6 +1,6 @@
 # Omarchik — Roadmap
 
-Each phase uses small, reviewable Conventional Commits. The v1.2 revisions require `just lint`, `just format-check`, `just build`, `just test`, and `just ipa`.
+Each phase uses small, reviewable Conventional Commits. The v1.3 revisions require `just lint`, `just format-check`, `just build`, `just test`, and `just ipa`.
 
 ## Phase 0 — Project scaffold & CI
 
@@ -70,11 +70,19 @@ The implementation checkboxes indicate code present in the checkout. Physical iP
 - [ ] Verify keyboard streaming, cold chat open, scroll behavior, gallery paging and zoom, and lock/unlock on a physical iPhone.
 - [ ] Re-sign and install the v1.2 IPA. Re-approve device pairing and complete the owner’s Dec 16–19 Dreaming backfill after merge.
 
-## Phase 7 — Deferred follow-ups
+## Phase 7 — v1.3 transcript reliability, send-to-top & streaming polish
+
+- [x] Distinguish `AUTH_SCOPE_MISMATCH` (`Scope Upgrade Required`) with Settings upgrade guidance, coordinate origin-scoped pending replacement markers with offline cache eligibility, and acquire only request-scoped `AuthToken` for challenge/sign/send while clearing actor bootstrap memory on validated bootstrap `hello-ok` (even on missing/empty token or save failure).
+- [x] Fix `ChatStore.open` / `restoreTranscript` race via open-generation + baseline-applied merging, and add memory-only optimistic local user turns with stable presentation IDs and explicit send outcomes.
+- [x] Replace SwiftUI transcript scrolling with a UIKit diffable `UICollectionView` (`UIHostingConfiguration` rows), hoisted `ChatTranscriptUIState`, borderless Liquid Glass soft edges, measured composer insets, zero-jump prepend anchoring, and cancellable manual-reading scroll policy.
+- [x] Add cancellable send-to-top viewport anchoring with shrink-safe footer spacer retirement, composer-origin local send cell float (with Reduce Motion bypass), centered Liquid Glass `"Scroll to bottom"` pill (`48 pt` / `20 pt` hysteresis), and Send ↔ Stop Liquid Glass morph.
+- [x] Add incremental prefix-freezing GFM Markdown with recursive `ElementID` rebasing, fence-closed `HighlightSwift` eligibility, live delimiter buffering with cancellable deadlines, word/cluster-paced streaming reveal (`StreamingRevealClock` + `TextRenderer`), and consolidated collapsible user message bubbles.
+- [ ] Physical iOS 27 iPhone acceptance pass for v1.3 (scroll/blank timing, soft edges, interactive keyboard dismissal, send-to-top float feel, streaming reveal pacing, VoiceOver, and scope-upgrade flow).
+
+## Phase 8 — Deferred follow-ups
 
 - [ ] Home-first launch into `agent:main:main` with secondary Chats sheet.
 - [ ] Compaction boundary dividers in the transcript.
 - [ ] Inline exec approval UI (`operator.approvals`).
-
 - [ ] Live reasoning and tools redesign, follow-up steer and queue, chat info and management controls.
-- [ ] QR and Bonjour pairing, multilingual voice-to-text, paced streaming reveal, and send-to-top viewport anchoring.
+- [ ] QR and Bonjour pairing, and multilingual voice-to-text.
