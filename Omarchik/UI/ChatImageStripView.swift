@@ -69,7 +69,6 @@ struct ChatImagePreviews {
     init(_ images: [ChatImageAttachment] = []) { update(images) }
 
     var isEmpty: Bool { attachments.isEmpty && bytes.isEmpty }
-    var storedAttachmentCount: Int { attachments.count }
 
     mutating func update(_ images: [ChatImageAttachment]) {
         let remoteOnly = images.filter {

@@ -361,22 +361,6 @@ struct ChatTurnPresentationTests {
         #expect(uiState.isCompletedExpanded(turnID: turnID))
         uiState.toggleToolExpanded(key: toolKey)
         #expect(uiState.isToolExpanded(key: toolKey))
-
-        // Verify views accept default onAnimatedRowResize and custom callbacks cleanly.
-        var selectedText: String?
-        let userView = UserMessageView(
-            message: user, onSelectText: { selectedText = $0 }, rowID: userID, uiState: uiState
-        )
-        userView.onSelectText?("Long prompt")
-        #expect(selectedText == "Long prompt")
-        var resized = false
-        userView.onAnimatedRowResize { resized = true }
-        #expect(resized)
-
-        let standaloneView = StandaloneMessageView(message: tool, rowID: "st1", uiState: uiState)
-        var standaloneResized = false
-        standaloneView.onAnimatedRowResize { standaloneResized = true }
-        #expect(standaloneResized)
     }
 
     @Test func resolveFinalIgnoresOperationalNoticeOverlay() {

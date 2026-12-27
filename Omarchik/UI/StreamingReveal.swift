@@ -72,10 +72,6 @@ struct StreamingRevealClock: Equatable, Sendable {
         spans.removeAll()
     }
 
-    func isFading(at now: TimeInterval) -> Bool {
-        spans.contains { now - $0.startTime + Self.epsilon < fadeDuration }
-    }
-
     func latestFinishTime(at now: TimeInterval) -> TimeInterval? {
         activeSpans(at: now).map { $0.startTime + fadeDuration }.max()
     }

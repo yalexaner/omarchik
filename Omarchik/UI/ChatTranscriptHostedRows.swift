@@ -9,7 +9,7 @@ struct TranscriptHostedRow: View {
     let onOpenImage: ((PresentedChatImage) -> Void)?
     let onSelectText: ((String) -> Void)?
     let onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void
-    var onUserBubbleResize: ((UserBubbleResizeRequest) -> Void)?
+    let onUserBubbleResize: (UserBubbleResizeRequest) -> Void
     var onPassiveHeightChange: (CGFloat) -> Void = { _ in }
     var isAnimatingExplicitResize: () -> Bool = { false }
 
@@ -39,7 +39,7 @@ private struct TranscriptObservedRow: View {
     let onOpenImage: ((PresentedChatImage) -> Void)?
     let onSelectText: ((String) -> Void)?
     let onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void
-    let onUserBubbleResize: ((UserBubbleResizeRequest) -> Void)?
+    let onUserBubbleResize: (UserBubbleResizeRequest) -> Void
     let onPassiveHeightChange: (CGFloat) -> Void
     @State private var lastMeasuredHeight: CGFloat?
 
@@ -62,8 +62,8 @@ private struct TranscriptObservedRow: View {
             UserMessageView(
                 message: message, isConnected: box.isConnected,
                 loadImage: loadImage, onOpenImage: onOpenImage,
-                onSelectText: onSelectText, onAnimatedRowResize: onAnimatedRowResize,
-                onUserBubbleResize: onUserBubbleResize, rowID: id, uiState: uiState
+                onSelectText: onSelectText, onUserBubbleResize: onUserBubbleResize,
+                rowID: id, uiState: uiState
             )
             .id(id)
         case .assistantTurn(let turn):

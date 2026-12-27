@@ -250,7 +250,6 @@ struct TranscriptViewport: Equatable, Sendable {
 
     var realContentEndY: CGFloat { max(0, contentHeight - footerSpacerHeight) }
     var unobscuredBottomY: CGFloat { offsetY + boundsHeight - bottomInset }
-    var usableHeight: CGFloat { max(0, boundsHeight - topInset - bottomInset) }
     var distanceFromRealBottom: CGFloat { max(0, realContentEndY - unobscuredBottomY) }
     var minimumOffsetY: CGFloat { -topInset }
     var maximumOffsetY: CGFloat { max(minimumOffsetY, contentHeight - (boundsHeight - bottomInset)) }

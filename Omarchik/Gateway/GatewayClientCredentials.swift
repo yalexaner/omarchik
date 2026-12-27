@@ -1,13 +1,6 @@
 import Foundation
 
 extension GatewayClient {
-    func isReplacementPending(for endpoint: GatewayEndpoint) throws -> Bool {
-        try withCredentialError {
-            try credentials.prepareInstall()
-            return try credentials.read(DeviceIdentity.pendingReplacementAccount(origin: endpoint.origin)) != nil
-        }
-    }
-
     func eligibleDeviceToken(for endpoint: GatewayEndpoint) throws -> String? {
         try withCredentialError {
             try credentials.prepareInstall()
