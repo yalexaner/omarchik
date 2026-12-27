@@ -24,7 +24,7 @@ struct TranscriptHostedRow: View {
                 .id(rowID)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
         .transaction { transaction in
             if !isAnimatingExplicitResize() { transaction.animation = nil }
         }
@@ -109,12 +109,13 @@ extension ChatTranscriptViewController {
         dataSource = source
     }
 
-    private func makeRowRegistration() -> UICollectionView.CellRegistration<UICollectionViewCell, CellID> {
+    private func makeRowRegistration() -> UICollectionView.CellRegistration<TranscriptRowCell, CellID> {
         UICollectionView.CellRegistration { [weak self] cell, _, cellID in
             guard let self, case .row(_, let rowID) = cellID else { return }
             cell.backgroundConfiguration = .clear()
-            cell.contentConfiguration = UIHostingConfiguration {
-                TranscriptHostedRow(
+            cell.configure(
+                cellID: cellID,
+                rootView: TranscriptHostedRow(
                     rowID: rowID, uiState: self.uiState,
                     loadImage: self.loadImage, onOpenImage: self.onOpenImage,
                     onSelectText: { [weak self] text in self?.onSelectText?(text) },
@@ -138,11 +139,9 @@ extension ChatTranscriptViewController {
                     isAnimatingExplicitResize: { [weak self] in
                         self?.isAnimatingExplicitResize(rowID: cellID) ?? false
                     }
-                )
-            }
-            .margins(.all, 0)
-            cell.clipsToBounds = true
-            cell.contentView.clipsToBounds = true
+                ),
+                parent: self
+            )
         }
     }
 
