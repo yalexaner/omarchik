@@ -107,7 +107,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         listView.backgroundColor = .clear
         listView.keyboardDismissMode = .interactive
         listView.alwaysBounceVertical = true
-        listView.selfSizingInvalidation = .enabledIncludingConstraints
+        listView.selfSizingInvalidation = .enabled
         listView.delegate = self
         listView.topEdgeEffect.style = .soft
         listView.bottomEdgeEffect.style = .soft
@@ -252,6 +252,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         (pendingConfig, scheduledConfig, pendingJump, queuedSendIntent) = (nil, nil, nil, nil)
         clearSpacerTracking()
         cancelActiveEntranceAnimation()
+        detachHostedRowControllers()
         setReturnButtonVisible(false, animated: false)
         prependAnchor = nil
         activeCorrectionPasses = 0

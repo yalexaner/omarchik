@@ -214,9 +214,10 @@ extension ChatTranscriptViewController {
     private func cellMatchesMeasuredHeight(rowID: CellID, measuredHeight: CGFloat) -> Bool {
         guard let listView = collectionView,
             let path = dataSource?.indexPath(for: rowID),
-            let cell = listView.cellForItem(at: path)
+            let cell = materializedCell(for: rowID, at: path, in: listView)
         else { return false }
-        return abs(cell.bounds.height - measuredHeight) < 0.5
+        let presentedHeight = cell.layer.presentation()?.bounds.height ?? cell.bounds.height
+        return abs(cell.bounds.height - measuredHeight) < 0.5 && abs(presentedHeight - measuredHeight) < 0.5
     }
 
     func schedulePassiveRowFlushIfNeeded() {
@@ -237,19 +238,20 @@ extension ChatTranscriptViewController {
         passiveFlush.pendingRows.removeAll()
         guard let listView = collectionView else { return }
 
-        var flushedAny = false
+        var flushedEntries: [(CellID, IndexPath)] = []
         UIView.performWithoutAnimation {
             for cellID in dirtyRows where !isAnimatingExplicitResize(rowID: cellID) {
-                if let path = dataSource?.indexPath(for: cellID), flushCellLayout(at: path, in: listView) {
-                    flushedAny = true
-                }
+                guard let path = dataSource?.indexPath(for: cellID),
+                    flushCellLayout(rowID: cellID, at: path, in: listView)
+                else { continue }
+                flushedEntries.append((cellID, path))
             }
-            if flushedAny {
-                listView.setNeedsLayout()
-                listView.layoutIfNeeded()
-            }
+            guard !flushedEntries.isEmpty else { return }
+            listView.setNeedsLayout()
+            listView.layoutIfNeeded()
+            invalidateStaleRowLayouts(at: flushedEntries, in: listView)
         }
-        if flushedAny {
+        if !flushedEntries.isEmpty {
             pruneSettledTerminalRows(flushedRowIDs: dirtyRows, in: listView)
             reconcileOrClearAfterPassiveFlush(in: listView)
             updateReturnButtonVisibility()
@@ -266,16 +268,6 @@ extension ChatTranscriptViewController {
         } else {
             passiveFlush.explicitResizeCounts[rowID] = remaining
         }
-    }
-
-    @discardableResult
-    private func flushCellLayout(at indexPath: IndexPath, in listView: UICollectionView) -> Bool {
-        guard let cell = listView.cellForItem(at: indexPath) else { return false }
-        cell.contentView.setNeedsLayout()
-        cell.contentView.layoutIfNeeded()
-        cell.contentView.invalidateIntrinsicContentSize()
-        cell.invalidateIntrinsicContentSize()
-        return true
     }
 
     func animateUserBubbleResize(rowID: CellID, request: UserBubbleResizeRequest) {
@@ -295,7 +287,7 @@ extension ChatTranscriptViewController {
 
         if reduceMotion {
             request.mutate(false)
-            flushCellLayout(at: indexPath, in: listView)
+            flushCellLayout(rowID: rowID, at: indexPath, in: listView)
             UIView.performWithoutAnimation {
                 applyUserBubbleBatch(in: listView, target: target, request: request, onBatchComplete: nil)
             }
@@ -316,7 +308,7 @@ extension ChatTranscriptViewController {
         } completion: {
             Task { @MainActor in barrier.arrive() }
         }
-        flushCellLayout(at: indexPath, in: listView)
+        flushCellLayout(rowID: rowID, at: indexPath, in: listView)
         UIView.animate(.snappy(duration: 0.22)) {
             applyUserBubbleBatch(
                 in: listView, target: target, request: request, onBatchComplete: { barrier.arrive() }
@@ -371,7 +363,7 @@ extension ChatTranscriptViewController {
             finishExplicitResize(rowID: rowID)
             return
         }
-        flushCellLayout(at: indexPath, in: listView)
+        flushCellLayout(rowID: rowID, at: indexPath, in: listView)
         runRowResizeBatchUpdate(in: listView, rowID: rowID)
     }
 
