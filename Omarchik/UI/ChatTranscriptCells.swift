@@ -2,7 +2,16 @@ import SwiftUI
 import UIKit
 
 @MainActor
-final class TranscriptRowCell: UICollectionViewCell {
+protocol TranscriptManagedCell: UICollectionViewCell {
+    var cellID: TranscriptCellID? { get }
+    func attachIfNeeded(to parent: UIViewController)
+    func detachHostingController()
+    func prepareForLayoutFlush()
+    func needsLayoutHeightUpdate(currentHeight: CGFloat, width: CGFloat) -> Bool
+}
+
+@MainActor
+final class TranscriptRowCell: UICollectionViewCell, TranscriptManagedCell {
     private(set) var hostingController: UIHostingController<TranscriptHostedRow>?
     private(set) var cellID: TranscriptCellID?
 
@@ -148,18 +157,42 @@ extension ChatTranscriptViewController {
     func collectionView(
         _ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath
     ) {
-        guard !isTornDown, let rowCell = cell as? TranscriptRowCell else { return }
-        rowCell.attachIfNeeded(to: self)
+        guard !isTornDown, let managed = cell as? any TranscriptManagedCell else { return }
+        managed.attachIfNeeded(to: self)
     }
 
     func detachHostedRowControllers() {
         for subview in collectionView?.subviews ?? [] {
-            (subview as? TranscriptRowCell)?.detachHostingController()
+            (subview as? any TranscriptManagedCell)?.detachHostingController()
         }
-        for child in children where child is UIHostingController<TranscriptHostedRow> {
+        for child in children {
+            guard
+                child is UIHostingController<TranscriptHostedRow>
+                    || child is UIHostingController<UserImageStripHostView>
+            else { continue }
             child.willMove(toParent: nil)
             child.viewIfLoaded?.removeFromSuperview()
             child.removeFromParent()
+        }
+    }
+
+    func refreshVisibleUserCells() {
+        guard !isTornDown, let listView = collectionView else { return }
+        let userCells = listView.subviews.compactMap { $0 as? TranscriptUserCell }
+        for userCell in userCells {
+            guard let cellID = userCell.cellID, case .row(let scope, let rowID) = cellID,
+                scope == lastScopeKey,
+                let box = uiState.box(for: rowID),
+                case .user(_, let message) = box.item
+            else { continue }
+            let changed = userCell.updateIfNeeded(
+                cellID: cellID, message: message,
+                isConnected: box.isConnected, isExpanded: uiState.isUserBubbleExpanded(rowID: rowID), in: self
+            )
+            if changed {
+                let width = userCell.bounds.width > 0 ? userCell.bounds.width : max(1, listView.bounds.width - 32)
+                enqueuePassiveRowFlush(rowID: cellID, measuredHeight: userCell.measuredHeight(forWidth: width))
+            }
         }
     }
 
@@ -167,14 +200,14 @@ extension ChatTranscriptViewController {
         for cellID: CellID, at indexPath: IndexPath, in listView: UICollectionView
     ) -> UICollectionViewCell? {
         if let cell = listView.cellForItem(at: indexPath) { return cell }
-        return listView.subviews.compactMap { $0 as? TranscriptRowCell }.first { $0.cellID == cellID }
+        return listView.subviews.compactMap { $0 as? any TranscriptManagedCell }.first { $0.cellID == cellID }
     }
 
     @discardableResult
     func flushCellLayout(rowID: CellID, at indexPath: IndexPath, in listView: UICollectionView) -> Bool {
         guard let cell = materializedCell(for: rowID, at: indexPath, in: listView) else { return false }
-        if let rowCell = cell as? TranscriptRowCell {
-            rowCell.prepareForLayoutFlush()
+        if let managed = cell as? any TranscriptManagedCell {
+            managed.prepareForLayoutFlush()
         } else {
             cell.contentView.setNeedsLayout()
             cell.contentView.layoutIfNeeded()
@@ -186,9 +219,9 @@ extension ChatTranscriptViewController {
 
     func invalidateStaleRowLayouts(at entries: [(CellID, IndexPath)], in listView: UICollectionView) {
         let stalePaths = entries.compactMap { cellID, path -> IndexPath? in
-            guard let rowCell = materializedCell(for: cellID, at: path, in: listView) as? TranscriptRowCell,
+            guard let managed = materializedCell(for: cellID, at: path, in: listView) as? any TranscriptManagedCell,
                 let attrs = listView.layoutAttributesForItem(at: path),
-                rowCell.needsLayoutHeightUpdate(currentHeight: attrs.size.height, width: attrs.size.width)
+                managed.needsLayoutHeightUpdate(currentHeight: attrs.size.height, width: attrs.size.width)
             else { return nil }
             return path
         }

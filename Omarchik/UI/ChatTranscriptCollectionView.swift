@@ -175,6 +175,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
             scopeKey: config.scopeKey, chat: config.chat, isConnected: config.isConnected)
         if config.scopeKey == lastScopeKey {
             trackPendingTerminalRows(previousLive: previousLive, nextItemIDs: itemIDs)
+            refreshVisibleUserCells()
         }
         applyStructuralUpdate(config: config, itemIDs: itemIDs)
     }

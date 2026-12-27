@@ -143,7 +143,7 @@ struct TranscriptDeviceLayoutTests {
         let buildsBeforePatch = host.state.structuralBuildCount
         let userID = try #require(host.controller.lastItemIDs.first)
         let userPath = try #require(host.controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: userID)))
-        let userCell = try #require(listView.cellForItem(at: userPath))
+        let userCell = try #require(listView.cellForItem(at: userPath) as? TranscriptUserCell)
         #expect(userCell.clipsToBounds && userCell.contentView.clipsToBounds)
         #expect(fixture.cell.clipsToBounds && fixture.cell.contentView.clipsToBounds)
         #expect(host.controller.children.contains { $0 === fixture.cell.hostingController })

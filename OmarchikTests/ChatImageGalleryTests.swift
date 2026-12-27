@@ -4,6 +4,7 @@ import UIKit
 
 @testable import Omarchik
 
+@Suite(.serialized)
 @MainActor
 struct ChatImageGalleryTests {
     @Test func groupsImageOnlyAndMixedContentForBothMessageRoles() throws {
@@ -194,14 +195,54 @@ struct ChatImageGalleryTests {
         #expect(grouped == pictures)
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func singleUserFourByThreeImageDecodesToFullPreviewWidth() async throws {
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
+        let listView = try #require(controller.collectionView)
+        let photo = png(width: 400, height: 300)
+        let chat = Chat(
+            messages: [
+                ChatMessage(role: "user", id: "u-embed", content: [.image(photo)]),
+                ChatMessage(role: "user", id: "u-remote", content: [.remoteImage("media://inbound/photo.png")])
+            ],
+            hasCompletedInitialLoad: true
+        )
+        controller.apply(
+            ChatTranscriptCollectionView(
+                scopeKey: "c1::s1", chat: chat, isConnected: true, hasMeasuredComposerInset: true,
+                composerInset: 60, pendingLocalSendIntent: nil, reduceMotion: true, uiState: state,
+                loadImage: { _, _, _ in photo }, onOpenImage: { _ in }, onLoadEarlier: {},
+                onRefresh: {}, onConsumeLocalSendIntent: { _ in }
+            )
+        )
+        try await host.awaitFullySettled()
+        for rowID in controller.lastItemIDs {
+            try await TranscriptTestHost.waitUntil {
+                listView.layoutIfNeeded()
+                let height = (try? TranscriptTestHost.rowHeight(rowID: rowID, in: controller)) ?? 0
+                return height >= 155 && controller.passiveFlush.pendingRows.isEmpty
+                    && controller.passiveFlush.flushTask == nil
+            }
+            let path = try #require(controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: rowID)))
+            let cell = try #require(listView.cellForItem(at: path) as? TranscriptUserCell)
+            let imageView = try #require(cell.imageHostingController?.view)
+            let height = try TranscriptTestHost.rowHeight(rowID: rowID, in: controller)
+            #expect(height >= 155 && height <= 165)
+            #expect(abs(imageView.bounds.width - cell.contentView.bounds.width) <= 0.5)
+            #expect(imageView.bounds.height >= 155 && imageView.bounds.height <= 165)
+        }
+    }
+
     private struct MediaCall: Equatable {
         let source: String
         let messageID: String
         let variant: GatewayImageVariant
     }
 
-    private func png(width: Int) -> Data {
-        let size = CGSize(width: width, height: width)
+    private func png(width: Int, height: Int? = nil) -> Data {
+        let size = CGSize(width: width, height: height ?? width)
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         return UIGraphicsImageRenderer(size: size, format: format).pngData { context in
