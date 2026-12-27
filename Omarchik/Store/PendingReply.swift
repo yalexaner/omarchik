@@ -21,6 +21,7 @@ struct StreamingReply: Equatable {
     var clearedPreamblesUTF8Bytes = 0
     var preambleProjectionOverflowed = false
     var confirmedAggregatePrefixUTF8: Int?
+    var pendingClearedStep: String?
 
     init(id: String, logicalID: String? = nil) {
         self.id = id
@@ -30,6 +31,7 @@ struct StreamingReply: Equatable {
     var isTerminal: Bool { endState != nil }
 
     var projectedLiveText: String {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "" }
         guard !preambleProjectionOverflowed,
             let offset = confirmedAggregatePrefixUTF8,
             offset > 0, offset <= text.utf8.count
@@ -50,7 +52,8 @@ struct StreamingReply: Equatable {
             endState: activeOnly ? nil : endState,
             replaceRevision: replaceRevision,
             stepRevision: stepRevision,
-            clearedPreambles: carriedPreambles
+            clearedPreambles: carriedPreambles,
+            hasPendingClearedStep: pendingClearedStep != nil
         )
     }
 
@@ -58,6 +61,17 @@ struct StreamingReply: Equatable {
         guard updated != text else { return }
         let previousText = text
         let previousVisible = projectedLiveText
+        if let pending = pendingClearedStep {
+            let trimmedPending = pending.trimmingCharacters(in: .whitespacesAndNewlines)
+            let corroborated =
+                !preambleProjectionOverflowed && !trimmedPending.isEmpty
+                && PreambleProjection.hasTrailingContent(in: updated, after: clearedPreambles + [trimmedPending])
+            if corroborated {
+                graduatePendingClearedStepIfNeeded()
+            } else {
+                pendingClearedStep = nil
+            }
+        }
         text = updated
         let extendsPrevious = !previousText.isEmpty && updated.utf8.starts(with: previousText.utf8)
         if let offset = confirmedAggregatePrefixUTF8, extendsPrevious {
@@ -81,44 +95,60 @@ struct StreamingReply: Equatable {
             let delta = event.deltaText ?? ""
             if event.replace == true {
                 applyReplaceDelta(delta, linkEpoch: linkEpoch)
-            } else {
+            } else if !delta.isEmpty {
+                if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    graduatePendingClearedStepIfNeeded()
+                }
                 text += delta
             }
-            if let message = event.message {
-                let activity = message.content.filter { block in
-                    switch block {
-                    case .thinking, .tool: true
-                    default: false
-                    }
-                }
-                if !activity.isEmpty { activityBlocks = activity }
-            }
+            if let message = event.message { applyActivity(from: message) }
         case .final, .aborted, .error:
             finalMessage = event.message
             endState = event.state
         }
     }
 
+    private mutating func applyActivity(from message: ChatMessage) {
+        let activity = message.content.filter { block in
+            switch block {
+            case .thinking, .tool: true
+            default: false
+            }
+        }
+        guard !activity.isEmpty else { return }
+        if activity.contains(where: \.isVisible) { graduatePendingClearedStepIfNeeded() }
+        activityBlocks = activity
+    }
+
     private mutating func applyReplaceDelta(_ delta: String, linkEpoch: Int) {
         let previousVisible = projectedLiveText
         let trimmedOld = previousVisible.trimmingCharacters(in: .whitespacesAndNewlines)
-        if delta.isEmpty {
+        if delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             confirmedAggregatePrefixUTF8 = nil
-            if !trimmedOld.isEmpty {
-                stepRevision += 1
-                recordClearedPreamble(trimmedOld)
-            }
-        } else if !preambleProjectionOverflowed, !clearedPreambles.isEmpty {
-            confirmedAggregatePrefixUTF8 = PreambleProjection.confirmedAggregatePrefixUTF8(
-                in: delta, preambles: clearedPreambles, previousVisible: previousVisible
-            )
+            if !trimmedOld.isEmpty { pendingClearedStep = previousVisible }
         } else {
-            confirmedAggregatePrefixUTF8 = nil
+            graduatePendingClearedStepIfNeeded()
+            if !preambleProjectionOverflowed, !clearedPreambles.isEmpty {
+                confirmedAggregatePrefixUTF8 = PreambleProjection.confirmedAggregatePrefixUTF8(
+                    in: delta, preambles: clearedPreambles, previousVisible: previousVisible
+                )
+            } else {
+                confirmedAggregatePrefixUTF8 = nil
+            }
         }
         text = delta
         sawReplaceInLinkEpoch = linkEpoch
         replaceRevision += 1
         activityBlocks.removeAll()
+    }
+
+    private mutating func graduatePendingClearedStepIfNeeded() {
+        guard let pending = pendingClearedStep else { return }
+        pendingClearedStep = nil
+        let trimmed = pending.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        stepRevision += 1
+        recordClearedPreamble(trimmed)
     }
 
     private mutating func recordClearedPreamble(_ preamble: String) {
@@ -152,11 +182,13 @@ struct PendingReply: Equatable {
         guard allowProjection, !refreshedAfterTerminal, !finalMessage.isOperationalNotice else {
             return finalMessage
         }
+        let lastVisibleStep =
+            reply.projectedLiveText.isEmpty ? (reply.pendingClearedStep ?? "") : reply.projectedLiveText
         return PreambleProjection.projectFinalMessage(
             finalMessage,
             clearedPreambles: reply.clearedPreambles,
             overflowed: reply.preambleProjectionOverflowed,
-            lastVisibleStep: reply.projectedLiveText
+            lastVisibleStep: lastVisibleStep
         )
     }
 
@@ -201,6 +233,12 @@ struct PendingReply: Equatable {
 }
 
 enum PreambleProjection {
+    static func hasTrailingContent(in text: String, after preambles: [String]) -> Bool {
+        guard !preambles.isEmpty, let remainderStart = matchPreamblesPrefix(in: text, preambles: preambles)
+        else { return false }
+        return !text[remainderStart...].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     static func confirmedAggregatePrefixUTF8(
         in text: String, preambles: [String], previousVisible: String
     ) -> Int? {
@@ -231,6 +269,20 @@ enum PreambleProjection {
             || survivingProse.joined(separator: "\n").hasPrefix(trimmedStep)
         guard matchesStep else { return message }
         return message.replacingContent(projectedBlocks)
+    }
+
+    static func unshownPreambles(_ preambles: [String], in terminalBlocks: [ChatBlock]) -> [String] {
+        guard !preambles.isEmpty, !terminalBlocks.isEmpty else { return preambles }
+        var remainingBlocks = terminalBlocks
+        var unshown: [String] = []
+        for preamble in preambles {
+            if let stripped = stripLeadingPreambles(from: remainingBlocks, preambles: [preamble]) {
+                remainingBlocks = stripped
+            } else {
+                unshown.append(preamble)
+            }
+        }
+        return unshown
     }
 
     private static func stripLeadingPreambles(from blocks: [ChatBlock], preambles: [String]) -> [ChatBlock]? {

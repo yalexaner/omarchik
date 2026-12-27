@@ -77,7 +77,8 @@ struct ChatTurnPresentationTests {
             errorMessage: nil, stopReason: nil, replace: true, message: nil
         )
         reply.apply(clearDelta)
-        #expect(reply.stepRevision == 1)
+        #expect(reply.stepRevision == 0 && reply.pendingClearedStep == "Checking...")
+        #expect(reply.liveTurnState(activeOnly: true).hasPendingClearedStep)
         #expect(AssistantTurnPresentation.liveSummaryText(reply.liveTurnState(activeOnly: true)) == "Working…")
         let toolLive = LiveTurnState(
             runId: "r1", phase: "starting_model", text: "Draft",
@@ -377,5 +378,22 @@ struct ChatTurnPresentationTests {
 
         let withHistory = ChatTimelineBuilder.resolveFinal(rows: [realReply], historyFinal: 0, overlayFinal: notice)
         #expect(withHistory.finalIndex == 0 && withHistory.rawFinal?.id == "a1")
+    }
+
+    @MainActor
+    @Test(arguments: [false, true])
+    func whitespaceOnlyDeltaAfterEmptyReplaceKeepsStepStaged(isReplace: Bool) throws {
+        var reply = StreamingReply(id: "r")
+        reply.apply(TranscriptTestHost.makeDeltaEvent("r", seq: 1, text: "Answer"))
+        reply.apply(TranscriptTestHost.makeDeltaEvent("r", seq: 2, text: "", replace: true))
+        let blank = isReplace ? " \n" : "\n"
+        reply.apply(TranscriptTestHost.makeDeltaEvent("r", seq: 3, text: blank, replace: isReplace ? true : nil))
+        #expect(reply.stepRevision == 0 && reply.clearedPreambles.isEmpty)
+        #expect(reply.pendingClearedStep == "Answer" && reply.projectedLiveText.isEmpty && reply.text == blank)
+        let msg = ChatMessage(role: "assistant", id: "a", content: [.text("Answer")], runId: "r", stopReason: "stop")
+        reply.apply(TranscriptTestHost.makeFinalEvent("r", seq: 4, message: msg))
+        let items = ChatTimelineBuilder.build(messages: [], finishedReplies: [PendingReply(reply: reply)])
+        guard case .assistantTurn(let turn) = items.first else { throw GatewayError.invalidResponse }
+        #expect(turn.workSteps.isEmpty && turn.summaryLabel == nil && turn.finalMessage?.content == [.text("Answer")])
     }
 }

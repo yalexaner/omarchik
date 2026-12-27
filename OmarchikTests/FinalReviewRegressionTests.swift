@@ -4,6 +4,84 @@ import UIKit
 
 @testable import Omarchik
 
+@MainActor
+struct PreambleSettleRegressionTests {
+    @Test func overlayOnlyPostClearAggregateAndReconcileNeverDuplicatePreamble() throws {
+        // 1. Wire sequence: delta "Plan" -> empty replace -> aggregate replace "Plan\n\nAnswer" -> final.
+        var wire = StreamingReply(id: "r-wire")
+        wire.apply(TranscriptTestHost.makeDeltaEvent("r-wire", seq: 1, text: "Plan"))
+        wire.apply(TranscriptTestHost.makeDeltaEvent("r-wire", seq: 2, text: "", replace: true))
+        wire.apply(TranscriptTestHost.makeDeltaEvent("r-wire", seq: 3, text: "Plan\n\nAnswer", replace: true))
+        #expect(wire.confirmedAggregatePrefixUTF8 == nil && wire.projectedLiveText == "Plan\n\nAnswer")
+        let aggMsg = ChatMessage(
+            role: "assistant", id: "m-wire", content: [.text("Plan\n\nAnswer")], runId: "r-wire", stopReason: "stop"
+        )
+        wire.apply(TranscriptTestHost.makeFinalEvent("r-wire", seq: 4, message: aggMsg))
+        let wireTurn = try settledPendingTurn(for: wire)
+        #expect(wireTurn.finalMessage?.content == [.text("Plan\n\nAnswer")])
+        #expect(wireTurn.workSteps.isEmpty && wireTurn.summaryLabel == nil)
+
+        // 2. Active-history reconciliation after empty clear -> final also never duplicates "Plan".
+        var reconciled = StreamingReply(id: "r-rec")
+        reconciled.apply(TranscriptTestHost.makeDeltaEvent("r-rec", seq: 1, text: "Plan"))
+        reconciled.apply(TranscriptTestHost.makeDeltaEvent("r-rec", seq: 2, text: "", replace: true))
+        reconciled.replaceReconciledText("Plan\n\nAnswer")
+        #expect(reconciled.confirmedAggregatePrefixUTF8 == nil && reconciled.projectedLiveText == "Plan\n\nAnswer")
+        let recMsg = ChatMessage(
+            role: "assistant", id: "m-rec", content: [.text("Plan\n\nAnswer")], runId: "r-rec", stopReason: "stop"
+        )
+        reconciled.apply(TranscriptTestHost.makeFinalEvent("r-rec", seq: 3, message: recMsg))
+        let recTurn = try settledPendingTurn(for: reconciled)
+        #expect(recTurn.finalMessage?.content == [.text("Plan\n\nAnswer")])
+        #expect(recTurn.workSteps.isEmpty && recTurn.summaryLabel == nil)
+    }
+
+    @Test func rewriteFinalAbortedFallbackAndPartialOverlapKeepSinglePreambleDisplay() throws {
+        // 1. rewriteFinal keeps raw finalMessage and suppresses duplicate "Summary" narration.
+        var rewrite = StreamingReply(id: "r-rw")
+        rewrite.apply(TranscriptTestHost.makeDeltaEvent("r-rw", seq: 1, text: "Summary"))
+        rewrite.apply(TranscriptTestHost.makeDeltaEvent("r-rw", seq: 2, text: "", replace: true))
+        rewrite.apply(TranscriptTestHost.makeDeltaEvent("r-rw", seq: 3, text: "Corrected"))
+        let rwMsg = ChatMessage(
+            role: "assistant", id: "m-rw", content: [.text("Summary\n\nRevised conclusion")],
+            runId: "r-rw", stopReason: "stop"
+        )
+        rewrite.apply(TranscriptTestHost.makeFinalEvent("r-rw", seq: 4, message: rwMsg))
+        let rwTurn = try settledPendingTurn(for: rewrite)
+        #expect(rwTurn.finalMessage?.content == [.text("Summary\n\nRevised conclusion")])
+        #expect(rwTurn.workSteps.isEmpty && rwTurn.summaryLabel == nil)
+
+        // 2. Empty-final .aborted turn falling back to unstripped live.text suppresses duplicate "Plan".
+        var aborted = StreamingReply(id: "r-ab")
+        aborted.apply(TranscriptTestHost.makeDeltaEvent("r-ab", seq: 1, text: "Plan"))
+        aborted.apply(TranscriptTestHost.makeDeltaEvent("r-ab", seq: 2, text: "", replace: true))
+        aborted.apply(TranscriptTestHost.makeDeltaEvent("r-ab", seq: 3, text: "Plan\n\nPartial", replace: true))
+        aborted.apply(
+            ChatEvent(
+                sessionKey: "s1", runId: "r-ab", seq: 4, state: .aborted, phase: nil, deltaText: nil,
+                errorMessage: nil, stopReason: "aborted", replace: nil, message: nil
+            ))
+        let abTurn = try settledPendingTurn(for: aborted)
+        #expect(AssistantTurnPresentation.fallbackProse(for: abTurn) == "Plan\n\nPartial")
+        #expect(abTurn.workSteps.isEmpty && abTurn.summaryLabel == nil)
+
+        // 3. Partial overlap keeps unshown preamble only; same-line prefix keeps preamble in workSteps.
+        #expect(
+            PreambleProjection.unshownPreambles(["Step 1", "Step 2"], in: [.text("Step 2\n\nAnswer")]) == ["Step 1"]
+        )
+        #expect(
+            PreambleProjection.unshownPreambles(["Checking files"], in: [.text("Checking files passed.")])
+                == ["Checking files"]
+        )
+    }
+
+    private func settledPendingTurn(for reply: StreamingReply) throws -> AssistantTurn {
+        let items = ChatTimelineBuilder.build(messages: [], finishedReplies: [PendingReply(reply: reply)])
+        guard case .assistantTurn(let turn) = items.first else { throw GatewayError.invalidResponse }
+        return turn
+    }
+}
+
 extension TranscriptDeviceLayoutTests {
     @Test @MainActor func didChangeBeforeBoundsExpansionAndKeyboardOpenAttachPreserveAnchor() async throws {
         let mountedHost = TranscriptTestHost.make(initialHeight: 394)

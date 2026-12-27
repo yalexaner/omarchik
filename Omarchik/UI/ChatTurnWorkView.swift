@@ -65,7 +65,7 @@ enum AssistantTurnPresentation {
             }
         }
         if !live.text.isEmpty { return "Writing…" }
-        if live.stepRevision > 0 { return "Working…" }
+        if live.stepRevision > 0 || live.hasPendingClearedStep { return "Working…" }
         let trimmedPhase = live.phase.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedPhase.isEmpty {
             return trimmedPhase.replacingOccurrences(of: "_", with: " ").capitalized

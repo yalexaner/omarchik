@@ -1,7 +1,9 @@
 import Foundation
 
 extension ChatTimelineBuildState {
-    static func collectSteps(id: String, from draft: TurnDraft, finalIndex: Int?) -> [TurnStep] {
+    static func collectSteps(
+        id: String, from draft: TurnDraft, finalIndex: Int?, terminalFinal: ChatMessage? = nil
+    ) -> [TurnStep] {
         var steps: [TurnStep] = []
         func stepID() -> String { "\(id)-step-\(steps.count + 1)" }
 
@@ -50,9 +52,21 @@ extension ChatTimelineBuildState {
                 let missing = ChatTimelineBuilder.unmatchedLiveActivity(from: live.activityBlocks, excluding: steps)
                 append(missing, includeNonFinalContent: false)
             }
-            if steps.isEmpty { live.clearedPreambles.forEach(appendNarration) }
+            if steps.isEmpty { settledPreambles(for: draft, terminalFinal: terminalFinal).forEach(appendNarration) }
         }
         return steps
+    }
+
+    private static func settledPreambles(for draft: TurnDraft, terminalFinal: ChatMessage?) -> [String] {
+        guard let live = draft.liveState, !live.clearedPreambles.isEmpty else { return [] }
+        let finalMessage = terminalFinal ?? draft.overlayFinal
+        if let finalMessage, !finalMessage.isOperationalNotice, finalMessage.hasVisibleProse {
+            return PreambleProjection.unshownPreambles(live.clearedPreambles, in: finalMessage.content)
+        }
+        if !live.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return PreambleProjection.unshownPreambles(live.clearedPreambles, in: [.text(live.text)])
+        }
+        return live.clearedPreambles
     }
 
     static func collectNotices(from draft: TurnDraft) -> [ChatMessage] {
