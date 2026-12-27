@@ -7,30 +7,25 @@ struct UserMessageView: View {
     var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
     var onSelectText: ((String) -> Void)?
-    var onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void = { $0() }
-    var onUserBubbleResize: ((UserBubbleResizeRequest) -> Void)?
-    var rowID = ""
-    var uiState: ChatTranscriptUIState?
+    let onUserBubbleResize: (UserBubbleResizeRequest) -> Void
+    let rowID: String
+    let uiState: ChatTranscriptUIState
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var localExpanded = false
     @State private var clampedHeight: CGFloat = 0
     @State private var fullHeight: CGFloat = 0
     @State private var rowWidth: CGFloat = 0
     @State private var imageStripHeight: CGFloat = 0
     @State private var toggleState = UserBubbleToggleState()
 
-    private var isExpanded: Bool {
-        if !rowID.isEmpty, let uiState { return uiState.isUserBubbleExpanded(rowID: rowID) }
-        return localExpanded
-    }
+    private var isExpanded: Bool { uiState.isUserBubbleExpanded(rowID: rowID) }
 
     private var hasMeasuredHeights: Bool { clampedHeight > 0 && fullHeight > 0 }
     private var isTruncated: Bool { hasMeasuredHeights && fullHeight > clampedHeight + 1 }
 
     var body: some View {
         let parts = ChatMessageParts(message.content, messageID: message.id)
-        let stripKey = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "user-images")
+        let stripKey = ChatTranscriptUIState.scopedKey(rowID: rowID, child: "user-images")
         let consolidatedText = parts.otherBlocks.compactMap { block -> String? in
             if case .text(let value) = block, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return value
@@ -164,11 +159,7 @@ struct UserMessageView: View {
             textBubbleTopOffset: topOffset,
             mutate: { animated in
                 toggleState.applyMutation(isExpanding: expanding, animated: animated, reduceMotion: reduceMotion)
-                if !rowID.isEmpty, let uiState {
-                    uiState.toggleUserBubbleExpanded(rowID: rowID)
-                } else {
-                    localExpanded.toggle()
-                }
+                uiState.toggleUserBubbleExpanded(rowID: rowID)
             },
             onComplete: {
                 var transaction = Transaction(animation: nil)
@@ -176,11 +167,7 @@ struct UserMessageView: View {
                 withTransaction(transaction) { _ = toggleState.complete(token: token) }
             }
         )
-        if let onUserBubbleResize {
-            onUserBubbleResize(request)
-        } else {
-            onAnimatedRowResize { request.runImmediate() }
-        }
+        onUserBubbleResize(request)
     }
 }
 
@@ -190,34 +177,27 @@ struct AssistantTurnView: View {
     var loadImage: ChatImageFetch?
     var onOpenImage: ((PresentedChatImage) -> Void)?
     var onAnimatedRowResize: (@escaping @MainActor () -> Void) -> Void = { $0() }
-    var uiState: ChatTranscriptUIState?
-    @State private var localLiveExpanded = false
-    @State private var localCompletedExpanded = false
+    let uiState: ChatTranscriptUIState
 
-    private var liveExpanded: Bool {
-        uiState?.isLiveExpanded(turnID: turn.id) ?? localLiveExpanded
-    }
-
-    private var completedExpanded: Bool {
-        uiState?.isCompletedExpanded(turnID: turn.id) ?? localCompletedExpanded
-    }
+    private var liveExpanded: Bool { uiState.isLiveExpanded(turnID: turn.id) }
+    private var completedExpanded: Bool { uiState.isCompletedExpanded(turnID: turn.id) }
 
     var body: some View {
-        let parts = ChatMessageParts(
-            AssistantTurnPresentation.visibleFinalBlocks(in: turn.finalMessage),
+        let images = ChatMessageParts(
+            turn.finalMessage?.content ?? [],
             messageID: turn.finalMessage?.id, resolveRemoteID: turn.messageID(forRemoteImage:)
-        )
-        let prose = prose(from: parts.otherBlocks)
+        ).images
+        let prose = proseBlocks
         let stripKey = ChatTranscriptUIState.scopedKey(rowID: turn.id, child: "final-images")
         VStack(alignment: .leading, spacing: 10) {
             activityContent
             VStack(alignment: .leading, spacing: 4) {
                 ChatImageStripView(
-                    images: parts.images, isConnected: isConnected, loadImage: loadImage,
+                    images: images, isConnected: isConnected, loadImage: loadImage,
                     onOpenImage: onOpenImage, stateKey: stripKey, uiState: uiState
                 )
                 let streamContext = AssistantTurnPresentation.streamContext(for: turn)
-                let isLiveTransition = turn.liveState != nil || uiState?.wasLiveTurn(id: turn.id) == true
+                let isLiveTransition = turn.liveState != nil || uiState.wasLiveTurn(id: turn.id)
                 ForEach(prose.indices, id: \.self) { index in
                     let mdKey = ChatTranscriptUIState.scopedKey(rowID: turn.id, child: "prose-\(index)")
                     ChatMarkdownView(
@@ -263,7 +243,7 @@ struct AssistantTurnView: View {
         }
     }
 
-    private func prose(from blocks: [ChatBlock]) -> [String] {
+    private var proseBlocks: [String] {
         if let live = turn.liveState, live.isActive { return live.text.isEmpty ? [] : [live.text] }
         return AssistantTurnPresentation.terminalProse(for: turn)
     }
@@ -273,11 +253,7 @@ struct AssistantTurnView: View {
         return Button {
             guard canExpand else { return }
             onAnimatedRowResize {
-                if let uiState {
-                    uiState.toggleLiveExpanded(turnID: turn.id)
-                } else {
-                    localLiveExpanded.toggle()
-                }
+                uiState.toggleLiveExpanded(turnID: turn.id)
             }
         } label: {
             HStack(spacing: 8) {
@@ -300,11 +276,7 @@ struct AssistantTurnView: View {
     private func completedDisclosureHeader(_ summary: String) -> some View {
         Button {
             onAnimatedRowResize {
-                if let uiState {
-                    uiState.toggleCompletedExpanded(turnID: turn.id)
-                } else {
-                    localCompletedExpanded.toggle()
-                }
+                uiState.toggleCompletedExpanded(turnID: turn.id)
             }
         } label: {
             HStack(spacing: 4) {

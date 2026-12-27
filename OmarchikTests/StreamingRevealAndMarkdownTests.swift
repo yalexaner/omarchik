@@ -22,7 +22,7 @@ struct StreamingRevealAndMarkdownTests {
         #expect(replaceClock.opacity(forCharacterIndex: 0, at: 2.0) == 1.0)
         #expect(replaceClock.opacity(forCharacterIndex: 6, at: 2.0) == 0.0)
         #expect(replaceClock.opacity(forCharacterIndex: 6, at: 2.2) == 1.0)
-        #expect(!replaceClock.isFading(at: 2.2))
+        #expect(replaceClock.latestFinishTime(at: 2.2) == nil)
 
         // Emoji ZWJ, combining marks, and RTL text index by Character without splitting graphemes.
         var unicodeClock = StreamingRevealClock(fadeDuration: 0.2, wordStagger: 0.03, maxBacklog: 0.5)

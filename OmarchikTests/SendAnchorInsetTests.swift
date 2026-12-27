@@ -282,7 +282,7 @@ extension TranscriptDeviceLayoutTests {
         try await awaitAnchorSettled(controller)
         #expect(controller.footerSpacerHeight == 0 && controller.spacerAnchor == nil)
 
-        // Unknown keyboard (window == nil) holds retirement until explicit resting viewport injection.
+        // Unknown keyboard (window == nil) holds retirement until attached to a resting window.
         let detachedState = ChatTranscriptUIState()
         let detached = ChatTranscriptViewController(uiState: detachedState)
         detached.loadViewIfNeeded()
@@ -297,7 +297,9 @@ extension TranscriptDeviceLayoutTests {
         detached.clearSettledSpacerIfSafe()
         #expect(detached.footerSpacerHeight == 180 && detached.spacerAnchor != nil)
 
-        detached.keyboardState.injectedFullRestingViewport = true
+        host.window?.rootViewController = detached
+        detached.view.layoutIfNeeded()
+        #expect(detached.view.window != nil)
         detached.clearSettledSpacerIfSafe()
         try await awaitAnchorSettled(detached)
         #expect(detached.footerSpacerHeight == 0 && detached.spacerAnchor == nil)

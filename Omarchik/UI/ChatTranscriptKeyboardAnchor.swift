@@ -16,7 +16,6 @@ struct TranscriptKeyboardState: Equatable, Sendable {
     var restingBoundsHeight: CGFloat?
     var lastObservedBoundsSize: CGSize = .zero
     var lastObservedAdjustedInset: UIEdgeInsets = .zero
-    var injectedFullRestingViewport = false
     var restingComposerInset: CGFloat?
     var observedMinComposerInset: CGFloat?
 
@@ -26,7 +25,7 @@ struct TranscriptKeyboardState: Equatable, Sendable {
     }
 
     var canRetireSpacer: Bool {
-        (hasKnownWindow || injectedFullRestingViewport) && !isVisibleOrTransitioning
+        hasKnownWindow && !isVisibleOrTransitioning
     }
 
     func restingBoundsHeightForReservation(currentBoundsHeight: CGFloat, windowHeight: CGFloat) -> CGFloat {
