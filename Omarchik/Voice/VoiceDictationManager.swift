@@ -245,4 +245,50 @@ final class VoiceDictationManager {
             for controller in controllers.values { controller.handleSceneBackground() }
         }
     }
+
+    static func makeInert(initialConnectionVersion: UUID = UUID()) -> VoiceDictationManager {
+        let defaults = UserDefaults(suiteName: "omarchik.voice.inert") ?? .standard
+        let preferences = VoicePreferencesStore(
+            credentials: InertVoiceCredentials(), defaults: defaults, eagerLoad: false
+        )
+        return VoiceDictationManager(
+            preferences: preferences,
+            transcriptionClient: InertVoiceTranscriptionClient(),
+            diagnostics: SilentDiagnostics(),
+            initialConnectionVersion: initialConnectionVersion,
+            makeRecorder: { InertVoiceRecorder() },
+            idleTimerLease: VoiceIdleTimerLease(getDisabled: { false }, setDisabled: { _ in })
+        )
+    }
+}
+
+private struct InertVoiceCredentials: CredentialStore {
+    func prepareInstall() throws {}
+    func read(_ account: String) throws -> Data? { nil }
+    func save(_ data: Data, account: String) throws {}
+    func remove(_ account: String) throws {}
+}
+
+private struct InertVoiceTranscriptionClient: VoiceTranscriptionClient {
+    func transcribe(
+        audioFileURL: URL, durationMilliseconds: Int64, apiKey: String, options: VoiceTranscriptionOptions
+    ) async throws -> String {
+        throw VoiceTranscriptionError.missingAPIKey
+    }
+}
+
+@MainActor
+private final class InertVoiceRecorder: VoiceRecorderProtocol {
+    var onEvent: ((VoiceRecorderEvent) -> Void)?
+    let isRecording = false
+    let isPaused = false
+    let currentElapsedSeconds: TimeInterval = 0
+    func recordPermission() -> VoicePermissionStatus { .denied }
+    func requestRecordPermission() async -> Bool { false }
+    func startRecording() throws { throw VoiceRecorderError.permissionDenied }
+    func pauseRecording() -> TimeInterval { 0 }
+    func resumeRecording() -> Bool { false }
+    func stopAndFinalize() throws -> VoiceRecordingClip { throw VoiceRecorderError.audioUnavailable }
+    func cancelAndDelete() {}
+    func deleteClipFile(at url: URL) {}
 }

@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 import UIKit
 
@@ -241,4 +242,81 @@ struct TranscriptTestHost {
             errorMessage: nil, stopReason: "stop", replace: nil, message: message
         )
     }
+}
+
+@MainActor
+final class WeakTranscriptUIStateBox {
+    weak var value: ChatTranscriptUIState?
+    init(_ value: ChatTranscriptUIState?) { self.value = value }
+}
+
+@MainActor
+struct VoiceHostedChat {
+    let host: UIHostingController<AnyView>
+    let window: UIWindow?
+    func findTranscriptController() -> ChatTranscriptViewController? {
+        findChild(ChatTranscriptViewController.self, in: host)
+    }
+    func findComposerTextView() -> ImagePasteTextView? { findSubview(ImagePasteTextView.self, in: host.view) }
+    func isButtonEnabled(accessibilityLabel label: String) -> Bool {
+        findEnabledElement(labeled: label, in: host.view) != nil
+    }
+    func tapButton(accessibilityLabel label: String) -> Bool {
+        guard let element = findEnabledElement(labeled: label, in: host.view) else { return false }
+        if let control = element as? UIControl {
+            control.sendActions(for: .primaryActionTriggered)
+            return true
+        }
+        return element.accessibilityActivate()
+    }
+    func tearDown() {
+        findTranscriptController()?.teardown()
+        window?.isHidden = true
+        window?.rootViewController = nil
+    }
+    private func findChild<T: UIViewController>(_ type: T.Type, in root: UIViewController) -> T? {
+        (root as? T) ?? root.children.lazy.compactMap { findChild(type, in: $0) }.first
+    }
+    private func findSubview<T: UIView>(_ type: T.Type, in root: UIView) -> T? {
+        (root as? T) ?? root.subviews.lazy.compactMap { findSubview(type, in: $0) }.first
+    }
+    private func findEnabledElement(labeled label: String, in object: AnyObject) -> NSObject? {
+        guard let obj = object as? NSObject else { return nil }
+        if obj.accessibilityLabel == label { return (obj as? UIControl).map { $0.isEnabled ? $0 : nil } ?? obj }
+        if let sub = (obj as? UIView)?.subviews.lazy.compactMap({ findEnabledElement(labeled: label, in: $0) }).first {
+            return sub
+        }
+        if let item = (obj.accessibilityElements ?? []).lazy.compactMap({
+            findEnabledElement(labeled: label, in: $0 as AnyObject)
+        }).first {
+            return item
+        }
+        let count = obj.accessibilityElementCount()
+        guard count != NSNotFound, count > 0 else { return nil }
+        return (0..<count).lazy.compactMap {
+            obj.accessibilityElement(at: $0).flatMap { findEnabledElement(labeled: label, in: $0 as AnyObject) }
+        }.first
+    }
+}
+
+@MainActor
+func openVoiceChat(
+    session: ChatSession, harness: StoreHarness, voiceManager: VoiceDictationManager,
+    onOpenSettings: @escaping @MainActor () -> Void = {}
+) async throws -> VoiceHostedChat {
+    let chatView = ChatView(
+        session: session, store: harness.store, diagnostics: SilentDiagnostics(),
+        voiceManager: voiceManager, onOpenSettings: onOpenSettings
+    )
+    let host = UIHostingController(rootView: AnyView(NavigationStack { chatView }))
+    let window = TranscriptTestHost.attachToWindow(
+        host, frame: CGRect(x: 0, y: 0, width: 390, height: 844), makeKey: false
+    )
+    let hosted = VoiceHostedChat(host: host, window: window)
+    let openReq = try await harness.nextRequest(method: "chat.history")
+    harness.replyHistory(id: openReq.id, messages: "[]")
+    try await TranscriptTestHost.waitUntil {
+        hosted.findTranscriptController()?.hasMeasuredComposerInset == true && hosted.findComposerTextView() != nil
+    }
+    return hosted
 }

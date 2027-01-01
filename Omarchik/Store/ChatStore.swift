@@ -55,6 +55,8 @@ final class ChatStore {
     @ObservationIgnored var refreshedNoticeKeys: [String] = []
     @ObservationIgnored var scheduledSessionsRefreshCount = 0
     @ObservationIgnored var incognitoKeys: Set<String> = []
+    @ObservationIgnored var onConnectionScopeReset: ((UUID) -> Void)?
+    @ObservationIgnored var onIncognitoSessionsRecorded: ((Set<String>) -> Void)?
     @ObservationIgnored var replacingCredentials = false
     @ObservationIgnored var suppressedProbingState: Bool?
     @ObservationIgnored var installingCredentials = false
@@ -316,6 +318,7 @@ final class ChatStore {
         sessionsError = nil
         creationError = nil
         nextSessionsOffset = nil
+        onConnectionScopeReset?(connectionVersion)
     }
 
     func setSessions(_ items: [ChatSession]) { sessions = items }

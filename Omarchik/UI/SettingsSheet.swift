@@ -45,6 +45,7 @@ struct SettingsCredentialsDraft: Equatable {
 struct SettingsSheet: View {
     let store: ChatStore
     let diagnostics: DiagnosticsFileWriter
+    var voicePreferences: VoicePreferencesStore?
 
     @Environment(\.dismiss) private var dismiss
     @State private var draft = SettingsCredentialsDraft()
@@ -102,6 +103,9 @@ struct SettingsSheet: View {
                         Button("Forget / Re-pair", role: .destructive) { confirmForget = true }
                             .disabled(busy)
                     }
+                }
+                if let voicePreferences {
+                    VoiceSettingsSection(preferences: voicePreferences)
                 }
                 Section("Diagnostics") {
                     Button("Export Logs", systemImage: "square.and.arrow.up") {

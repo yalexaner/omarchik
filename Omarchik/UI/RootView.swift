@@ -8,6 +8,8 @@ enum AppMetadata {
 struct RootView: View {
     let store: ChatStore
     let diagnostics: DiagnosticsFileWriter
+    let voicePreferences: VoicePreferencesStore
+    let voiceManager: VoiceDictationManager
     @State private var settings = false
     @State private var path: [String] = []
 
@@ -37,10 +39,18 @@ struct RootView: View {
                 }
                 .navigationDestination(for: String.self) { key in
                     let session = store.sessions.first { $0.key == key } ?? ChatSession(key: key)
-                    ChatView(session: session, store: store, diagnostics: diagnostics)
+                    ChatView(
+                        session: session,
+                        store: store,
+                        diagnostics: diagnostics,
+                        voiceManager: voiceManager,
+                        onOpenSettings: { settings = true }
+                    )
                 }
         }
-        .sheet(isPresented: $settings) { SettingsSheet(store: store, diagnostics: diagnostics) }
+        .sheet(isPresented: $settings) {
+            SettingsSheet(store: store, diagnostics: diagnostics, voicePreferences: voicePreferences)
+        }
         .onChange(of: store.needsSetup, initial: true) { _, needed in
             if needed {
                 path.removeAll()
