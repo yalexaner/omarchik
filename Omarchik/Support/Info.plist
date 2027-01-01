@@ -4,6 +4,8 @@
 <dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Omarchik connects to your OpenClaw Gateway on your local network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Omarchik uses the microphone to dictate messages into your chat draft.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>
