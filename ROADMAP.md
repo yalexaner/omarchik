@@ -1,6 +1,6 @@
 # Omarchik — Roadmap
 
-Each phase uses small, reviewable Conventional Commits. The v1.3 revisions require `just lint`, `just format-check`, `just build`, `just test`, and `just ipa`.
+Each phase uses small, reviewable Conventional Commits. Release revisions require `just lint`, `just format-check`, `just build`, `just test`, and `just ipa`.
 
 ## Phase 0 — Project scaffold & CI
 
@@ -79,10 +79,26 @@ The implementation checkboxes indicate code present in the checkout. Physical iP
 - [x] Add incremental prefix-freezing GFM Markdown with recursive `ElementID` rebasing, fence-closed `HighlightSwift` eligibility, live delimiter buffering with cancellable deadlines, word/cluster-paced streaming reveal (`StreamingRevealClock` + `TextRenderer`), and consolidated collapsible user message bubbles.
 - [ ] Physical iOS 27 iPhone acceptance pass for v1.3 (scroll/blank timing, soft edges, interactive keyboard dismissal, send-to-top float feel, streaming reveal pacing, VoiceOver, and scope-upgrade flow).
 
-## Phase 8 — Deferred follow-ups
+## Phase 8 — v1.4 voice dictation (`gemini-transcribe-1`)
+
+- [x] Parameterize `KeychainCredentials` for an isolated voice Keychain service (`dev.yachmenev.omarchik.voice`, install sentinel `voice.install.initialized`), add metadata-only `DiagnosticEvent.voice` telemetry, and implement `VoicePreferencesStore` (Keychain API key + isolated provisional `Smart Cleanup` toggle and bounded `Custom Vocabulary` field), `GeminiTranscribeClient` + `VoiceURLSessionTransport` (`POST /v1beta/interactions`, `store: false`, `background: false`, redirect denial, request/response byte caps, strict completion predicate), and `VoiceTextInsertion` UTF-16 caret insertion with unit tests.
+- [x] Add `NSMicrophoneUsageDescription`, implement `VoiceAudioRecorder` (16 kHz mono AAC `.m4a` under `tmp/OmarchikVoice/` with `.completeUntilFirstUserAuthentication`, launch orphan sweep, `AVAudioApplication` permission, `.record` + `.allowBluetoothHFP`, ~15 Hz metering, frozen active duration, `0.4 s` / `600 s` bounds, and one-shot `stop()` finalization + audio readability validation) and `(connectionVersion, sessionKey)`-scoped `VoiceDictationController` / `VoiceDictationManager` (`< 5 s` instant discard vs `5 s+` pause-and-confirm, failed-upload clip retention + Retry, `.readyToInsert` commit handoff, controller-enforced incognito gate) with unit tests.
+- [x] Integrate 3-slot Liquid Glass `VoiceRecordingBar` (`[ × ] [ Waveform + timer ] [ ✓ ]`), Reduce Motion rendering, `"Stop response"` pill during active assistant runs, failed-upload recovery bar (Retry / Settings / Discard), `VoiceSettingsSection` in `SettingsSheet`, `PasteableTextView` selection tracking + one-shot monotonic `VoiceSelectionRequest`, `ChatComposerView` `draftInstanceID` + `textRevision` Retry safety (preserving selected newer draft text), `ChatStore` scope-reset/incognito callbacks, and UI integration tests.
+- [x] Update `SPEC.md` and `ROADMAP.md` for v1.4 batch voice dictation.
+- [ ] Physical iOS 27 iPhone acceptance pass for v1.4:
+  - [ ] Live `gemini-transcribe-1` `POST /v1beta/interactions` probe (`store: false`, `background: false`, inline `audio/m4a`, silence and invalid-key error envelopes) and real latency check.
+  - [ ] Multilingual RU+EN code-switched dictation in both `Smart Cleanup` (ON) and `Verbatim` (OFF) modes, plus `Custom Vocabulary` biasing.
+  - [ ] 3-slot Liquid Glass recording bar geometry and inset stability in Light/Dark mode, Dynamic Type, Reduce Motion, and VoiceOver.
+  - [ ] Both recording safety guards: `< 5 s` instant `×` discard vs `5 s+` pause-and-confirm `Discard`/`Continue`, and Airplane Mode failed-upload clip retention + **Retry** recovery (including updating an invalid API key in Settings and retrying without losing the clip).
+  - [ ] Caret-preserving insertion on multilingual/emoji drafts (preserving highlighted newer text on Retry) alongside pending photo attachments and active-run `"Stop response"` abort access.
+  - [ ] Incoming phone call / screen lock / app background capture finalization (`.pausedCaptured`), force-quit orphan cleanup on next launch, and AirPods Bluetooth HFP capture with background audio handoff/resume.
+  - [ ] Dedicated Keychain survival across Gateway **Forget / Re-pair**, incognito session dictation block, and `omarchik-diagnostics.txt` metadata-only redaction verification.
+
+## Phase 9 — Deferred follow-ups
 
 - [ ] Home-first launch into `agent:main:main` with secondary Chats sheet.
 - [ ] Compaction boundary dividers in the transcript.
 - [ ] Inline exec approval UI (`operator.approvals`).
 - [ ] Live reasoning and tools redesign, follow-up steer and queue, chat info and management controls.
-- [ ] QR and Bonjour pairing, and multilingual voice-to-text.
+- [ ] QR and Bonjour pairing.
+- [ ] Optional direct-send during recording (`Stop` + `↑ Send`), live realtime voice call (`gemini-transcribe-live-1`), and removal of provisional Voice Settings evaluation controls (`Custom Vocabulary`, optionally `Smart Cleanup`) after owner evaluation.
