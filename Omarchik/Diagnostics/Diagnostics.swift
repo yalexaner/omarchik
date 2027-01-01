@@ -15,6 +15,41 @@ enum DiagnosticEvent: Sendable {
     enum Lifecycle: String, Sendable { case launch, foreground, background }
     enum Handshake: String, Sendable { case challenge, ready }
     enum MediaOutcome: String, Sendable { case selected, encoded, rejected }
+    enum VoicePhase: String, Sendable {
+        case recordStart = "record_start"
+        case recordPause = "record_pause"
+        case recordResume = "record_resume"
+        case recordStop = "record_stop"
+        case recordCancel = "record_cancel"
+        case recordInterrupt = "record_interrupt"
+        case transcribeStart = "transcribe_start"
+        case transcribeComplete = "transcribe_complete"
+        case transcribeFail = "transcribe_fail"
+        case transcribeCancel = "transcribe_cancel"
+        case discard
+        case permissionDenied = "permission_denied"
+    }
+
+    enum VoiceErrorCategory: String, Sendable {
+        case missingKey = "missing_key"
+        case unauthorized
+        case rateLimited = "rate_limited"
+        case network
+        case timeout
+        case serverError = "server_error"
+        case clientError = "client_error"
+        case invalidResponse = "invalid_response"
+        case incomplete
+        case emptyTranscript = "empty_transcript"
+        case tooLarge = "too_large"
+        case cancelled
+        case tooShort = "too_short"
+        case permissionDenied = "permission_denied"
+        case recorderFailed = "recorder_failed"
+        case audioInvalid = "audio_invalid"
+        case incognitoBlocked = "incognito_blocked"
+        case credentialsUnavailable = "credentials_unavailable"
+    }
 
     enum RPCFailureDomain: String, Sendable { case gateway, decoder, cancellation, app }
 
@@ -40,12 +75,44 @@ enum DiagnosticEvent: Sendable {
         }
     }
 
+    struct VoiceDiagnostic: Sendable {
+        let phase: VoicePhase
+        let durationMilliseconds: Int64?
+        let audioBytes: Int?
+        let mode: VoiceTranscriptionMode?
+        let vocabCount: Int?
+        let httpStatus: Int?
+        let latencyMilliseconds: Int64?
+        let error: VoiceErrorCategory?
+
+        init(
+            phase: VoicePhase,
+            durationMilliseconds: Int64? = nil,
+            audioBytes: Int? = nil,
+            mode: VoiceTranscriptionMode? = nil,
+            vocabCount: Int? = nil,
+            httpStatus: Int? = nil,
+            latencyMilliseconds: Int64? = nil,
+            error: VoiceErrorCategory? = nil
+        ) {
+            self.phase = phase
+            self.durationMilliseconds = durationMilliseconds
+            self.audioBytes = audioBytes
+            self.mode = mode
+            self.vocabCount = vocabCount
+            self.httpStatus = httpStatus
+            self.latencyMilliseconds = latencyMilliseconds
+            self.error = error
+        }
+    }
+
     case lifecycle(Lifecycle)
     case handshake(Handshake)
     case connection(ConnectionState)
     case rpc(GatewayMethod, milliseconds: Int64, failure: RPCFailure?)
     case chat(ChatEvent.State, sequence: Int, bytes: Int)
     case media(ChatAttachment.Origin, MediaOutcome, width: Int, height: Int, bytes: Int)
+    case voice(VoiceDiagnostic)
     case host(String)
     case session(String)
 
@@ -60,6 +127,8 @@ enum DiagnosticEvent: Sendable {
             "chat state=\(state.rawValue) seq=\(sequence) bytes=\(bytes)"
         case .media(let origin, let outcome, let width, let height, let bytes):
             "media origin=\(origin.rawValue) result=\(outcome.rawValue) width=\(width) height=\(height) bytes=\(bytes)"
+        case .voice(let payload):
+            Self.voiceLine(payload)
         case .host(let value): "connection host_tag=\(tag(value, salt: salt))"
         case .session(let value): "chat session_tag=\(tag(value, salt: salt))"
         }
@@ -69,6 +138,18 @@ enum DiagnosticEvent: Sendable {
         let base = "rpc method=\(method.rawValue) duration_ms=\(elapsed)"
         guard let failure else { return base + " result=ok" }
         return base + " error_domain=\(failure.domain.rawValue) error_code=\(failure.code)"
+    }
+
+    private static func voiceLine(_ payload: VoiceDiagnostic) -> String {
+        var parts = ["voice", "phase=\(payload.phase.rawValue)"]
+        if let duration = payload.durationMilliseconds { parts.append("duration_ms=\(duration)") }
+        if let bytes = payload.audioBytes { parts.append("audio_bytes=\(bytes)") }
+        if let mode = payload.mode { parts.append("mode=\(mode.rawValue)") }
+        if let vocabCount = payload.vocabCount { parts.append("vocab_count=\(vocabCount)") }
+        if let httpStatus = payload.httpStatus { parts.append("http_status=\(httpStatus)") }
+        if let latency = payload.latencyMilliseconds { parts.append("latency_ms=\(latency)") }
+        if let error = payload.error { parts.append("error=\(error.rawValue)") }
+        return parts.joined(separator: " ")
     }
 
     private func tag(_ value: String, salt: SymmetricKey?) -> String {
