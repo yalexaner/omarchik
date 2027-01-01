@@ -9,45 +9,86 @@ protocol CredentialStore: Sendable {
     func remove(_ account: String) throws
 }
 
+protocol KeychainBackend: Sendable {
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Data?)
+    func update(_ query: [String: Any], values: [String: Any]) -> OSStatus
+    func add(_ attributes: [String: Any]) -> OSStatus
+    func delete(_ query: [String: Any]) -> OSStatus
+}
+
+struct SystemKeychainBackend: KeychainBackend {
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Data?) {
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return (status, item as? Data)
+    }
+
+    func update(_ query: [String: Any], values: [String: Any]) -> OSStatus {
+        SecItemUpdate(query as CFDictionary, values as CFDictionary)
+    }
+
+    func add(_ attributes: [String: Any]) -> OSStatus {
+        SecItemAdd(attributes as CFDictionary, nil)
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
 struct KeychainCredentials: CredentialStore {
-    private let service = "dev.yachmenev.omarchik.gateway"
-    private let installKey = "gateway.install.initialized"
+    private let service: String
+    private let installKey: String
+    private let suiteName: String?
+    private let backend: any KeychainBackend
+
+    init(
+        service: String = "dev.yachmenev.omarchik.gateway",
+        installKey: String = "gateway.install.initialized",
+        suiteName: String? = nil,
+        backend: any KeychainBackend = SystemKeychainBackend()
+    ) {
+        self.service = service
+        self.installKey = installKey
+        self.suiteName = suiteName
+        self.backend = backend
+    }
 
     func prepareInstall() throws {
-        guard !UserDefaults.standard.bool(forKey: installKey) else { return }
-        let status = SecItemDelete(base as CFDictionary)
+        let defaults = suiteName.flatMap(UserDefaults.init(suiteName:)) ?? .standard
+        guard !defaults.bool(forKey: installKey) else { return }
+        let status = backend.delete(base)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw GatewayError.credentialsUnavailable
         }
-        UserDefaults.standard.set(true, forKey: installKey)
+        defaults.set(true, forKey: installKey)
     }
 
     func read(_ account: String) throws -> Data? {
         var request = query(account)
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &item)
+        let (status, data) = backend.copyMatching(request)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = item as? Data else { throw GatewayError.credentialsUnavailable }
+        guard status == errSecSuccess, let data else { throw GatewayError.credentialsUnavailable }
         return data
     }
 
     func save(_ data: Data, account: String) throws {
         let request = query(account)
         let values = [kSecValueData as String: data]
-        let updated = SecItemUpdate(request as CFDictionary, values as CFDictionary)
+        let updated = backend.update(request, values: values)
         if updated == errSecSuccess { return }
         guard updated == errSecItemNotFound else { throw GatewayError.credentialsUnavailable }
         var new = request.merging(values) { current, _ in current }
         new[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        guard SecItemAdd(new as CFDictionary, nil) == errSecSuccess else {
+        guard backend.add(new) == errSecSuccess else {
             throw GatewayError.credentialsUnavailable
         }
     }
 
     func remove(_ account: String) throws {
-        let status = SecItemDelete(query(account) as CFDictionary)
+        let status = backend.delete(query(account))
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw GatewayError.credentialsUnavailable
         }
