@@ -17,6 +17,10 @@ struct ChatComposerPresentationTests {
         )
         #expect(ChatComposerPresentation(connectionState: .disconnected, text: "Draft").shouldShowComposer == true)
         #expect(ChatComposerPresentation(connectionState: .disconnected, imageCount: 1).shouldShowComposer == true)
+        #expect(
+            ChatComposerPresentation(connectionState: .disconnected, hasActiveDictation: true).shouldShowComposer
+                == true
+        )
     }
 
     @Test func sendAndStopAreGatedOnConnectedNotProbingAndPendingDraftOps() {

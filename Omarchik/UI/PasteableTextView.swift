@@ -2,11 +2,30 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+struct VoiceSelectionRequest: Equatable, Sendable {
+    let token: Int
+    let selectionUTF16: NSRange
+}
+
+@MainActor
+final class VoiceSelectionTokenTracker {
+    private(set) var lastAppliedToken = 0
+
+    func shouldApply(_ request: VoiceSelectionRequest) -> Bool {
+        guard request.token > lastAppliedToken else { return false }
+        lastAppliedToken = request.token
+        return true
+    }
+}
+
 struct PasteableTextView: UIViewRepresentable {
     @Binding var text: String
     let acceptsEdits: Bool
     let maximumImages: Int
     var resignFocusToken: Int = 0
+    var selectionRequest: VoiceSelectionRequest?
+    var selectionTracker: VoiceSelectionTokenTracker?
+    var onSelectionChange: ((NSRange) -> Void)?
     let onPasteStart: () -> Int
     let onImages: (Int, [Data], Bool, Int) -> Void
 
@@ -26,6 +45,7 @@ struct PasteableTextView: UIViewRepresentable {
         )
         view.accessibilityLabel = "Message"
         applyConfiguration(to: view)
+        onSelectionChange?(view.selectedRange)
         return view
     }
 
@@ -35,6 +55,8 @@ struct PasteableTextView: UIViewRepresentable {
     }
 
     func applyConfiguration(to view: ImagePasteTextView) {
+        view.isApplyingConfiguration = true
+        defer { view.isApplyingConfiguration = false }
         let shouldResign = view.lastResignFocusToken.map { $0 != resignFocusToken } ?? false
         view.lastResignFocusToken = resignFocusToken
         if view.text != text {
@@ -48,7 +70,30 @@ struct PasteableTextView: UIViewRepresentable {
         view.maximumImages = maximumImages
         view.onPasteStart = onPasteStart
         view.onImages = onImages
+        if let selectionRequest, shouldApplySelection(selectionRequest, on: view) {
+            let clamped = clampSelection(selectionRequest.selectionUTF16, length: (view.text as NSString).length)
+            view.selectedRange = clamped
+            view.scrollRangeToVisible(clamped)
+        }
         if shouldResign, view.isFirstResponder { view.resignFirstResponder() }
+    }
+
+    private func shouldApplySelection(_ request: VoiceSelectionRequest, on view: ImagePasteTextView) -> Bool {
+        if let selectionTracker {
+            let apply = selectionTracker.shouldApply(request)
+            if apply { view.lastAppliedSelectionToken = request.token }
+            return apply
+        }
+        guard request.token > (view.lastAppliedSelectionToken ?? 0) else { return false }
+        view.lastAppliedSelectionToken = request.token
+        return true
+    }
+
+    private func clampSelection(_ range: NSRange, length: Int) -> NSRange {
+        guard range.location != NSNotFound else { return NSRange(location: length, length: 0) }
+        let start = min(max(0, range.location), length)
+        let clampedLength = min(max(0, range.length), length - start)
+        return NSRange(location: start, length: clampedLength)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: ImagePasteTextView, context: Context) -> CGSize? {
@@ -82,6 +127,11 @@ struct PasteableTextView: UIViewRepresentable {
             pasteView?.updatePlaceholderVisibility()
             textView.invalidateIntrinsicContentSize()
         }
+
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            guard (textView as? ImagePasteTextView)?.isApplyingConfiguration != true else { return }
+            parent.onSelectionChange?(textView.selectedRange)
+        }
     }
 }
 
@@ -95,6 +145,8 @@ final class ImagePasteTextView: UITextView {
     let placeholderLabel = UILabel()
     private var placeholderConstraints: PlaceholderConstraints?
     var lastResignFocusToken: Int?
+    var lastAppliedSelectionToken: Int?
+    var isApplyingConfiguration = false
     var acceptsEdits = true
     var maximumImages = 8
     var onPasteStart: (() -> Int)?

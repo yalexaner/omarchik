@@ -10,11 +10,31 @@ struct ChatView: View {
     let session: ChatSession
     let store: ChatStore
     let diagnostics: any DiagnosticsSink
+    private let voiceManager: VoiceDictationManager
+    private let onOpenSettings: @MainActor () -> Void
 
     @State private var presentedImage: PresentedChatImage?
     @State private var selectableText: SelectableTextItem?
     @State private var uiState = ChatTranscriptUIState()
     @State private var measuredComposerHeight: CGFloat?
+
+    init(
+        session: ChatSession,
+        store: ChatStore,
+        diagnostics: any DiagnosticsSink,
+        voiceManager: VoiceDictationManager? = nil,
+        onOpenSettings: @escaping @MainActor () -> Void = {}
+    ) {
+        self.session = session
+        self.store = store
+        self.diagnostics = diagnostics
+        self.voiceManager =
+            voiceManager
+            ?? VoiceDictationManager.makeInert(
+                initialConnectionVersion: store.connectionVersion
+            )
+        self.onOpenSettings = onOpenSettings
+    }
 
     var body: some View {
         let chat = store.chat(session.key)
@@ -22,6 +42,12 @@ struct ChatView: View {
         let isConnected = store.connectionState == .connected
         let sessionSendIntent = store.pendingLocalSendIntent.flatMap {
             $0.sessionKey == session.key ? $0 : nil
+        }
+        let sessionKey = session.key
+        let voiceController = voiceManager.controller(
+            for: sessionKey, connectionVersion: store.connectionVersion
+        ) { [weak store] in
+            store?.isIncognito(sessionKey) ?? true
         }
 
         ChatTranscriptScrollView(
@@ -42,16 +68,22 @@ struct ChatView: View {
             onConsumeLocalSendIntent: { store.consumeLocalSendIntent($0) }
         )
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            ChatComposerView(session: session, store: store, diagnostics: diagnostics)
-                .id(session.key)
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.height
-                } action: { height in
-                    let rounded = (height * 2).rounded() / 2
-                    if measuredComposerHeight.map({ abs($0 - rounded) >= 0.5 }) ?? true {
-                        measuredComposerHeight = rounded
-                    }
+            ChatComposerView(
+                session: session,
+                store: store,
+                diagnostics: diagnostics,
+                voiceController: voiceController,
+                onOpenSettings: onOpenSettings
+            )
+            .id(scopeKey)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { height in
+                let rounded = (height * 2).rounded() / 2
+                if measuredComposerHeight.map({ abs($0 - rounded) >= 0.5 }) ?? true {
+                    measuredComposerHeight = rounded
                 }
+            }
         }
         .navigationTitle(session.name)
         .navigationBarTitleDisplayMode(.inline)

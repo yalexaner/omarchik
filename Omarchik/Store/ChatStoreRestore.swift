@@ -61,6 +61,7 @@ extension ChatStore {
         let keys = list.compactMap { $0.incognito == true ? $0.key : nil }
         guard !keys.isEmpty else { return }
         incognitoKeys.formUnion(keys)
+        onIncognitoSessionsRecorded?(Set(keys))
         if let context = cacheContext {
             await cache.markIncognito(keys, in: context)
         }
