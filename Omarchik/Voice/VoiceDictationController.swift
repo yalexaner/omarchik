@@ -22,13 +22,14 @@ final class VoiceDictationController {
     @ObservationIgnored private let recorder: any VoiceRecorderProtocol
     @ObservationIgnored private let transcriptionClient: any VoiceTranscriptionClient
     @ObservationIgnored private let preferences: VoicePreferencesStore
-    @ObservationIgnored private let diagnostics: any DiagnosticsSink
+    @ObservationIgnored let diagnostics: any DiagnosticsSink
     @ObservationIgnored private let isIncognito: () -> Bool
-    @ObservationIgnored private let scenePhase: () -> VoiceScenePhase
+    @ObservationIgnored let scenePhase: () -> VoiceScenePhase
     @ObservationIgnored private let isScopeActive: () -> Bool
     @ObservationIgnored private let onRecordingActiveChange: (Bool) -> Void
     @ObservationIgnored private var isViewVisible = true
-    @ObservationIgnored private var activeAttemptID = UUID()
+    @ObservationIgnored var activeAttemptID = UUID()
+    @ObservationIgnored var autoSendAttemptID: UUID?
     @ObservationIgnored private var pendingCaptureAttemptID: UUID?
     @ObservationIgnored private var uploadTask: Task<Void, Never>?
 
@@ -54,7 +55,11 @@ final class VoiceDictationController {
     }
 
     func handleViewAppear() { isViewVisible = true }
-    func handleSceneBackground() { pauseOrCancelActiveCapture() }
+
+    func handleSceneBackground() {
+        autoSendAttemptID = nil
+        pauseOrCancelActiveCapture()
+    }
 
     func handleSceneActive() {
         guard let attemptID = pendingCaptureAttemptID else { return }
@@ -67,6 +72,7 @@ final class VoiceDictationController {
 
     func handleViewDisappear() {
         isViewVisible = false
+        autoSendAttemptID = nil
         pauseOrCancelActiveCapture()
     }
 
@@ -85,14 +91,14 @@ final class VoiceDictationController {
         }
     }
 
-    func finishRecordingAndTranscribe() {
+    func finishRecordingAndTranscribe(autoSend: Bool = false) {
         switch state {
         case .recording:
             guard let clip = stopAndValidateCapture(phase: .recordStop) else { return }
-            startTranscription(for: clip)
+            startTranscription(for: clip, autoSend: autoSend)
         case .pausedCaptured(let clip):
             activeAlert = nil
-            startTranscription(for: clip)
+            startTranscription(for: clip, autoSend: autoSend)
         default: break
         }
     }
@@ -281,11 +287,15 @@ final class VoiceDictationController {
         }
     }
 
-    private func startTranscription(for clip: VoiceRecordingClip) {
+    private func startTranscription(for clip: VoiceRecordingClip, autoSend: Bool = false) {
         if state.retainedClip != clip { state = .pausedCaptured(clip: clip) }
-        guard ensureUploadEligible(), let apiKey = resolveAPIKey(for: clip) else { return }
+        guard ensureUploadEligible(), let apiKey = resolveAPIKey(for: clip) else {
+            autoSendAttemptID = nil
+            return
+        }
         let attempt = UUID()
         activeAttemptID = attempt
+        autoSendAttemptID = (autoSend && isViewVisible && scenePhase() == .active) ? attempt : nil
         uploadTask?.cancel()
         statusNotice = nil
         state = .transcribing(clip: clip)
@@ -326,6 +336,7 @@ final class VoiceDictationController {
     private func finishUploadFailure(error: any Error, clip: VoiceRecordingClip, attemptID: UUID) {
         guard activeAttemptID == attemptID, case .transcribing(let current) = state, current == clip else { return }
         uploadTask = nil
+        autoSendAttemptID = nil
         let mapped = (error as? VoiceTranscriptionError) ?? (error is CancellationError ? .cancelled : .network)
         state = .failed(clip: clip, error: mapped)
     }
@@ -370,12 +381,14 @@ final class VoiceDictationController {
 
     private func invalidateActiveAttempt() {
         activeAttemptID = UUID()
+        autoSendAttemptID = nil
         pendingCaptureAttemptID = nil
         uploadTask?.cancel()
         uploadTask = nil
     }
 
     private func resetToIdle(notice: String?) {
+        autoSendAttemptID = nil
         pendingCaptureAttemptID = nil
         state = .idle
         waveformSamples = []
@@ -383,17 +396,4 @@ final class VoiceDictationController {
         insertionAnchor = nil
         statusNotice = notice
     }
-
-    private func log(
-        _ phase: DiagnosticEvent.VoicePhase, clip: VoiceRecordingClip? = nil,
-        durationMilliseconds: Int64? = nil, error: DiagnosticEvent.VoiceErrorCategory? = nil
-    ) {
-        let payload = DiagnosticEvent.VoiceDiagnostic(
-            phase: phase, durationMilliseconds: clip?.durationMilliseconds ?? durationMilliseconds,
-            audioBytes: clip?.byteCount, error: error
-        )
-        diagnostics.record(.voice(payload))
-    }
-
-    private static func milliseconds(_ seconds: TimeInterval) -> Int64 { Int64((seconds * 1_000).rounded()) }
 }

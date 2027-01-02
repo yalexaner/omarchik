@@ -161,9 +161,7 @@ extension ChatStore {
     private func refreshActiveSessionsOnReconnect() {
         scheduleRefresh(selectedKey, includeSessions: true)
         for key in chats.keys where key != selectedKey {
-            let hasPending = chats[key]?.finishedReplies.isEmpty == false
-            let hasAmbiguousLocal = chats[key]?.localTurns.contains { $0.state == .ambiguous } == true
-            if chats[key]?.run != nil || hasPending || hasAmbiguousLocal {
+            if chats[key]?.needsReconnectRefresh == true {
                 scheduleRefresh(key, includeSessions: false, reconcileRun: true)
             }
         }

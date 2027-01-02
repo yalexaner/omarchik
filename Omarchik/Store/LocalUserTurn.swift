@@ -64,14 +64,16 @@ struct LocalUserTurn: Equatable, Sendable {
     let presentationID: String
     let assistantPresentationID: String
     let text: String
-    let imagePreviews: [Data]
+    let draftImages: [DraftImage]
     let createdAtMs: Double
     var confirmedRunID: String?
     var state: DeliveryState = .sending
     var unmatchedAuthoritativeTails = 0
 
+    var imagePreviews: [Data] { draftImages.map(\.data) }
+
     init(
-        draftID: String, attemptID: UUID = UUID(), text: String, imagePreviews: [Data],
+        draftID: String, attemptID: UUID = UUID(), text: String, draftImages: [DraftImage],
         createdAtMs: Double = Date().timeIntervalSince1970 * 1_000
     ) {
         self.draftID = draftID
@@ -79,8 +81,19 @@ struct LocalUserTurn: Equatable, Sendable {
         presentationID = "local:\(draftID):user"
         assistantPresentationID = "local:\(draftID):assistant"
         self.text = text
-        self.imagePreviews = imagePreviews
+        self.draftImages = draftImages
         self.createdAtMs = createdAtMs
+    }
+
+    init(
+        draftID: String, attemptID: UUID = UUID(), text: String, imagePreviews: [Data],
+        createdAtMs: Double = Date().timeIntervalSince1970 * 1_000
+    ) {
+        self.init(
+            draftID: draftID, attemptID: attemptID, text: text,
+            draftImages: imagePreviews.map { DraftImage(data: $0, origin: .file) },
+            createdAtMs: createdAtMs
+        )
     }
 
     var candidateRunIDs: Set<String> {
@@ -300,7 +313,7 @@ extension Chat {
     }
 
     mutating func reconcileLocalTurns(
-        authoritativeTail: Bool, inFlightRunID: String?,
+        authoritativeTail: Bool, completeAuthoritativeTail: Bool = false, inFlightRunID: String?,
         ambiguousAttemptsAtRequest: Set<UUID> = [], legacyTailMessages: [ChatMessage]? = nil
     ) {
         let ambiguousIDs = Set(
@@ -320,6 +333,7 @@ extension Chat {
             let idIndex = localTurnIdentities.firstIndex { $0.draftID == local.draftID }
             if let userIdx = matchedUserMessageIndex(for: local, identityIndex: idIndex) {
                 recordObservedUser(messages[userIdx], identityIndex: idIndex)
+                removeRestorableDraft(runID: local.draftID)
                 continue
             }
             let runActive = isRunActive(candidates: candidates, inFlightRunID: inFlightRunID)
@@ -329,12 +343,14 @@ extension Chat {
                     local.unmatchedAuthoritativeTails += 1
                     if local.unmatchedAuthoritativeTails >= 3 { continue }
                 } else if local.state == .ambiguous, ambiguousAttemptsAtRequest.contains(local.attemptID) {
+                    enqueueRetiredAmbiguousTurn(local, completeAuthoritativeTail: completeAuthoritativeTail)
                     continue
                 }
             }
             surviving.append(local)
         }
         localTurns = surviving
+        retireDeliveredRestorableDrafts(inFlightRunID: inFlightRunID)
     }
 
     private func matchedUserMessageIndex(for local: LocalUserTurn, identityIndex: Int?) -> Int? {
@@ -346,7 +362,7 @@ extension Chat {
         }
     }
 
-    private func isRunActive(candidates: Set<String>, inFlightRunID: String?) -> Bool {
+    func isRunActive(candidates: Set<String>, inFlightRunID: String?) -> Bool {
         inFlightRunID.map { candidates.contains($0) } == true
             || run.map { candidates.contains($0.id) || candidates.contains($0.logicalID) } == true
             || finishedReplies.contains {
@@ -369,7 +385,7 @@ extension Chat {
         if let key = message.idempotencyKey, !key.isEmpty { localTurnIdentities[identityIndex].userKeys.insert(key) }
     }
 
-    private func matchesAssistant(_ message: ChatMessage, candidates: Set<String>) -> Bool {
+    func matchesAssistant(_ message: ChatMessage, candidates: Set<String>) -> Bool {
         guard message.role == "assistant" else { return false }
         if let rid = message.runId, !rid.isEmpty { return candidates.contains(rid) }
         return message.idempotencyKey.map { candidates.contains($0) } == true

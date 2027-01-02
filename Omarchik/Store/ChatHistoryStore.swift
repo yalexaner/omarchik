@@ -202,6 +202,7 @@ extension ChatStore {
         let runAtRequest = chat.run
         let finishedIDsAtRequest = Set(chat.finishedReplies.flatMap { [$0.reply.id, $0.reply.logicalID] })
         let ambiguousTurns = chat.localTurns.filter { $0.state == .ambiguous }
+        let positiveKeys = chat.positiveEvidenceKeys(forAmbiguousTurns: ambiguousTurns)
         chat.historyRequest = ticket
         chat.loading = true
         chats[key] = chat
@@ -210,8 +211,8 @@ extension ChatStore {
             version: version, ticket: ticket, requestEpoch: requestEpoch,
             reconcileRun: reconcileRun,
             ambiguousAttemptsAtRequest: Set(ambiguousTurns.map(\.attemptID)),
-            ambiguousRunIDsAtRequest: Set(ambiguousTurns.flatMap(\.candidateRunIDs)),
-            ambiguousUserKeysAtRequest: Set(ambiguousTurns.flatMap(\.expectedUserKeys))
+            ambiguousRunIDsAtRequest: positiveKeys.runIDs,
+            ambiguousUserKeysAtRequest: positiveKeys.userKeys
         )
         do {
             let fetched = try await latestHistory(for: key, current: chat, ctx: ctx)
@@ -268,6 +269,7 @@ extension ChatStore {
         if let authTail = fetched.authTail {
             current.reconcileLocalTurns(
                 authoritativeTail: true,
+                completeAuthoritativeTail: authTail.isCompleteAuthoritativeTail,
                 inFlightRunID: effectiveActiveRun?.runId,
                 ambiguousAttemptsAtRequest: ctx.ambiguousAttemptsAtRequest,
                 legacyTailMessages: authTail.messages ?? []

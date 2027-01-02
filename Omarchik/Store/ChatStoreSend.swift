@@ -1,50 +1,110 @@
 import Foundation
 
 extension ChatStore {
-    private struct SendAttempt {
-        let key: String
-        let draftID: UUID
-        let runID: String
-        let attemptID: UUID
-        let version: UUID
-        let priorAmbiguous: LocalUserTurn?
+    func admitInconclusiveRecoveryRetry(draftID: UUID, to key: String) -> SendAdmission {
+        guard var current = chats[key] else { return .alreadyDelivered }
+        current.retireDeliveredRestorableDrafts(inFlightRunID: current.run?.id)
+        chats[key] = current
+        guard
+            let queued = current.restorableDrafts.first(where: {
+                $0.draftID == draftID && $0.kind == .inconclusiveAmbiguous
+            })
+        else { return .alreadyDelivered }
+        let runID = queued.draftID.uuidString
+        guard !current.hasObservedDeliveryEvidence(for: runID, inFlightRunID: current.run?.id) else {
+            current.removeRestorableDraft(draftID: queued.draftID)
+            chats[key] = current
+            return .alreadyDelivered
+        }
+        return admitSend(
+            text: queued.text, images: queued.images, id: queued.draftID, to: key,
+            recoveryKind: .inconclusiveAmbiguous
+        )
     }
 
-    @discardableResult
-    func send(text: String, images: [DraftImage], id: UUID, to key: String) async throws -> SendOutcome {
-        guard connectionState == .connected, !isProbing else { throw GatewayError.disconnected }
+    func admitSend(
+        text: String, images: [DraftImage], id: UUID, to key: String,
+        recoveryKind: RestorableDraft.Kind = .unsent
+    ) -> SendAdmission {
+        guard connectionState == .connected, !isProbing else { return .rejected(GatewayError.disconnected) }
         var chat = chat(key)
-        guard chat.run == nil, !chat.sending else { throw GatewayError.rejected }
+        guard chat.run == nil, !chat.sending else { return .rejected(GatewayError.rejected) }
+        let hasContent = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty
+        guard hasContent, images.count <= Self.maximumDraftImages else { return .rejected(GatewayError.rejected) }
         let runID = id.uuidString
         if chat.matchesCompletedRun(runID) || chat.hasProvenTerminal(for: runID) {
             chat.markCompleted(id: runID)
             chat.setLocalTurnState(.accepted, for: runID)
+            chat.removeRestorableDraft(draftID: id)
             chat.reconcileLocalTurns(authoritativeTail: false, inFlightRunID: nil)
             chat.error = nil
             chats[key] = chat
-            return .accepted
+            return .alreadyDelivered
         }
+        if chat.hasObservedDeliveryEvidence(for: runID, inFlightRunID: chat.run?.id) {
+            chat.setLocalTurnState(.accepted, for: runID)
+            chat.removeRestorableDraft(draftID: id)
+            chat.reconcileLocalTurns(authoritativeTail: false, inFlightRunID: chat.run?.id)
+            chat.error = nil
+            chats[key] = chat
+            return .alreadyDelivered
+        }
+        let existingKind = chat.restorableDrafts.first { $0.draftID == id }?.kind
+        let effectiveKind: RestorableDraft.Kind =
+            existingKind == .inconclusiveAmbiguous ? .inconclusiveAmbiguous : recoveryKind
+        chat.removeRestorableDraft(draftID: id)
         let priorAmbiguous = chat.localTurns.last { $0.draftID == runID && $0.state == .ambiguous }
-        let attempt = SendAttempt(
+        let attempt = AdmittedSend(
             key: key, draftID: id, runID: runID, attemptID: UUID(),
-            version: connectionVersion, priorAmbiguous: priorAmbiguous
+            version: connectionVersion, text: text, images: images,
+            priorAmbiguous: priorAmbiguous, recoveryKind: effectiveKind
         )
-        stageLocalSend(attempt, text: text, images: images, into: &chat)
-        var sendFinished = false
-        defer { if !sendFinished { finishSend(key, version: attempt.version, refresh: false) } }
+        stageLocalSend(attempt, into: &chat)
+        return .admitted(attempt)
+    }
 
-        let attachments = try await encodeAttachmentsOrRollback(images: images, text: text, attempt: attempt)
-        guard connectionVersion == attempt.version, connectionState == .connected, !isProbing else {
-            rollbackLocalSend(attempt)
+    @discardableResult
+    func send(text: String, images: [DraftImage], id: UUID, to key: String) async throws -> SendOutcome {
+        switch admitSend(text: text, images: images, id: id, to: key) {
+        case .alreadyDelivered:
+            return .accepted
+        case .rejected(let error):
+            throw error
+        case .admitted(let attempt):
+            return try await executeAdmittedSend(attempt)
+        }
+    }
+
+    @discardableResult
+    func executeAdmittedSend(_ attempt: AdmittedSend) async throws -> SendOutcome {
+        var sendFinished = false
+        defer { if !sendFinished { finishSend(attempt.key, version: attempt.version, refresh: false) } }
+
+        let attachments: [ChatAttachment]
+        do {
+            attachments = try await encodeAttachmentsOrRollback(attempt: attempt)
+        } catch {
+            if connectionVersion != attempt.version {
+                cancelLocalSendIntent(attemptID: attempt.attemptID)
+                return .staleConnection
+            }
+            throw error
+        }
+        guard connectionVersion == attempt.version else {
+            cancelLocalSendIntent(attemptID: attempt.attemptID)
+            return .staleConnection
+        }
+        guard connectionState == .connected, !isProbing else {
+            rollbackLocalSend(attempt, error: GatewayError.disconnected)
             throw GatewayError.disconnected
         }
 
-        let outcome = try await dispatchSend(attempt, text: text, attachments: attachments)
+        let outcome = try await dispatchSend(attempt, attachments: attachments)
         sendFinished = true
         if outcome != .staleConnection {
             let forceReconcile: Bool
             if case .ambiguous = outcome { forceReconcile = true } else { forceReconcile = false }
-            finishSend(key, version: attempt.version, refresh: true, forceReconcile: forceReconcile)
+            finishSend(attempt.key, version: attempt.version, refresh: true, forceReconcile: forceReconcile)
         }
         return outcome
     }
@@ -60,9 +120,10 @@ extension ChatStore {
         pendingLocalSendIntent = nil
     }
 
-    private func stageLocalSend(_ attempt: SendAttempt, text: String, images: [DraftImage], into chat: inout Chat) {
+    private func stageLocalSend(_ attempt: AdmittedSend, into chat: inout Chat) {
         let localTurn = LocalUserTurn(
-            draftID: attempt.runID, attemptID: attempt.attemptID, text: text, imagePreviews: images.map(\.data)
+            draftID: attempt.runID, attemptID: attempt.attemptID,
+            text: attempt.text, draftImages: attempt.images
         )
         chat.error = nil
         chat.sending = true
@@ -75,30 +136,43 @@ extension ChatStore {
     }
 
     private func dispatchSend(
-        _ attempt: SendAttempt, text: String, attachments: [ChatAttachment]
+        _ attempt: AdmittedSend, attachments: [ChatAttachment]
     ) async throws -> SendOutcome {
+        if var current = chats[attempt.key] {
+            if current.hasObservedDeliveryEvidence(for: attempt.runID, inFlightRunID: current.run?.id) {
+                current.setLocalTurnState(.accepted, for: attempt.runID)
+                current.removeRestorableDraft(draftID: attempt.draftID)
+                current.reconcileLocalTurns(authoritativeTail: false, inFlightRunID: current.run?.id)
+                current.error = nil
+                chats[attempt.key] = current
+                cancelLocalSendIntent(attemptID: attempt.attemptID)
+                return .accepted
+            }
+        }
         let createdRun: Bool?
         do {
             createdRun = try beginRun(attempt.runID, in: attempt.key)
         } catch {
-            rollbackLocalSend(attempt)
+            rollbackLocalSend(attempt, error: error)
             throw error
         }
         guard let createdRun else {
             let activeRunID = chats[attempt.key]?.run?.id
             chats[attempt.key]?.setLocalTurnState(.accepted, for: attempt.runID)
+            chats[attempt.key]?.removeRestorableDraft(draftID: attempt.draftID)
             chats[attempt.key]?.reconcileLocalTurns(authoritativeTail: false, inFlightRunID: activeRunID)
             return .accepted
         }
         do {
             let response = try await gateway.sendTracked(
-                OutgoingMessage(id: attempt.draftID, text: text, attachments: attachments), to: attempt.key
+                OutgoingMessage(id: attempt.draftID, text: attempt.text, attachments: attachments), to: attempt.key
             )
             guard connectionVersion == attempt.version else {
                 cancelLocalSendIntent(attemptID: attempt.attemptID)
                 return .staleConnection
             }
             chats[attempt.key]?.setLocalTurnState(.accepted, for: attempt.runID)
+            chats[attempt.key]?.removeRestorableDraft(draftID: attempt.draftID)
             if let confirmedID = response.runId {
                 confirmSendRunID(confirmedID, for: attempt.runID, in: attempt.key)
             }
@@ -111,7 +185,7 @@ extension ChatStore {
     }
 
     private func handleSendDispatchError(
-        _ error: any Error, attempt: SendAttempt, createdRun: Bool
+        _ error: any Error, attempt: AdmittedSend, createdRun: Bool
     ) throws -> SendOutcome {
         guard connectionVersion == attempt.version else {
             cancelLocalSendIntent(attemptID: attempt.attemptID)
@@ -121,20 +195,21 @@ extension ChatStore {
         if let dispatchError = error as? ChatSendDispatchError {
             if dispatchError.dispatched {
                 chats[attempt.key]?.setLocalTurnState(.ambiguous, for: attempt.runID)
+                chats[attempt.key]?.error = dispatchError.underlying.localizedDescription
                 return .ambiguous(dispatchError.underlying.localizedDescription)
             }
-            rollbackLocalSend(attempt)
+            rollbackLocalSend(attempt, error: dispatchError.underlying)
             throw dispatchError.underlying
         }
-        rollbackLocalSend(attempt)
+        rollbackLocalSend(attempt, error: error)
         throw error
     }
 
-    private func encodeAttachmentsOrRollback(
-        images: [DraftImage], text: String, attempt: SendAttempt
-    ) async throws -> [ChatAttachment] {
+    private func encodeAttachmentsOrRollback(attempt: AdmittedSend) async throws -> [ChatAttachment] {
         let policy = self.policy
         let diagnostics = self.diagnostics
+        let images = attempt.images
+        let text = attempt.text
         do {
             let attachments = try await Task.detached(priority: .userInitiated) {
                 try ImageAttachments.encode(images, message: text, policy: policy, diagnostics: diagnostics)
@@ -142,19 +217,42 @@ extension ChatStore {
             try Task.checkCancellation()
             return attachments
         } catch {
-            rollbackLocalSend(attempt)
+            rollbackLocalSend(attempt, error: error)
             throw error
         }
     }
 
-    private func rollbackLocalSend(_ attempt: SendAttempt) {
+    private func rollbackLocalSend(_ attempt: AdmittedSend, error: any Error) {
         cancelLocalSendIntent(attemptID: attempt.attemptID)
-        guard connectionVersion == attempt.version else { return }
+        guard connectionVersion == attempt.version, var current = chats[attempt.key] else { return }
         if let prior = attempt.priorAmbiguous {
-            chats[attempt.key]?.restoreAmbiguousLocalTurn(prior, replacingAttempt: attempt.attemptID)
-        } else {
-            chats[attempt.key]?.removeLocalTurn(draftID: attempt.runID)
+            current.restoreAmbiguousLocalTurn(prior, replacingAttempt: attempt.attemptID)
+            if current.hasObservedDeliveryEvidence(for: attempt.runID) {
+                current.removeRestorableDraft(draftID: attempt.draftID)
+                current.error = nil
+            } else {
+                current.error = error.localizedDescription
+            }
+            chats[attempt.key] = current
+            return
         }
+        if current.hasObservedDeliveryEvidence(for: attempt.runID) {
+            current.setLocalTurnState(.accepted, for: attempt.runID)
+            current.removeRestorableDraft(draftID: attempt.draftID)
+            current.reconcileLocalTurns(authoritativeTail: false, inFlightRunID: current.run?.id)
+            current.error = nil
+            chats[attempt.key] = current
+            return
+        }
+        current.removeLocalTurn(draftID: attempt.runID)
+        current.error = error.localizedDescription
+        current.enqueueRestorableDraft(
+            RestorableDraft(
+                draftID: attempt.draftID, text: attempt.text, images: attempt.images,
+                kind: attempt.recoveryKind, errorMessage: error.localizedDescription
+            )
+        )
+        chats[attempt.key] = current
     }
 
     private func confirmSendRunID(_ confirmedID: String, for runID: String, in key: String) {

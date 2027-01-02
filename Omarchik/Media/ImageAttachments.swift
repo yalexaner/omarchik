@@ -2,7 +2,7 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
-struct DraftImage: Identifiable, Sendable {
+struct DraftImage: Identifiable, Equatable, Sendable {
     let id = UUID()
     let data: Data
     let origin: ChatAttachment.Origin

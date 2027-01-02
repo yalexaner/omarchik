@@ -283,27 +283,44 @@ struct VoiceHostedChat {
         window?.rootViewController = nil
     }
     private func findChild<T: UIViewController>(_ type: T.Type, in root: UIViewController) -> T? {
-        (root as? T) ?? root.children.lazy.compactMap { findChild(type, in: $0) }.first
+        if let match = root as? T { return match }
+        for child in root.children {
+            if let match = findChild(type, in: child) { return match }
+        }
+        return nil
     }
     private func findSubview<T: UIView>(_ type: T.Type, in root: UIView) -> T? {
-        (root as? T) ?? root.subviews.lazy.compactMap { findSubview(type, in: $0) }.first
+        if let match = root as? T { return match }
+        for subview in root.subviews {
+            if let match = findSubview(type, in: subview) { return match }
+        }
+        return nil
     }
     private func findEnabledElement(labeled label: String, in object: AnyObject) -> NSObject? {
         guard let obj = object as? NSObject else { return nil }
         if obj.accessibilityLabel == label { return (obj as? UIControl).map { $0.isEnabled ? $0 : nil } ?? obj }
-        if let sub = (obj as? UIView)?.subviews.lazy.compactMap({ findEnabledElement(labeled: label, in: $0) }).first {
-            return sub
+        if let view = obj as? UIView, let match = firstEnabledElement(labeled: label, in: view.subviews) {
+            return match
         }
-        if let item = (obj.accessibilityElements ?? []).lazy.compactMap({
-            findEnabledElement(labeled: label, in: $0 as AnyObject)
-        }).first {
-            return item
+        if let elements = obj.accessibilityElements, let match = firstEnabledElement(labeled: label, in: elements) {
+            return match
         }
+        return firstIndexedEnabledElement(labeled: label, in: obj)
+    }
+    private func firstEnabledElement<S: Sequence>(labeled label: String, in items: S) -> NSObject? {
+        for item in items {
+            if let match = findEnabledElement(labeled: label, in: item as AnyObject) { return match }
+        }
+        return nil
+    }
+    private func firstIndexedEnabledElement(labeled label: String, in obj: NSObject) -> NSObject? {
         let count = obj.accessibilityElementCount()
         guard count != NSNotFound, count > 0 else { return nil }
-        return (0..<count).lazy.compactMap {
-            obj.accessibilityElement(at: $0).flatMap { findEnabledElement(labeled: label, in: $0 as AnyObject) }
-        }.first
+        for index in 0..<count {
+            guard let element = obj.accessibilityElement(at: index) else { continue }
+            if let match = findEnabledElement(labeled: label, in: element as AnyObject) { return match }
+        }
+        return nil
     }
 }
 

@@ -9,30 +9,30 @@ struct ChatComposerView: View {
     let voiceController: VoiceDictationController
     var onOpenSettings: @MainActor () -> Void = {}
 
-    @State private var text = ""
-    @State private var images: [DraftImage] = []
-    @State private var selection: [PhotosPickerItem] = []
-    @State private var draftID = UUID()
-    @State private var draftInstanceID = UUID()
-    @State private var textRevision = 0
-    @State private var sendError: String?
-    @State private var importing = false
-    @State private var pendingPastes = 0
-    @State private var draftGeneration = 0
-    @State private var micFocusResignToken = 0
-    @State private var pendingSelectionRequest: VoiceSelectionRequest?
-    @State private var draftTracking = VoiceDraftTracking()
-    @State private var isComposerVisible = false
+    @State var text = ""
+    @State var images: [DraftImage] = []
+    @State var selection: [PhotosPickerItem] = []
+    @State var draftID = UUID()
+    @State var draftInstanceID = UUID()
+    @State var textRevision = 0
+    @State var sendError: String?
+    @State var importing = false
+    @State var pendingPastes = 0
+    @State var draftGeneration = 0
+    @State var micFocusResignToken = 0
+    @State var pendingSelectionRequest: VoiceSelectionRequest?
+    @State var draftTracking = VoiceDraftTracking()
+    @State var isComposerVisible = false
     @Namespace private var composerGlassNamespace
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.scenePhase) var scenePhase
 
-    private let maximumDraftImages = 8
+    let maximumDraftImages = ChatStore.maximumDraftImages
 
     var body: some View {
         let chat = store.chat(session.key)
         Group {
-            if shouldShowComposer {
+            if shouldShowComposer(chat) {
                 composer(chat)
             } else {
                 offlineFooter
@@ -43,6 +43,7 @@ struct ChatComposerView: View {
             isComposerVisible = true
             voiceController.handleViewAppear()
             commitReadyTranscriptIfPossible(sending: store.chat(session.key).sending)
+            claimUnsentDraftIfComposerEmpty()
         }
         .onDisappear {
             isComposerVisible = false
@@ -54,9 +55,16 @@ struct ChatComposerView: View {
         .onChange(of: voiceController.state) { _, newState in
             if newState.isRecordingBarVisible { collapseTrackedSelectionIfNeeded() }
             commitReadyTranscriptIfPossible(sending: store.chat(session.key).sending)
+            claimUnsentDraftIfComposerEmpty()
         }
         .onChange(of: chat.sending) { _, isSending in
             commitReadyTranscriptIfPossible(sending: isSending)
+        }
+        .onChange(of: chat.restorableDrafts) { _, _ in
+            claimUnsentDraftIfComposerEmpty()
+        }
+        .onChange(of: text.isEmpty && images.isEmpty) { _, isEmpty in
+            if isEmpty { claimUnsentDraftIfComposerEmpty() }
         }
         .onChange(of: selection) { _, selected in
             guard !selected.isEmpty, !importing else { return }
@@ -85,22 +93,28 @@ struct ChatComposerView: View {
             if !images.isEmpty {
                 ScrollView(.horizontal) {
                     HStack(spacing: 8) {
-                        ForEach(images) { image in attachmentChip(image, sending: chat.sending) }
+                        ForEach(images) { image in attachmentChip(image) }
                     }
                 }
                 .scrollIndicators(.hidden)
             }
-            if voiceController.state.isRecordingBarVisible {
-                VoiceRecordingBar(
-                    state: voiceController.state,
-                    samples: voiceController.waveformSamples,
-                    elapsedSeconds: voiceController.elapsedSeconds,
-                    onDiscard: { voiceController.requestDiscard() },
-                    onFinish: { voiceController.finishRecordingAndTranscribe() }
-                )
-            } else {
-                standardComposerRow(chat)
+            GlassEffectContainer(spacing: 8) {
+                if voiceController.state.isRecordingBarVisible {
+                    VoiceRecordingBar(
+                        state: voiceController.state,
+                        samples: voiceController.waveformSamples,
+                        elapsedSeconds: voiceController.elapsedSeconds,
+                        canTranscribeAndSend: canTranscribeAndSend(chat),
+                        glassNamespace: composerGlassNamespace,
+                        onDiscard: { voiceController.requestDiscard() },
+                        onFinish: { voiceController.finishRecordingAndTranscribe() },
+                        onTranscribeAndSend: { triggerTranscribeAndSend() }
+                    )
+                } else {
+                    standardComposerRow(chat)
+                }
             }
+            .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: voiceController.state.isRecordingBarVisible)
         }
         .padding(.horizontal, 14)
         .padding(.top, 6)
@@ -108,24 +122,24 @@ struct ChatComposerView: View {
     }
 
     private func standardComposerRow(_ chat: Chat) -> some View {
-        GlassEffectContainer(spacing: 8) {
-            HStack(alignment: .bottom, spacing: 8) {
-                PhotosPicker(
-                    selection: $selection, maxSelectionCount: max(1, maximumDraftImages - images.count),
-                    matching: .images
-                ) {
-                    Image(systemName: "photo")
-                        .font(.body.weight(.medium))
-                        .frame(width: 44, height: 44)
-                        .contentShape(.circle)
-                }
-                .accessibilityLabel("Add Photos")
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .disabled(importing || chat.sending || images.count >= maximumDraftImages)
-                messageField(chat)
-                actionButton(chat)
+        HStack(alignment: .bottom, spacing: 8) {
+            PhotosPicker(
+                selection: $selection, maxSelectionCount: max(1, maximumDraftImages - images.count),
+                matching: .images
+            ) {
+                Image(systemName: "photo")
+                    .font(.body.weight(.medium))
+                    .frame(width: 44, height: 44)
+                    .contentShape(.circle)
             }
+            .accessibilityLabel("Add Photos")
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .circle)
+            .glassEffectID("composerLeading", in: composerGlassNamespace)
+            .disabled(importing || images.count >= maximumDraftImages)
+            messageField(chat)
+                .glassEffectID("composerCenter", in: composerGlassNamespace)
+            actionButton(chat)
         }
     }
 
@@ -134,8 +148,8 @@ struct ChatComposerView: View {
         let micDisabled = chat.sending || voiceController.state != .idle || isIncognito
         return HStack(alignment: .bottom, spacing: 2) {
             PasteableTextView(
-                text: Binding(get: { text }, set: { updateText($0, sending: chat.sending) }),
-                acceptsEdits: !chat.sending,
+                text: Binding(get: { text }, set: { updateText($0) }),
+                acceptsEdits: true,
                 maximumImages: maximumDraftImages,
                 resignFocusToken: draftGeneration &+ micFocusResignToken,
                 selectionRequest: pendingSelectionRequest,
@@ -148,15 +162,12 @@ struct ChatComposerView: View {
                 onImages: { generation, data, overflowed, failedCount in
                     pendingPastes = max(0, pendingPastes - 1)
                     guard generation == draftGeneration else { return }
-                    let sending = store.chat(session.key).sending
-                    addImages(
-                        data, origin: .paste, overflowed: overflowed, failedCount: failedCount, sending: sending
-                    )
+                    addImages(data, origin: .paste, overflowed: overflowed, failedCount: failedCount)
                 }
             )
             Image(systemName: "mic")
                 .font(.body.weight(.medium))
-                .foregroundStyle(micDisabled ? .tertiary : .secondary)
+                .foregroundStyle(micDisabled ? .tertiary : .primary)
                 .accessibilityHidden(true)
                 .frame(width: 40, height: 44)
                 .overlay {
@@ -172,7 +183,7 @@ struct ChatComposerView: View {
 
     @ViewBuilder private func composerNotice(_ chat: Chat) -> some View {
         if voiceController.state.isRecordingBarVisible, chat.run != nil {
-            VoiceStopResponsePill(canStop: composerState.canStop(stopping: chat.stopping)) {
+            VoiceStopResponsePill(canStop: composerState(chat).canStop(stopping: chat.stopping)) {
                 Task { await store.abort(session: session.key) }
             }
         }
@@ -186,6 +197,14 @@ struct ChatComposerView: View {
                 onDiscard: { voiceController.requestDiscard() }
             )
         }
+        ForEach(chat.restorableDrafts) { draft in
+            RestorableDraftBar(
+                draft: draft,
+                canRetry: canRetryRestorableDraft(chat),
+                onPrimaryAction: { handleRestorableDraftPrimaryAction(draft) },
+                onDiscard: { store.discardRestorableDraft(draft.draftID, in: session.key) }
+            )
+        }
         let fallback = chat.messages.isEmpty ? nil : chat.historyError
         if let error = sendError ?? chat.error ?? chat.activeAbortError ?? voiceController.statusNotice ?? fallback {
             Text(error)
@@ -197,18 +216,19 @@ struct ChatComposerView: View {
         }
     }
 
-    private var composerState: ChatComposerPresentation {
+    func composerState(_ chat: Chat) -> ChatComposerPresentation {
         ChatComposerPresentation(
             connectionState: store.connectionState,
             isProbing: store.isProbing,
             reconnectGraceActive: store.reconnectGraceActive,
             text: text,
             imageCount: images.count,
-            hasActiveDictation: voiceController.state.isActiveDictation
+            hasActiveDictation: voiceController.state.isActiveDictation,
+            hasRestorableDrafts: !chat.restorableDrafts.isEmpty
         )
     }
 
-    private var shouldShowComposer: Bool { composerState.shouldShowComposer }
+    private func shouldShowComposer(_ chat: Chat) -> Bool { composerState(chat).shouldShowComposer }
 
     private var offlineFooter: some View {
         Text("Offline · Read-only")
@@ -221,7 +241,7 @@ struct ChatComposerView: View {
             .padding(.vertical, 10)
     }
 
-    private func attachmentChip(_ image: DraftImage, sending: Bool) -> some View {
+    private func attachmentChip(_ image: DraftImage) -> some View {
         ZStack(alignment: .topTrailing) {
             Thumbnail(data: image.data, pixels: 144)
                 .scaledToFill()
@@ -236,16 +256,16 @@ struct ChatComposerView: View {
             .foregroundStyle(.white, .black.opacity(0.72))
             .buttonStyle(.plain)
             .padding(3)
-            .disabled(sending)
         }
     }
 
     private func actionButton(_ chat: Chat) -> some View {
         let isRunning = chat.run != nil
+        let presentation = composerState(chat)
         let enabled =
             isRunning
-            ? composerState.canStop(stopping: chat.stopping)
-            : composerState.canSend(sending: chat.sending, importing: importing, pendingPastes: pendingPastes)
+            ? presentation.canStop(stopping: chat.stopping)
+            : presentation.canSend(sending: chat.sending, importing: importing, pendingPastes: pendingPastes)
         let glass: Glass =
             if isRunning {
                 .regular.tint(.red).interactive()
@@ -266,7 +286,7 @@ struct ChatComposerView: View {
                     if isRunning {
                         Task { await store.abort(session: session.key) }
                     } else {
-                        Task { await send() }
+                        submitCurrentDraft()
                     }
                 }
             }
@@ -275,122 +295,5 @@ struct ChatComposerView: View {
             .glassEffectID("composerAction", in: composerGlassNamespace)
             .disabled(!enabled)
             .animation(reduceMotion ? nil : .snappy(duration: 0.24), value: isRunning)
-    }
-
-    private var canSend: Bool {
-        composerState.canSend(sending: false, importing: false, pendingPastes: 0)
-    }
-
-    private func collapseTrackedSelectionIfNeeded() {
-        guard let range = draftTracking.lastSelectionUTF16,
-            range.location != NSNotFound, range.location >= 0, range.length > 0
-        else { return }
-        let collapsed = min(range.location + range.length, (text as NSString).length)
-        draftTracking.lastSelectionUTF16 = NSRange(location: collapsed, length: 0)
-    }
-
-    private func startVoiceDictation() {
-        let fallbackRange = NSRange(location: (text as NSString).length, length: 0)
-        let anchor = VoiceInsertionAnchor(
-            draftInstanceID: draftInstanceID,
-            textRevision: textRevision,
-            selectionUTF16: draftTracking.lastSelectionUTF16 ?? fallbackRange
-        )
-        micFocusResignToken &+= 1
-        Task { await voiceController.startDictation(anchor: anchor) }
-    }
-
-    private func commitReadyTranscriptIfPossible(sending: Bool) {
-        guard isComposerVisible, !sending, case .readyToInsert(_, let transcript) = voiceController.state else {
-            return
-        }
-        let insertionRange = ChatComposerVoiceInsertion.resolveInsertionRange(
-            anchor: voiceController.insertionAnchor,
-            currentDraftInstanceID: draftInstanceID,
-            currentTextRevision: textRevision,
-            currentSelectionUTF16: draftTracking.lastSelectionUTF16,
-            currentTextLengthUTF16: (text as NSString).length
-        )
-        let result = VoiceTextInsertion.insert(transcript, into: text, selectionUTF16: insertionRange)
-        text = result.text
-        textRevision &+= 1
-        resetDraftID()
-        draftTracking.lastSelectionUTF16 = result.selectionUTF16
-        pendingSelectionRequest = draftTracking.makeSelectionRequest(selectionUTF16: result.selectionUTF16)
-        voiceController.confirmInsertionCommitted()
-    }
-
-    private func updateText(_ value: String, sending: Bool) {
-        guard text != value, !sending else { return }
-        text = value
-        textRevision &+= 1
-        resetDraftID()
-    }
-
-    private func resetDraftID() {
-        draftID = UUID()
-        sendError = nil
-    }
-
-    private func send() async {
-        guard canSend, !importing, pendingPastes == 0, !store.chat(session.key).sending else { return }
-        sendError = nil
-        let submittedDraftID = draftID
-        do {
-            let outcome = try await store.send(text: text, images: images, id: submittedDraftID, to: session.key)
-            switch outcome {
-            case .accepted:
-                if draftID == submittedDraftID {
-                    text = ""
-                    images = []
-                    textRevision &+= 1
-                    draftGeneration += 1
-                    draftTracking.lastSelectionUTF16 = NSRange(location: 0, length: 0)
-                    resetDraftID()
-                }
-            case .ambiguous(let message): sendError = message
-            case .staleConnection: sendError = GatewayError.disconnected.localizedDescription
-            }
-        } catch {
-            sendError = error.localizedDescription
-        }
-    }
-
-    private func addImages(
-        _ data: [Data], origin: ChatAttachment.Origin, overflowed: Bool = false, failedCount: Int = 0, sending: Bool
-    ) {
-        guard !sending else { return }
-        let capacity = maximumDraftImages - images.count
-        let accepted = data.prefix(capacity)
-        for bytes in accepted {
-            diagnostics.record(.media(origin, .selected, width: 0, height: 0, bytes: bytes.count))
-            images.append(DraftImage(data: bytes, origin: origin))
-        }
-        if !accepted.isEmpty { resetDraftID() }
-        if data.isEmpty || failedCount > 0 {
-            diagnostics.record(.media(origin, .rejected, width: 0, height: 0, bytes: 0))
-        }
-        if data.isEmpty {
-            sendError = "No readable image was provided."
-        } else if data.count > capacity || overflowed {
-            let limit = "You can attach up to \(maximumDraftImages) images."
-            sendError = failedCount > 0 ? "Some pasted images couldn’t be read. \(limit)" : limit
-        } else if failedCount > 0 {
-            sendError = "Some pasted images couldn’t be read."
-        }
-    }
-
-    private func importPhotos(_ selected: [PhotosPickerItem]) async {
-        importing = true
-        defer {
-            selection = []
-            importing = false
-        }
-        var result: [Data] = []
-        for item in selected {
-            if let data = try? await item.loadTransferable(type: Data.self) { result.append(data) }
-        }
-        addImages(result, origin: .file, sending: store.chat(session.key).sending)
-        if !result.isEmpty, result.count < selected.count { sendError = "Some selected photos couldn’t be opened." }
     }
 }
