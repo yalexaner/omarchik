@@ -98,6 +98,14 @@ struct TranscriptTestHost {
         postDidChange(to: overlap)
     }
 
+    func drag(to offsetY: CGFloat) {
+        guard let listView = controller.collectionView else { return }
+        controller.scrollViewWillBeginDragging(listView)
+        listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: offsetY), animated: false)
+        controller.scrollViewDidScroll(listView)
+        controller.scrollViewDidEndDragging(listView, willDecelerate: false)
+    }
+
     func tearDown() {
         controller.teardown()
         controller.willMove(toParent: nil)

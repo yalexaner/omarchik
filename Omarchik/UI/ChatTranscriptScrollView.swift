@@ -40,16 +40,6 @@ struct ChatTranscriptScrollView: View {
 }
 
 @MainActor
-final class TranscriptCollectionView: UICollectionView {
-    var onLayoutSubviews: (() -> Void)?
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        onLayoutSubviews?()
-    }
-}
-
-@MainActor
 final class TranscriptCompositionalLayout: UICollectionViewCompositionalLayout {
     var shouldSuppressStraddlingOffsetAdjustment: (([IndexPath], CGFloat) -> Bool)?
     private var lastBoundsWidth: CGFloat?
@@ -238,21 +228,24 @@ extension ChatTranscriptViewController {
 
         preflightUntouchedRowShrinkIfNeeded(dirtyRows: dirtyRows, measuredHeights: measuredHeights, in: listView)
         var flushedEntries: [(CellID, IndexPath)] = []
-        UIView.performWithoutAnimation {
-            for cellID in dirtyRows where !isAnimatingExplicitResize(rowID: cellID) {
-                guard let path = dataSource?.indexPath(for: cellID),
-                    flushCellLayout(rowID: cellID, at: path, in: listView)
-                else { continue }
-                flushedEntries.append((cellID, path))
+        performProgrammaticScroll {
+            UIView.performWithoutAnimation {
+                for cellID in dirtyRows where !isAnimatingExplicitResize(rowID: cellID) {
+                    guard let path = dataSource?.indexPath(for: cellID),
+                        flushCellLayout(rowID: cellID, at: path, in: listView)
+                    else { continue }
+                    flushedEntries.append((cellID, path))
+                }
+                guard !flushedEntries.isEmpty else { return }
+                listView.setNeedsLayout()
+                listView.layoutIfNeeded()
+                invalidateStaleRowLayouts(at: flushedEntries, in: listView)
             }
-            guard !flushedEntries.isEmpty else { return }
-            listView.setNeedsLayout()
-            listView.layoutIfNeeded()
-            invalidateStaleRowLayouts(at: flushedEntries, in: listView)
         }
         if !flushedEntries.isEmpty {
             reconcileBottomReserveIfNeeded(in: listView, alignUntouchedAnchor: true)
             clampOffsetToLegalMaximumIfNeeded(in: listView)
+            followBottomIfNeeded(in: listView)
             updateReturnButtonVisibility()
         }
     }
@@ -326,10 +319,12 @@ extension ChatTranscriptViewController {
         isExpanding: Bool, userCell: TranscriptUserCell?
     ) {
         if !isExpanding { preflightExplicitResizeShrinkIfNeeded(rowID: target.rowID, in: listView) }
-        listView.performBatchUpdates(nil)
-        userCell?.commitToggleVisualLayout()
-        listView.layoutIfNeeded()
-        reconcileExplicitResizeReserve(in: listView, alignUntouchedAnchor: !isExpanding)
+        performProgrammaticScroll {
+            listView.performBatchUpdates(nil)
+            userCell?.commitToggleVisualLayout()
+            listView.layoutIfNeeded()
+            reconcileExplicitResizeReserve(in: listView, alignUntouchedAnchor: !isExpanding)
+        }
         guard isExpanding, !isTornDown, lastScopeKey == target.scopeKey,
             scrollState.userInteractionGeneration == target.interactionGeneration,
             !scrollState.isUserDragging, !listView.isDragging, !listView.isTracking,
@@ -348,7 +343,7 @@ extension ChatTranscriptViewController {
                 returnButtonHeight: pillHeight
             )
         else { return }
-        listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: targetY), animated: false)
+        setProgrammaticOffsetY(targetY, in: listView)
     }
     func animateRowResize(rowID: CellID, mutation: @escaping @MainActor () -> Void) {
         guard !isTornDown, !isApplyingSnapshot, let listView = collectionView, listView.window != nil else {
@@ -374,9 +369,11 @@ extension ChatTranscriptViewController {
     private func runRowResizeBatchUpdate(in listView: UICollectionView, rowID: CellID) {
         preflightExplicitResizeShrinkIfNeeded(rowID: rowID, in: listView)
         let applyBatch = {
-            listView.performBatchUpdates(nil)
-            listView.layoutIfNeeded()
-            self.reconcileExplicitResizeReserve(in: listView, alignUntouchedAnchor: true)
+            self.performProgrammaticScroll {
+                listView.performBatchUpdates(nil)
+                listView.layoutIfNeeded()
+                self.reconcileExplicitResizeReserve(in: listView, alignUntouchedAnchor: true)
+            }
         }
         if reduceMotion {
             UIView.performWithoutAnimation(applyBatch)

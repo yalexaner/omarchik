@@ -48,32 +48,43 @@ struct TranscriptPerformanceTests {
         #expect(!state.showReturnButton)
     }
 
-    @Test func manualScrollCancelsActiveOperationsAndNeverReArmsAutoFollow() {
+    @Test func manualScrollAndStickyBottomFollowStateTransitions() {
         var state = TranscriptScrollState()
         let openGen = state.beginInitialOpen()
-        #expect(openGen != nil)
-        // Reentrant beginInitialOpen while active must return nil instead of restarting generation.
-        #expect(state.beginInitialOpen() == nil)
+        #expect(openGen != nil && state.isFollowingBottom && state.beginInitialOpen() == nil)
         state.beginManualScroll()
-        #expect(state.operation == .idle)
-        #expect(state.hasCompletedInitialPositioning)
+        #expect(state.operation == .idle && !state.isFollowingBottom && state.hasCompletedInitialPositioning)
         #expect(state.beginInitialOpen() == nil)
         state.endManualScroll()
 
         let jumpGen = state.beginJumpToBottom()
-        #expect(state.operation == .jumpToBottom(generation: jumpGen))
-        state.beginManualScroll()
-        #expect(state.operation == .idle)
-        state.endManualScroll()
-        // Reaching bottom hides pill without starting any follow operation.
-        state.updateVisibility(
-            viewport: TranscriptViewport(offsetY: 500, boundsHeight: 500, contentHeight: 1_000),
-            hasMessages: true
-        )
-        #expect(!state.showReturnButton && state.operation == .idle)
+        #expect(state.operation == .jumpToBottom(generation: jumpGen) && state.isFollowingBottom)
+        state.completeJumpToBottom(generation: jumpGen)
+        #expect(state.operation == .idle && state.isFollowingBottom)
 
+        // Non-user upward offset decrease must preserve sticky follow.
+        let above = TranscriptViewport(offsetY: 450, boundsHeight: 500, contentHeight: 1_000)
+        state.observeScroll(previousOffsetY: 500, viewport: above, hasSendAnchor: false, isUserScroll: false)
+        #expect(state.isFollowingBottom)
+
+        // Upward drag disarms follow; 19 pt short hides pill without arming; <= 2 pt downward without reserve arms.
+        state.beginManualScroll()
+        state.observeScroll(previousOffsetY: 500, viewport: above, hasSendAnchor: false, isUserScroll: true)
+        #expect(!state.isFollowingBottom)
+        let nineteenShort = TranscriptViewport(offsetY: 481, boundsHeight: 500, contentHeight: 1_000)
+        state.observeScroll(previousOffsetY: 450, viewport: nineteenShort, hasSendAnchor: false, isUserScroll: true)
+        state.updateVisibility(viewport: nineteenShort, hasMessages: true)
+        #expect(!state.showReturnButton && !state.isFollowingBottom)
+        let atBottom = TranscriptViewport(offsetY: 499, boundsHeight: 500, contentHeight: 1_000)
+        state.observeScroll(previousOffsetY: 481, viewport: atBottom, hasSendAnchor: false, isUserScroll: true)
+        #expect(state.isFollowingBottom)
+        state.endManualScroll()
+
+        // Local send disarms follow and live reserve blocks re-arming.
+        state.beginLocalSend(attemptID: UUID(), anchorRowID: "local:d1:user")
+        #expect(!state.isFollowingBottom)
         state.resetForSession()
-        #expect(!state.hasCompletedInitialPositioning && state.beginInitialOpen() != nil)
+        #expect(!state.hasCompletedInitialPositioning && !state.isFollowingBottom && state.beginInitialOpen() != nil)
     }
 
     @Test @MainActor func uiStateHoistsRowStateAndSkipsFullRebuildOnLiveDelta() {

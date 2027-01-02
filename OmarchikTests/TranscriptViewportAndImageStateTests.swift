@@ -292,7 +292,7 @@ struct TranscriptViewportAndImageStateTests {
 
         let viewport = controller.currentViewport(listView)
         let readingOffset = min(viewport.maximumOffsetY, viewport.minimumOffsetY + 80)
-        listView.setContentOffset(CGPoint(x: 0, y: readingOffset), animated: false)
+        host.drag(to: readingOffset)
         listView.layoutIfNeeded()
 
         let visibleTurns = listView.indexPathsForVisibleItems.sorted().compactMap { path -> (IndexPath, String)? in

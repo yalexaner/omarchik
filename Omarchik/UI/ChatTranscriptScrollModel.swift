@@ -229,10 +229,12 @@ enum TranscriptScrollOperation: Equatable, Sendable {
 struct TranscriptScrollState: Equatable, Sendable {
     static let showThreshold: CGFloat = 48
     static let hideThreshold: CGFloat = 20
+    static let followArmTolerance: CGFloat = 2
 
     private(set) var operation: TranscriptScrollOperation = .idle
     private(set) var isUserDragging = false
     private(set) var isDecelerating = false
+    private(set) var isFollowingBottom = false
     private(set) var showReturnButton = false
     private(set) var userInteractionGeneration = 0
     private(set) var operationGeneration = 0
@@ -242,6 +244,10 @@ struct TranscriptScrollState: Equatable, Sendable {
         viewport: TranscriptViewport, hasMessages: Bool, hasPendingJump: Bool = false, hasQueuedSend: Bool = false
     ) {
         guard hasMessages, viewport.isLaidOut, !hasPendingJump, !hasQueuedSend else {
+            showReturnButton = false
+            return
+        }
+        if isFollowingBottom {
             showReturnButton = false
             return
         }
@@ -261,11 +267,40 @@ struct TranscriptScrollState: Equatable, Sendable {
     }
 
     mutating func beginManualScroll() {
+        if operation != .idle { isFollowingBottom = false }
         isUserDragging = true
         isDecelerating = false
         userInteractionGeneration += 1
         operation = .idle
         hasCompletedInitialPositioning = true
+    }
+
+    mutating func observeScroll(
+        previousOffsetY: CGFloat,
+        viewport: TranscriptViewport,
+        hasSendAnchor: Bool,
+        isUserScroll: Bool
+    ) {
+        guard isUserScroll, viewport.isLaidOut, operation == .idle else { return }
+        let offsetY = viewport.offsetY
+        if offsetY < previousOffsetY - 0.5 {
+            let awayFromBottomThreshold: CGFloat = isUserDragging ? 0.5 : Self.followArmTolerance
+            if offsetY >= viewport.minimumOffsetY - 0.5, viewport.distanceFromRealBottom > awayFromBottomThreshold {
+                isFollowingBottom = false
+            }
+            return
+        }
+        guard offsetY > previousOffsetY + 0.5,
+            previousOffsetY >= viewport.minimumOffsetY - 0.5,
+            viewport.bottomReserveInset <= 0.5, !hasSendAnchor,
+            offsetY >= viewport.targetOffsetForRealBottom - Self.followArmTolerance
+        else { return }
+        isFollowingBottom = true
+        showReturnButton = false
+    }
+
+    mutating func disarmBottomFollow() {
+        isFollowingBottom = false
     }
 
     mutating func endDragging(willDecelerate: Bool) {
@@ -288,6 +323,8 @@ struct TranscriptScrollState: Equatable, Sendable {
         else { return nil }
         operationGeneration += 1
         operation = .initialOpen(generation: operationGeneration)
+        isFollowingBottom = true
+        showReturnButton = false
         return operationGeneration
     }
 
@@ -300,6 +337,7 @@ struct TranscriptScrollState: Equatable, Sendable {
     mutating func beginJumpToBottom() -> Int {
         operationGeneration += 1
         operation = .jumpToBottom(generation: operationGeneration)
+        isFollowingBottom = true
         showReturnButton = false
         return operationGeneration
     }
@@ -312,6 +350,7 @@ struct TranscriptScrollState: Equatable, Sendable {
     mutating func beginLocalSend(attemptID: UUID, anchorRowID: String) {
         operationGeneration += 1
         operation = .localSend(attemptID: attemptID, anchorRowID: anchorRowID)
+        isFollowingBottom = false
         showReturnButton = false
         hasCompletedInitialPositioning = true
     }
@@ -330,6 +369,7 @@ struct TranscriptScrollState: Equatable, Sendable {
         operation = .idle
         isUserDragging = false
         isDecelerating = false
+        isFollowingBottom = false
         showReturnButton = false
         userInteractionGeneration = 0
         operationGeneration = 0

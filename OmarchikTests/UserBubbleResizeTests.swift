@@ -316,9 +316,7 @@ extension TranscriptDeviceLayoutTests {
         let img = try userCell(for: controller.lastItemIDs[2], in: controller)
         let imgBefore = try #require(listView.layoutAttributesForItem(at: img.path)?.frame)
         #expect(imgBefore.height > 220)
-        listView.setContentOffset(
-            CGPoint(x: 0, y: max(-topInset, imgBefore.maxY - usable * 0.78 - topInset)), animated: false
-        )
+        host.drag(to: max(-topInset, imgBefore.maxY - usable * 0.78 - topInset))
         listView.layoutIfNeeded()
         controller.updateReturnButtonVisibility()
         let offsetBeforeExpand = listView.contentOffset.y
@@ -332,7 +330,7 @@ extension TranscriptDeviceLayoutTests {
         img.cell.bubbleView.triggerToggle()
         #expect(abs(listView.contentOffset.y - offsetBeforeCollapse) <= 1.0)
 
-        listView.setContentOffset(CGPoint(x: 0, y: imgBefore.minY + 110 - topInset), animated: false)
+        host.drag(to: imgBefore.minY + 110 - topInset)
         listView.layoutIfNeeded()
         img.cell.bubbleView.triggerToggle()
         let frameAfterOffTop = try #require(listView.layoutAttributesForItem(at: img.path)?.frame)
@@ -340,7 +338,7 @@ extension TranscriptDeviceLayoutTests {
 
         let huge = try userCell(for: controller.lastItemIDs[3], in: controller)
         let hugeBefore = try #require(listView.layoutAttributesForItem(at: huge.path)?.frame)
-        listView.setContentOffset(CGPoint(x: 0, y: hugeBefore.minY - 200 - topInset), animated: false)
+        host.drag(to: hugeBefore.minY - 200 - topInset)
         listView.layoutIfNeeded()
         huge.cell.bubbleView.triggerToggle()
         let hugeAfter = try #require(listView.layoutAttributesForItem(at: huge.path)?.frame)

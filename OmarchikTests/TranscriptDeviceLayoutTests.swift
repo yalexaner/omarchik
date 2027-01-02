@@ -208,7 +208,7 @@ struct TranscriptDeviceLayoutTests {
 
         let initialFrame = try #require(listView.layoutAttributesForItem(at: fixture.path)?.frame)
         let topInset = listView.adjustedContentInset.top
-        listView.setContentOffset(CGPoint(x: 0, y: initialFrame.minY + 180 - topInset), animated: false)
+        host.drag(to: initialFrame.minY + 180 - topInset)
         listView.layoutIfNeeded()
         let unobscuredTop = listView.contentOffset.y + topInset
         #expect(initialFrame.minY < unobscuredTop && initialFrame.maxY > unobscuredTop)
@@ -277,9 +277,7 @@ struct TranscriptDeviceLayoutTests {
         let turn1RowID = try #require(controller.lastItemIDs.dropFirst().first)
         let turn1Path = try #require(controller.dataSource?.indexPath(for: .row(scope: "c1::s1", id: turn1RowID)))
         let turn1Frame = try #require(listView.layoutAttributesForItem(at: turn1Path)?.frame)
-        listView.setContentOffset(
-            CGPoint(x: 0, y: turn1Frame.maxY + 80 - listView.adjustedContentInset.top), animated: false
-        )
+        host.drag(to: turn1Frame.maxY + 80 - listView.adjustedContentInset.top)
         listView.layoutIfNeeded()
         #expect(turn1Frame.maxY <= listView.contentOffset.y + listView.adjustedContentInset.top)
         let offsetBeforeAbove = listView.contentOffset.y

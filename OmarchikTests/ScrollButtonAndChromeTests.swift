@@ -38,8 +38,7 @@ extension TranscriptDeviceLayoutTests {
         #expect(lastFrame.maxY <= controller.unobscuredRect(in: listView).maxY + 1.0)
 
         // Scroll up past show threshold: pill appears 12 pt above safe area with >= 44 pt hit height.
-        listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
-        controller.scrollViewDidScroll(listView)
+        host.drag(to: -listView.adjustedContentInset.top)
         controller.view.layoutIfNeeded()
 
         #expect(!button.isHidden && button.alpha == 1 && button.frame.height >= 44)
@@ -114,8 +113,7 @@ extension TranscriptDeviceLayoutTests {
         try await TranscriptTestHost.awaitSettled(controller)
 
         // 1) Tap during an in-flight structural snapshot queues pendingJump and drains on completion.
-        listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
-        controller.scrollViewDidScroll(listView)
+        host.drag(to: -listView.adjustedContentInset.top)
         chat.messages.append(ChatMessage(role: "user", id: "m-extra", content: [.text("New tail")]))
         controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
         #expect(controller.isApplyingSnapshot)
@@ -137,8 +135,7 @@ extension TranscriptDeviceLayoutTests {
         try await TranscriptTestHost.awaitSettled(controller)
         #expect(controller.bottomReserveInset > 0 && controller.sendAnchor?.rowID == turn.presentationID)
 
-        listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
-        controller.scrollViewDidScroll(listView)
+        host.drag(to: -listView.adjustedContentInset.top)
         chat.messages.append(
             ChatMessage(role: "assistant", id: "a-jump", content: [.text("Short reply")], runId: "d-jump"))
         controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
@@ -210,8 +207,7 @@ extension TranscriptDeviceLayoutTests {
             TranscriptTestHost.makeConfig(state: state, chat: chat, composerInset: 148, reduceMotion: false))
         try await TranscriptTestHost.awaitSettled(controller)
 
-        listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
-        controller.scrollViewDidScroll(listView)
+        host.drag(to: -listView.adjustedContentInset.top)
         controller.view.layoutIfNeeded()
         #expect(!button.isHidden)
         let tallSafeBottom = controller.view.safeAreaLayoutGuide.layoutFrame.maxY - 12
@@ -245,8 +241,7 @@ extension TranscriptDeviceLayoutTests {
         let chat = makeLongChat()
         controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, reduceMotion: false))
         try await TranscriptTestHost.awaitSettled(controller)
-        listView.setContentOffset(CGPoint(x: 0, y: -listView.adjustedContentInset.top), animated: false)
-        controller.scrollViewDidScroll(listView)
+        host.drag(to: -listView.adjustedContentInset.top)
         #expect(!button.isHidden && controller.scrollState.showReturnButton)
 
         // Missing row send intent hides immediately on scheduleApply, then restores pill when cancelled.
@@ -292,5 +287,61 @@ extension TranscriptDeviceLayoutTests {
         draft = ""
         representable.applyConfiguration(to: view)
         #expect(view.text.isEmpty && !placeholder.isHidden)
+    }
+
+    @Test @MainActor func slowHalfPointDragsDisarmFollowArmAtBottomAndRatchetReserve() async throws {
+        let host = TranscriptTestHost.make()
+        defer { host.tearDown() }
+        let (state, controller) = (host.state, host.controller)
+        let listView = try #require(controller.collectionView)
+
+        var chat = makeLongChat(count: 16)
+        controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat))
+        try await TranscriptTestHost.awaitSettled(controller)
+        #expect(controller.scrollState.isFollowingBottom)
+
+        // 1. Slow pixel-sized upward drag (20 pt in <= 0.5 pt steps) disarms follow before release and keeps offset.
+        let stepSize = 1.0 / max(2, listView.traitCollection.displayScale)
+        let upSteps = Int((20.0 / stepSize).rounded())
+        let startY = listView.contentOffset.y
+        stepDrag(in: controller, listView: listView, steps: upSteps, stepDelta: -stepSize)
+        #expect(!controller.scrollState.isFollowingBottom)
+        controller.scrollViewDidEndDragging(listView, willDecelerate: false)
+        #expect(!controller.scrollState.isFollowingBottom)
+        #expect(abs(listView.contentOffset.y - (startY - CGFloat(upSteps) * stepSize)) <= 1.0)
+
+        // 2. Slow downward drag in <= 0.5 pt increments to real bottom arms sticky follow.
+        let returnDistance = controller.currentViewport(listView).targetOffsetForRealBottom - listView.contentOffset.y
+        let downSteps = Int((returnDistance / stepSize).rounded(.up))
+        stepDrag(in: controller, listView: listView, steps: downSteps, stepDelta: stepSize)
+        controller.scrollViewDidEndDragging(listView, willDecelerate: false)
+        #expect(controller.scrollState.isFollowingBottom)
+
+        // 3. Slow upward drag inside an active Turn 2+ reserve ratchets bottomReserveInset down live before finger-up.
+        let turn = LocalUserTurn(draftID: "d-slow-ratchet", text: "Slow drag reserve test", imagePreviews: [])
+        chat.upsertLocalTurn(turn)
+        controller.apply(
+            TranscriptTestHost.makeConfig(state: state, chat: chat, intent: TranscriptTestHost.makeSendIntent(turn)))
+        try await TranscriptTestHost.awaitSettled(controller)
+        let initialReserve = controller.bottomReserveInset
+        #expect(initialReserve > 40)
+
+        let ratchetSteps = Int((12.0 / stepSize).rounded())
+        stepDrag(in: controller, listView: listView, steps: ratchetSteps, stepDelta: -stepSize)
+        #expect(controller.bottomReserveInset < initialReserve - 8)
+        controller.scrollViewDidEndDragging(listView, willDecelerate: false)
+    }
+
+    @MainActor
+    private func stepDrag(
+        in controller: ChatTranscriptViewController, listView: UICollectionView, steps: Int, stepDelta: CGFloat
+    ) {
+        controller.scrollViewWillBeginDragging(listView)
+        var currentY = listView.contentOffset.y
+        for _ in 0..<steps {
+            currentY += stepDelta
+            listView.setContentOffset(CGPoint(x: 0, y: currentY), animated: false)
+            controller.scrollViewDidScroll(listView)
+        }
     }
 }

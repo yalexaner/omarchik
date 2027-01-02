@@ -206,7 +206,8 @@ extension ChatTranscriptViewController {
     func capturePrependAnchorIfNeeded(
         previousIDs: [String], nextIDs: [String], previousHasOlderPage: Bool, nextHasOlderPage: Bool
     ) {
-        guard let listView = collectionView, !scrollState.isUserDragging, !scrollState.isDecelerating,
+        guard let listView = collectionView, !scrollState.isFollowingBottom,
+            !scrollState.isUserDragging, !scrollState.isDecelerating,
             !listView.isDecelerating, !previousIDs.isEmpty, !nextIDs.isEmpty
         else { return }
         let unobscured = unobscuredRect(in: listView)
@@ -270,7 +271,7 @@ extension ChatTranscriptViewController {
         let viewport = currentViewport(listView)
         let clamped = min(viewport.maximumOffsetY, max(viewport.minimumOffsetY, attrs.frame.minY - anchor.relativeMinY))
         if abs(listView.contentOffset.y - clamped) > 0.5 {
-            listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: clamped), animated: false)
+            setProgrammaticOffsetY(clamped, in: listView)
         }
     }
 
@@ -290,15 +291,17 @@ extension ChatTranscriptViewController {
             abs(listView.contentOffset.y - viewport.targetOffsetForRealBottom) > 1
             || (isLongChat && !isLastRowMaterialized(in: listView))
         guard needsAlign else { return }
-        listView.setContentOffset(
-            CGPoint(x: listView.contentOffset.x, y: viewport.targetOffsetForRealBottom), animated: false
-        )
-        guard isLongChat, !isLastRowMaterialized(in: listView),
-            let lastID = lastItemIDs.last,
-            let lastPath = dataSource?.indexPath(for: .row(scope: lastScopeKey, id: lastID))
-        else { return }
-        listView.scrollToItem(at: lastPath, at: .bottom, animated: false)
-        listView.layoutIfNeeded()
+        performProgrammaticScroll {
+            listView.setContentOffset(
+                CGPoint(x: listView.contentOffset.x, y: viewport.targetOffsetForRealBottom), animated: false
+            )
+            guard isLongChat, !isLastRowMaterialized(in: listView),
+                let lastID = lastItemIDs.last,
+                let lastPath = dataSource?.indexPath(for: .row(scope: lastScopeKey, id: lastID))
+            else { return }
+            listView.scrollToItem(at: lastPath, at: .bottom, animated: false)
+            listView.layoutIfNeeded()
+        }
     }
 
     func unobscuredRect(in listView: UICollectionView) -> CGRect {
@@ -338,8 +341,9 @@ extension ChatTranscriptViewController {
         activeCorrectionPasses = 0
         recoveryTask?.cancel()
         recoveryTask = nil
+        lastObservedOffsetY = scrollView.contentOffset.y
         scrollState.beginManualScroll()
-        if !hasActiveRunOrSend, bottomReserveInset <= 0.5 { sendAnchor = nil }
+        if bottomReserveInset <= 0.5 { sendAnchor = nil }
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
@@ -350,6 +354,7 @@ extension ChatTranscriptViewController {
             if let listView = collectionView {
                 reconcileBottomReserveIfNeeded(in: listView, ignoreScrollViewDragging: true)
                 clampOffsetToLegalMaximumIfNeeded(in: listView, ignoreScrollViewDragging: true)
+                followBottomIfNeeded(in: listView, ignoreScrollViewDragging: true)
             }
         }
         updateReturnButtonVisibility()
@@ -362,7 +367,13 @@ extension ChatTranscriptViewController {
         if let listView = collectionView {
             reconcileBottomReserveIfNeeded(in: listView)
             clampOffsetToLegalMaximumIfNeeded(in: listView)
+            followBottomIfNeeded(in: listView)
         }
+        updateReturnButtonVisibility()
+    }
+
+    func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
+        scrollState.disarmBottomFollow()
         updateReturnButtonVisibility()
     }
 
@@ -381,6 +392,7 @@ extension ChatTranscriptViewController {
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        updateReturnButtonVisibility()
+        guard let listView = collectionView else { return }
+        handleScrollDidScroll(in: listView)
     }
 }

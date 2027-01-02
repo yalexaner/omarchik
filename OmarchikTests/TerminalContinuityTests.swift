@@ -45,7 +45,7 @@ struct TerminalContinuityTests {
             liveHeight = try #require(listView.layoutAttributesForItem(at: path)?.frame.height)
             let inset = listView.adjustedContentInset
             let maxY = listView.contentSize.height - listView.bounds.height + inset.bottom
-            listView.setContentOffset(CGPoint(x: 0, y: max(200, maxY - 24)), animated: false)
+            host.drag(to: max(200, maxY - 24))
             listView.layoutIfNeeded()
             expectedOffset = listView.contentOffset.y
             let frame = listView.layoutAttributesForItem(at: path)?.frame ?? .zero

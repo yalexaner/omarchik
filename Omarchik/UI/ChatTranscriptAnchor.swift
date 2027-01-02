@@ -104,9 +104,7 @@ extension ChatTranscriptViewController {
         setBottomReserveInset(nextReserve, in: listView)
         if alignUntouchedAnchor, !activelyScrolling, nextReserve > 0.5 {
             if let targetY = measuredSendTarget(rowID: anchor.rowID, in: listView)?.targetOffset {
-                if abs(listView.contentOffset.y - targetY) > 0.5 {
-                    listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: targetY), animated: false)
-                }
+                if abs(listView.contentOffset.y - targetY) > 0.5 { setProgrammaticOffsetY(targetY, in: listView) }
             }
         }
         clampOffsetToLegalMaximumIfNeeded(in: listView, ignoreScrollViewDragging: ignoreScrollViewDragging)
@@ -117,17 +115,6 @@ extension ChatTranscriptViewController {
         ignoreScrollViewDragging: Bool, in listView: UICollectionView
     ) {
         let activelyScrolling = isActivelyScrolling(in: listView, ignoreScrollViewDragging: ignoreScrollViewDragging)
-        if hasActiveRunOrSend {
-            if activelyScrolling {
-                if measured.neededReserve > bottomReserveInset + 0.5 {
-                    setBottomReserveInset(measured.neededReserve, in: listView)
-                }
-                return
-            }
-            setBottomReserveInset(measured.neededReserve, in: listView)
-            clampOffsetToLegalMaximumIfNeeded(in: listView, ignoreScrollViewDragging: ignoreScrollViewDragging)
-            return
-        }
         if activelyScrolling {
             if let boundsOverride, bottomReserveInset > 0.5 {
                 let offsetNeeded = max(
@@ -138,12 +125,15 @@ extension ChatTranscriptViewController {
             }
             return
         }
-        if bottomReserveInset <= 0.5 || viewport.offsetY <= viewport.targetOffsetForRealBottom + 0.5 {
+        let effectiveBounds = boundsOverride ?? viewport.boundsHeight
+        let effectiveBottomTarget = max(
+            viewport.minimumOffsetY, viewport.realContentHeight - (effectiveBounds - viewport.composerOcclusion)
+        )
+        if bottomReserveInset <= 0.5 || viewport.offsetY <= effectiveBottomTarget + 0.5 {
             clearSendAnchorTracking()
             clampOffsetToLegalMaximumIfNeeded(in: listView, ignoreScrollViewDragging: ignoreScrollViewDragging)
             return
         }
-        let effectiveBounds = boundsOverride ?? viewport.boundsHeight
         let offsetNeeded = max(
             0, viewport.offsetY + effectiveBounds - viewport.composerOcclusion - viewport.realContentHeight
         )
@@ -162,7 +152,7 @@ extension ChatTranscriptViewController {
         listView.layoutIfNeeded()
         let targetOffset = currentViewport(listView).targetOffsetForRealBottom
         let animated = !reduceMotion && listView.window != nil
-        listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: targetOffset), animated: animated)
+        setProgrammaticOffsetY(targetOffset, animated: animated, in: listView)
         if !animated || abs(listView.contentOffset.y - targetOffset) <= 0.5 {
             activeCorrectionPasses = 2
             scheduleBoundedBottomCorrection(operation: .jumpToBottom(generation: generation))
@@ -180,6 +170,7 @@ extension ChatTranscriptViewController {
         guard intent.attemptID != lastConsumedSendAttemptID else { return }
         if queuedSendIntent?.intent.attemptID != intent.attemptID {
             pendingJump = nil
+            scrollState.disarmBottomFollow()
             queuedSendIntent = QueuedSendIntent(
                 intent: intent, scopeKey: scopeKey,
                 interactionGeneration: scrollState.userInteractionGeneration
@@ -248,7 +239,9 @@ extension ChatTranscriptViewController {
             activeCorrectionPasses = 0
             recoveryTask?.cancel()
             recoveryTask = nil
-            if let listView = collectionView { listView.setContentOffset(listView.contentOffset, animated: false) }
+            if let listView = collectionView {
+                performProgrammaticScroll { listView.setContentOffset(listView.contentOffset, animated: false) }
+            }
         }
         clearSendAnchorTracking()
     }
@@ -273,8 +266,12 @@ extension ChatTranscriptViewController {
             updateReturnButtonVisibility()
             return
         }
-        guard currentViewport(listView).isLaidOut,
-            let measured = measuredSendTarget(rowID: intent.userPresentationID, in: listView)
+        let viewport = currentViewport(listView)
+        guard viewport.isLaidOut,
+            let measured = measuredSendTarget(
+                rowID: intent.userPresentationID, in: listView,
+                boundsHeightOverride: initialSendBoundsOverride(for: viewport)
+            )
         else { return }
 
         cancelQueuedSendIntent()
@@ -291,11 +288,19 @@ extension ChatTranscriptViewController {
         let rowID = intent.userPresentationID
         scrollState.beginLocalSend(attemptID: intent.attemptID, anchorRowID: rowID)
         setReturnButtonVisible(false, animated: false)
-        applySendAlignment(rowID: rowID, measured: measured, in: listView)
+        let animated =
+            !reduceMotion && listView.window != nil && abs(listView.contentOffset.y - measured.targetOffset) > 0.5
         listView.layoutIfNeeded()
+        applySendAlignment(rowID: rowID, measured: measured, animated: animated, in: listView)
+        if !animated { listView.layoutIfNeeded() }
         startLocalSendEntrance(rowID: rowID, in: listView)
-        activeCorrectionPasses = 2
-        scheduleBoundedSendAlignment(attemptID: intent.attemptID, anchorRowID: rowID)
+        if animated {
+            activeCorrectionPasses = 0
+            scheduleSendAnimationWatchdog(attemptID: intent.attemptID, anchorRowID: rowID)
+        } else {
+            activeCorrectionPasses = 2
+            scheduleBoundedSendAlignment(attemptID: intent.attemptID, anchorRowID: rowID)
+        }
         updateReturnButtonVisibility()
     }
 
@@ -333,21 +338,23 @@ extension ChatTranscriptViewController {
     }
 
     func alignActiveLocalSendIfNeeded(in listView: UICollectionView) {
+        let viewport = currentViewport(listView)
+        let boundsOverride = reconcileBoundsHeightOverride(for: viewport)
         guard case .localSend(_, let rowID) = scrollState.operation,
             !isApplyingSnapshot, nextPendingConfig == nil,
-            let measured = measuredSendTarget(rowID: rowID, in: listView)
+            let measured = measuredSendTarget(rowID: rowID, in: listView, boundsHeightOverride: boundsOverride)
         else { return }
         applySendAlignment(rowID: rowID, measured: measured, in: listView)
     }
 
-    private func applySendAlignment(rowID: String, measured: SendTarget, in listView: UICollectionView) {
+    private func applySendAlignment(
+        rowID: String, measured: SendTarget, animated: Bool = false, in listView: UICollectionView
+    ) {
         let interactionGen = scrollState.userInteractionGeneration
         sendAnchor = measured.retainsSendAnchor ? SendAnchor(rowID: rowID, sendGeneration: interactionGen) : nil
         setBottomReserveInset(measured.neededReserve, in: listView)
         if abs(listView.contentOffset.y - measured.targetOffset) > 0.5 {
-            listView.setContentOffset(
-                CGPoint(x: listView.contentOffset.x, y: measured.targetOffset), animated: false
-            )
+            setProgrammaticOffsetY(measured.targetOffset, animated: animated, in: listView)
         }
     }
 

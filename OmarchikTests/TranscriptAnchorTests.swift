@@ -8,20 +8,19 @@ import UIKit
 struct TranscriptAnchorTests {
     @MainActor
     private func awaitContentBeyondAnchor(
-        _ controller: ChatTranscriptViewController, in listView: UICollectionView
+        rowID: String, _ controller: ChatTranscriptViewController, in listView: UICollectionView
     ) async throws {
-        let anchorRowID = try #require(controller.sendAnchor?.rowID)
         for _ in 0..<80 {
             listView.setNeedsLayout()
             listView.layoutIfNeeded()
             let anchorBottom = try #require(
-                controller.measuredSendTarget(rowID: anchorRowID, in: listView)?.desiredBottomY
+                controller.measuredSendTarget(rowID: rowID, in: listView)?.desiredBottomY
             )
             if controller.currentViewport(listView).realContentHeight >= anchorBottom { return }
             try await Task.sleep(for: .milliseconds(10))
         }
         let anchorBottom = try #require(
-            controller.measuredSendTarget(rowID: anchorRowID, in: listView)?.desiredBottomY
+            controller.measuredSendTarget(rowID: rowID, in: listView)?.desiredBottomY
         )
         #expect(controller.currentViewport(listView).realContentHeight >= anchorBottom)
     }
@@ -187,20 +186,21 @@ struct TranscriptAnchorTests {
         #expect(consumed == [turn2.attemptID] && controller.bottomReserveInset > 0)
         let anchorOffset = listView.contentOffset.y
 
-        // User scrolls up to Turn 1 during active run; reserve stays until live content covers viewport.
+        // User scrolls up to Turn 1 during active run; reserve retires immediately without stealing scroll.
         controller.scrollViewWillBeginDragging(listView)
         let scrolledUpOffset = -listView.adjustedContentInset.top
         listView.contentOffset.y = scrolledUpOffset
         controller.scrollViewDidScroll(listView)
         controller.scrollViewDidEndDragging(listView, willDecelerate: false)
-        #expect(controller.bottomReserveInset > 0)
+        #expect(
+            controller.bottomReserveInset == 0 && listView.contentInset.bottom == 0 && controller.sendAnchor == nil)
 
         let longProse = (0..<40).map { "Streaming paragraph line \($0) with extra detail." }.joined(separator: "\n\n")
         liveRun.text = longProse
         chat.run = liveRun
         host.apply(chat: chat)
         try await host.awaitFullySettled()
-        try await awaitContentBeyondAnchor(controller, in: listView)
+        try await awaitContentBeyondAnchor(rowID: turn2.presentationID, controller, in: listView)
         try await host.awaitFullySettled()
 
         // 40-paragraph growth immediately clears bottomReserveInset to 0 without stealing scroll.
@@ -321,14 +321,12 @@ struct TranscriptAnchorTests {
         #expect(controller.queuedSendIntent?.intent.attemptID == intentA.attemptID)
         controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, intent: nil))
         #expect(controller.queuedSendIntent == nil)
-
         let intentB = LocalSendIntent(
             sessionKey: "s1", attemptID: UUID(), draftID: "db", userPresentationID: "local:db:user")
         controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, intent: intentB))
         #expect(controller.queuedSendIntent?.intent.attemptID == intentB.attemptID)
         controller.scrollViewWillBeginDragging(listView)
         #expect(controller.queuedSendIntent == nil && controller.activeEntranceAnimator == nil)
-
         let intentC = LocalSendIntent(
             sessionKey: "s1", attemptID: UUID(), draftID: "dc", userPresentationID: "local:dc:user")
         controller.apply(TranscriptTestHost.makeConfig(state: state, chat: chat, intent: intentC))
@@ -338,18 +336,24 @@ struct TranscriptAnchorTests {
         controller.isApplyingSnapshot = false
 
         var consumed: [UUID] = []
+        var observedDuration: TimeInterval?
+        var cancelled = false
         let turn = LocalUserTurn(draftID: "d-anim", text: "Animated send", imagePreviews: [])
         chat.upsertLocalTurn(turn)
         controller.apply(
             TranscriptTestHost.makeConfig(
                 state: state, chat: chat, intent: TranscriptTestHost.makeSendIntent(turn), reduceMotion: false,
-                onConsume: { consumed.append($0) }
-            )
-        )
-        try await TranscriptTestHost.awaitSettled(controller) { consumed.count >= 1 }
-        #expect(controller.activeEntranceAnimator?.duration == 0.26)
-        controller.scrollViewWillBeginDragging(listView)
-        #expect(controller.activeEntranceAnimator == nil)
+                onConsume: {
+                    guard $0 == turn.attemptID else { return }
+                    consumed.append($0)
+                    observedDuration = controller.activeEntranceAnimator?.duration
+                    let active = controller.scrollState.operation != .idle
+                    controller.scrollViewWillBeginDragging(listView)
+                    cancelled =
+                        active && controller.activeEntranceAnimator == nil && controller.scrollState.operation == .idle
+                }))
+        try await TranscriptTestHost.waitUntil { consumed.contains(turn.attemptID) }
+        #expect(observedDuration == 0.26 && cancelled)
     }
 
     @Test @MainActor func flickThenSendAnchorsWhileSendThenDragCancels() async throws {
