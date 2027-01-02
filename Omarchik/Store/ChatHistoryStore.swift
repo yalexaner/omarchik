@@ -32,8 +32,9 @@ extension ChatStore {
             await recordIncognitoFlags(result.sessions)
             guard connectionVersion == connVersion, listVersion == version, !Task.isCancelled else { return }
             let visible = result.sessions.filter { $0.archived != true }
-            setSessionList(visible, offset: offset, nextOffset: result.nextOffset)
-            await persistSessions(version: connVersion)
+            await resolveAndApplySessionList(
+                visible, offset: offset, nextOffset: result.nextOffset, connVersion: connVersion, listToken: version
+            )
         } catch {
             if listVersion == version, !Task.isCancelled { setSessionsError(error.localizedDescription) }
         }
@@ -78,12 +79,7 @@ extension ChatStore {
                 await persistSessions(version: version)
             } else if sessions.isEmpty {
                 let restored = await cache.sessions(in: context)
-                let stillActive =
-                    self.endpoint == endpoint && connectionVersion == version
-                    && cacheContext == context && !isCacheBlocked(for: endpoint)
-                if stillActive, !hasLoadedServerSessions, sessions.isEmpty {
-                    setSessions(restored)
-                }
+                await restoreSanitizedCachedSessions(restored, endpoint: endpoint, version: version, context: context)
             }
         } catch {
             if self.endpoint == endpoint, connectionVersion == version { cacheContext = nil }
@@ -202,6 +198,7 @@ extension ChatStore {
         let runAtRequest = chat.run
         let finishedIDsAtRequest = Set(chat.finishedReplies.flatMap { [$0.reply.id, $0.reply.logicalID] })
         let ambiguousTurns = chat.localTurns.filter { $0.state == .ambiguous }
+        let positiveKeys = chat.positiveEvidenceKeys(forAmbiguousTurns: ambiguousTurns)
         chat.historyRequest = ticket
         chat.loading = true
         chats[key] = chat
@@ -210,8 +207,8 @@ extension ChatStore {
             version: version, ticket: ticket, requestEpoch: requestEpoch,
             reconcileRun: reconcileRun,
             ambiguousAttemptsAtRequest: Set(ambiguousTurns.map(\.attemptID)),
-            ambiguousRunIDsAtRequest: Set(ambiguousTurns.flatMap(\.candidateRunIDs)),
-            ambiguousUserKeysAtRequest: Set(ambiguousTurns.flatMap(\.expectedUserKeys))
+            ambiguousRunIDsAtRequest: positiveKeys.runIDs,
+            ambiguousUserKeysAtRequest: positiveKeys.userKeys
         )
         do {
             let fetched = try await latestHistory(for: key, current: chat, ctx: ctx)
@@ -223,8 +220,10 @@ extension ChatStore {
                 finishedIDsAtRequest: finishedIDsAtRequest, ctx: ctx
             )
             chats[key] = current
+            let previewChanged = syncSessionPreviewFromHistory(for: key)
             if connectionVersion == version, linkEpoch == requestEpoch {
                 await persist(current, for: key)
+                if previewChanged { await persistSessions(version: version) }
                 if connectionVersion == version, linkEpoch == requestEpoch, scheduleFollowUp {
                     scheduleRefresh(key, reconcileRun: true)
                 }
@@ -268,6 +267,7 @@ extension ChatStore {
         if let authTail = fetched.authTail {
             current.reconcileLocalTurns(
                 authoritativeTail: true,
+                completeAuthoritativeTail: authTail.isCompleteAuthoritativeTail,
                 inFlightRunID: effectiveActiveRun?.runId,
                 ambiguousAttemptsAtRequest: ctx.ambiguousAttemptsAtRequest,
                 legacyTailMessages: authTail.messages ?? []

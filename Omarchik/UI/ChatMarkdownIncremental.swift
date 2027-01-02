@@ -2,49 +2,69 @@ import Foundation
 import Markdown
 
 extension ChatMarkdownElement.ElementID {
-    func rebased(byLineOffset lineOffset: Int) -> Self {
-        guard lineOffset > 0, let start else { return self }
-        let shifted = SourceLocation(line: start.line + lineOffset, column: start.column, source: start.source)
+    func rebased(byLineOffset lineOffset: Int, firstLineColumnOffset: Int = 0) -> Self {
+        guard lineOffset > 0 || firstLineColumnOffset > 0, let start else { return self }
+        let column = start.line == 1 ? start.column + firstLineColumnOffset : start.column
+        let shifted = SourceLocation(line: start.line + lineOffset, column: column, source: start.source)
         return Self(start: shifted, fallback: fallback)
     }
 }
 
 extension ChatMarkdownElement {
-    func rebased(byLineOffset lineOffset: Int) -> Self {
-        guard lineOffset > 0 else { return self }
+    func rebased(byLineOffset lineOffset: Int, firstLineColumnOffset: Int = 0) -> Self {
+        guard lineOffset > 0 || firstLineColumnOffset > 0 else { return self }
         let rebasedKind: Kind =
             switch kind {
             case .paragraph, .heading, .rule, .code:
                 kind
             case .quote(let children):
-                .quote(children.map { $0.rebased(byLineOffset: lineOffset) })
+                .quote(
+                    children.map {
+                        $0.rebased(byLineOffset: lineOffset, firstLineColumnOffset: firstLineColumnOffset)
+                    }
+                )
             case .list(let items):
                 .list(
                     items.map { item in
                         Item(
-                            id: item.id.rebased(byLineOffset: lineOffset),
+                            id: item.id.rebased(
+                                byLineOffset: lineOffset, firstLineColumnOffset: firstLineColumnOffset
+                            ),
                             ordinal: item.ordinal,
                             checked: item.checked,
-                            blocks: item.blocks.map { $0.rebased(byLineOffset: lineOffset) }
+                            blocks: item.blocks.map {
+                                $0.rebased(byLineOffset: lineOffset, firstLineColumnOffset: firstLineColumnOffset)
+                            }
                         )
                     })
             case .table(let table):
-                .table(table.rebased(byLineOffset: lineOffset))
+                .table(table.rebased(byLineOffset: lineOffset, firstLineColumnOffset: firstLineColumnOffset))
+            case .details(let summary, let defaultOpen, let isClosed, let blocks):
+                .details(
+                    summary: summary,
+                    defaultOpen: defaultOpen,
+                    isClosed: isClosed,
+                    blocks: blocks.map {
+                        $0.rebased(byLineOffset: lineOffset, firstLineColumnOffset: firstLineColumnOffset)
+                    }
+                )
             }
         return ChatMarkdownElement(
-            id: id.rebased(byLineOffset: lineOffset), kind: rebasedKind, isClosedFence: isClosedFence
+            id: id.rebased(byLineOffset: lineOffset, firstLineColumnOffset: firstLineColumnOffset),
+            kind: rebasedKind,
+            isClosedFence: isClosedFence
         )
     }
 }
 
 extension ChatMarkdownTable {
-    func rebased(byLineOffset lineOffset: Int) -> Self {
+    func rebased(byLineOffset lineOffset: Int, firstLineColumnOffset: Int = 0) -> Self {
         func rebaseRow(_ row: Row) -> Row {
             Row(
-                id: row.id.rebased(byLineOffset: lineOffset),
+                id: row.id.rebased(byLineOffset: lineOffset, firstLineColumnOffset: firstLineColumnOffset),
                 cells: row.cells.map { cell in
                     Cell(
-                        id: cell.id.rebased(byLineOffset: lineOffset),
+                        id: cell.id.rebased(byLineOffset: lineOffset, firstLineColumnOffset: firstLineColumnOffset),
                         alignment: cell.alignment,
                         text: cell.text
                     )
@@ -261,10 +281,16 @@ enum ChatMarkdownIncrementalSplit {
         guard prevLines.count >= 3, nextLines.count >= prevLines.count else { return nil }
 
         guard let lastPrevStart = previousElements.last?.id.start?.line, lastPrevStart > 2 else { return nil }
+        guard let prevBeforeLastStart = previousElements[previousElements.count - 2].id.start?.line,
+            prevBeforeLastStart < lastPrevStart
+        else { return nil }
         let splitLineIndex = lastPrevStart - 1
         guard splitLineIndex > 0, splitLineIndex < prevLines.count else { return nil }
         guard prevLines[splitLineIndex - 1].allSatisfy({ $0 == " " || $0 == "\t" }) else { return nil }
-        guard !hasOpenFence(in: prevLines.prefix(splitLineIndex)) else { return nil }
+        let prefixLines = prevLines.prefix(splitLineIndex)
+        guard !hasOpenFence(in: prefixLines), !ChatMarkdownDetailsParser.hasOpenDetails(in: prefixLines) else {
+            return nil
+        }
 
         let tailLines = Array(nextLines.dropFirst(splitLineIndex))
         guard let firstTailLine = tailLines.first, isSafeTailStart(firstTailLine) else { return nil }
@@ -302,6 +328,7 @@ enum ChatMarkdownIncrementalSplit {
             return false
         }
         if first?.isNumber == true { return false }
+        if ChatMarkdownDetailsParser.isDetailsBoundaryTailLine(trimmed) { return false }
         return true
     }
 }

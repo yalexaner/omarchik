@@ -214,13 +214,15 @@ struct ChatViewIntegrationTests {
             try await TranscriptTestHost.waitUntil { opened.hosted.isButtonEnabled(accessibilityLabel: "Send") }
             #expect(opened.hosted.tapButton(accessibilityLabel: "Send"))
             let failReq = try await harness.nextRequest(method: "chat.send")
-            #expect(textView.isFirstResponder)
+            try await TranscriptTestHost.waitUntil { !textView.isFirstResponder && textView.text.isEmpty }
+            #expect(!textView.isFirstResponder && textView.text.isEmpty)
             harness.replyError(id: failReq.id, code: "REJECTED")
             try await TranscriptTestHost.waitUntil {
                 !harness.store.chat(session.key).sending
+                    && textView.text == "Turn one via real button"
                     && opened.hosted.isButtonEnabled(accessibilityLabel: "Send")
             }
-            #expect(textView.isFirstResponder && textView.text == "Turn one via real button")
+            #expect(!textView.isFirstResponder && textView.text == "Turn one via real button")
 
             #expect(opened.hosted.tapButton(accessibilityLabel: "Send"))
             let turn1Req = try await harness.nextRequest(method: "chat.send")

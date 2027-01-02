@@ -37,8 +37,15 @@ extension TranscriptDeviceLayoutTests {
             guard let scrollView = scrollView ?? listView else { return }
             let minOffset = -scrollView.adjustedContentInset.top
             let layoutHeight = (scrollView as? UICollectionView)?.collectionViewLayout.collectionViewContentSize.height
-            let contentHeight =
-                layoutHeight.map { min(scrollView.contentSize.height, $0) } ?? scrollView.contentSize.height
+            let isInLayout = (scrollView as? TranscriptCollectionView)?.isInLayoutSubviews == true
+            // Mid-layoutSubviews KVO can fire after UIKit restores contentOffset for freshly self-sized
+            // layoutHeight but before UIKit syncs scrollView.contentSize from its pre-self-sizing estimate.
+            let contentHeight: CGFloat =
+                if isInLayout, let layoutHeight {
+                    layoutHeight
+                } else {
+                    layoutHeight.map { min(scrollView.contentSize.height, $0) } ?? scrollView.contentSize.height
+                }
             let maxOffset = max(
                 minOffset,
                 contentHeight - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
@@ -73,7 +80,7 @@ extension TranscriptDeviceLayoutTests {
         var fixture = try await mountTurnTwoStream(
             state: state, controller: controller, listView: listView, preambles: preambles, liveBody: liveBody
         )
-        let expectedOffset = scrollNearBottomAndAssertStraddling(listView: listView, path: fixture.path)
+        let expectedOffset = scrollNearBottomAndAssertStraddling(host: host, listView: listView, path: fixture.path)
         let tracker = OffsetJumpTracker(listView: listView, expectedOffset: expectedOffset)
         defer { tracker.stop() }
 
@@ -234,9 +241,16 @@ extension TranscriptDeviceLayoutTests {
     }
 
     @MainActor
-    private func scrollNearBottomAndAssertStraddling(listView: UICollectionView, path: IndexPath) -> CGFloat {
+    private func scrollNearBottomAndAssertStraddling(
+        host: TranscriptTestHost? = nil, listView: UICollectionView, path: IndexPath
+    ) -> CGFloat {
         let maxY = listView.contentSize.height - listView.bounds.height + listView.adjustedContentInset.bottom
-        listView.setContentOffset(CGPoint(x: 0, y: max(200, maxY - 24)), animated: false)
+        let targetY = max(200, maxY - 24)
+        if let host {
+            host.drag(to: targetY)
+        } else {
+            listView.setContentOffset(CGPoint(x: 0, y: targetY), animated: false)
+        }
         listView.layoutIfNeeded()
         let expectedOffset = listView.contentOffset.y
         let frame = listView.layoutAttributesForItem(at: path)?.frame ?? .zero

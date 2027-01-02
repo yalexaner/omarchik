@@ -65,7 +65,7 @@ extension ChatTranscriptViewController {
         bottomReserveInset = rounded
         guard let listView else { return }
         if abs(listView.contentInset.bottom - rounded) >= 0.5 {
-            listView.contentInset.bottom = rounded
+            performProgrammaticScroll { listView.contentInset.bottom = rounded }
         }
         syncScrollIndicatorInsets(in: listView)
     }
@@ -78,9 +78,11 @@ extension ChatTranscriptViewController {
         let viewport = currentViewport(listView)
         guard viewport.isLaidOut else { return }
         if listView.contentOffset.y > viewport.maximumOffsetY + 0.5 {
-            listView.setContentOffset(
-                CGPoint(x: listView.contentOffset.x, y: viewport.maximumOffsetY), animated: false
-            )
+            performProgrammaticScroll {
+                listView.setContentOffset(
+                    CGPoint(x: listView.contentOffset.x, y: viewport.maximumOffsetY), animated: false
+                )
+            }
         }
     }
 
@@ -217,6 +219,7 @@ extension ChatTranscriptViewController {
         guard let listView = collectionView else { return }
         reconcileBottomReserveIfNeeded(in: listView, alignUntouchedAnchor: true)
         clampOffsetToLegalMaximumIfNeeded(in: listView)
+        followBottomIfNeeded(in: listView)
         updateReturnButtonVisibility()
     }
 
@@ -275,7 +278,7 @@ extension ChatTranscriptViewController {
         let effectiveBounds = boundsHeightOverride ?? viewport.boundsHeight
         let effectiveOcclusion = composerOcclusionOverride ?? viewport.composerOcclusion
         let target: CGFloat
-        if anchor.sendGeneration == scrollState.userInteractionGeneration || hasActiveRunOrSend {
+        if anchor.sendGeneration == scrollState.userInteractionGeneration {
             target = measured.neededReserve
         } else if bottomReserveInset > 0.5 {
             let offsetNeeded = max(
@@ -304,8 +307,9 @@ extension ChatTranscriptViewController {
             abs(inset.top - oldInset.top) >= 0.5 || abs(inset.bottom - oldInset.bottom) >= 0.5
         guard sizeChanged || insetChanged else { return }
 
-        let boundsShrankAtConstantWidth =
-            !widthChanged && oldSize.height > 1 && size.height < oldSize.height - 0.5
+        let unobscuredShrankAtConstantWidth =
+            !widthChanged && oldSize.height > 1
+            && (size.height - inset.bottom) < (oldSize.height - oldInset.bottom) - 0.5
         let priorViewport = TranscriptViewport(
             offsetY: listView.contentOffset.y, boundsHeight: oldSize.height,
             topInset: oldInset.top, composerOcclusion: oldInset.bottom,
@@ -318,24 +322,26 @@ extension ChatTranscriptViewController {
         keyboardState.lastObservedAdjustedInset = inset
 
         let canPinRealBottom =
-            boundsShrankAtConstantWidth && !isApplyingSnapshot && nextPendingConfig == nil
-            && queuedSendIntent == nil && pendingJump == nil && scrollState.operation == .idle
-            && !lastItemIDs.isEmpty && bottomReserveInset <= 0.5 && !isActivelyScrolling(in: listView)
-            && priorViewport.isLaidOut
-            && abs(priorViewport.offsetY - priorViewport.targetOffsetForRealBottom) <= 2.0
-        if canPinRealBottom {
-            let nextViewport = currentViewport(listView)
-            if abs(nextViewport.targetOffsetForRealBottom - listView.contentOffset.y) > 0.5 {
-                sendAnchor = nil
-                listView.setContentOffset(
-                    CGPoint(x: listView.contentOffset.x, y: nextViewport.targetOffsetForRealBottom),
-                    animated: false
-                )
-                return
-            }
+            unobscuredShrankAtConstantWidth && !isApplyingSnapshot && nextPendingConfig == nil
+            && queuedSendIntent == nil && pendingJump == nil && prependAnchor == nil
+            && scrollState.operation == .idle && !lastItemIDs.isEmpty && bottomReserveInset <= 0.5
+            && !isActivelyScrolling(in: listView) && priorViewport.isLaidOut
+            && (scrollState.isFollowingBottom
+                || abs(priorViewport.offsetY - priorViewport.targetOffsetForRealBottom) <= 2.0)
+        if canPinRealBottom, pinRealBottomOffsetIfNeeded(in: listView) { return }
+        if sendAnchor != nil { reconcileBottomReserveIfNeeded(in: listView, alignUntouchedAnchor: true) }
+    }
+
+    private func pinRealBottomOffsetIfNeeded(in listView: UICollectionView) -> Bool {
+        let nextViewport = currentViewport(listView)
+        guard abs(nextViewport.targetOffsetForRealBottom - listView.contentOffset.y) > 0.5 else { return false }
+        sendAnchor = nil
+        performProgrammaticScroll {
+            listView.setContentOffset(
+                CGPoint(x: listView.contentOffset.x, y: nextViewport.targetOffsetForRealBottom),
+                animated: false
+            )
         }
-        if sendAnchor != nil {
-            reconcileBottomReserveIfNeeded(in: listView, alignUntouchedAnchor: true)
-        }
+        return true
     }
 }

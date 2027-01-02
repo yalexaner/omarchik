@@ -21,6 +21,10 @@ struct ChatComposerPresentationTests {
             ChatComposerPresentation(connectionState: .disconnected, hasActiveDictation: true).shouldShowComposer
                 == true
         )
+        #expect(
+            ChatComposerPresentation(connectionState: .disconnected, hasRestorableDrafts: true).shouldShowComposer
+                == true
+        )
     }
 
     @Test func sendAndStopAreGatedOnConnectedNotProbingAndPendingDraftOps() {
@@ -30,6 +34,8 @@ struct ChatComposerPresentationTests {
         #expect(ready.canSend(pendingPastes: 1) == false)
         #expect(ready.canSend(importing: true) == false)
         #expect(ready.canSend(sending: true) == false)
+        #expect(ChatComposerPresentation(connectionState: .connected, imageCount: 8).canSend() == true)
+        #expect(ChatComposerPresentation(connectionState: .connected, imageCount: 9).canSend() == false)
 
         let probing = ChatComposerPresentation(connectionState: .connected, isProbing: true, text: "Hi")
         #expect(probing.canSend() == false)
@@ -139,6 +145,26 @@ struct ChatComposerPresentationTests {
         draft = ""
         makeRepresentable(1).applyConfiguration(to: view)
         #expect(!view.isFirstResponder && view.text.isEmpty)
+    }
+
+    @MainActor
+    @Test func pasteableTextViewScalesUpTo240PtCap() {
+        let view = ImagePasteTextView(frame: CGRect(x: 0, y: 0, width: 260, height: 44))
+        view.font = .preferredFont(forTextStyle: .body)
+        view.textContainer.lineFragmentPadding = 0
+        view.textContainerInset = UIEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+
+        view.text = "One line"
+        let oneLine = PasteableTextView.fittedHeight(for: view, width: 260)
+        #expect(oneLine == 44)
+
+        view.text = (1...7).map { "Line \($0)" }.joined(separator: "\n")
+        let sevenLines = PasteableTextView.fittedHeight(for: view, width: 260)
+        #expect(sevenLines > 132 && sevenLines < 240)
+
+        view.text = (1...20).map { "Line \($0)" }.joined(separator: "\n")
+        let twentyLines = PasteableTextView.fittedHeight(for: view, width: 260)
+        #expect(twentyLines == 240)
     }
 
     @MainActor

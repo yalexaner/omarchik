@@ -22,6 +22,9 @@ struct StreamingReply: Equatable {
     var preambleProjectionOverflowed = false
     var confirmedAggregatePrefixUTF8: Int?
     var pendingClearedStep: String?
+    var liveRetainedSteps: [LiveRetainedStep] = []
+    var liveRetainedUTF8Bytes = 0
+    var thinkingUpdatedAfterNarration = false
 
     init(id: String, logicalID: String? = nil) {
         self.id = id
@@ -43,17 +46,12 @@ struct StreamingReply: Equatable {
 
     func liveTurnState(allowProjection: Bool = true, activeOnly: Bool = false) -> LiveTurnState {
         let carriedPreambles = !activeOnly && allowProjection && !preambleProjectionOverflowed ? clearedPreambles : []
+        let retainedSteps = activeOnly && allowProjection && !preambleProjectionOverflowed ? liveRetainedSteps : []
         return LiveTurnState(
-            runId: id,
-            logicalID: logicalID,
-            phase: phase,
-            text: allowProjection ? projectedLiveText : text,
-            activityBlocks: activityBlocks,
-            endState: activeOnly ? nil : endState,
-            replaceRevision: replaceRevision,
-            stepRevision: stepRevision,
-            clearedPreambles: carriedPreambles,
-            hasPendingClearedStep: pendingClearedStep != nil
+            runId: id, logicalID: logicalID, phase: phase, text: allowProjection ? projectedLiveText : text,
+            activityBlocks: activityBlocks, endState: activeOnly ? nil : endState, replaceRevision: replaceRevision,
+            stepRevision: stepRevision, clearedPreambles: carriedPreambles,
+            hasPendingClearedStep: pendingClearedStep != nil, liveRetainedSteps: retainedSteps
         )
     }
 
@@ -70,6 +68,8 @@ struct StreamingReply: Equatable {
                 graduatePendingClearedStepIfNeeded()
             } else {
                 pendingClearedStep = nil
+                LiveRetainedStep.removeTrailingNarration(
+                    matching: trimmedPending, from: &liveRetainedSteps, utf8Bytes: &liveRetainedUTF8Bytes)
             }
         }
         text = updated
@@ -93,22 +93,24 @@ struct StreamingReply: Equatable {
         case .delta:
             hasDelta = true
             let delta = event.deltaText ?? ""
+            let hasVisibleDelta = !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             if event.replace == true {
                 applyReplaceDelta(delta, linkEpoch: linkEpoch)
             } else if !delta.isEmpty {
-                if !delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if hasVisibleDelta {
                     graduatePendingClearedStepIfNeeded()
+                    thinkingUpdatedAfterNarration = false
                 }
                 text += delta
             }
-            if let message = event.message { applyActivity(from: message) }
+            if let message = event.message { applyActivity(from: message, hasDeltaText: hasVisibleDelta) }
         case .final, .aborted, .error:
             finalMessage = event.message
             endState = event.state
         }
     }
 
-    private mutating func applyActivity(from message: ChatMessage) {
+    private mutating func applyActivity(from message: ChatMessage, hasDeltaText: Bool) {
         let activity = message.content.filter { block in
             switch block {
             case .thinking, .tool: true
@@ -117,13 +119,19 @@ struct StreamingReply: Equatable {
         }
         guard !activity.isEmpty else { return }
         if activity.contains(where: \.isVisible) { graduatePendingClearedStepIfNeeded() }
+        if !hasDeltaText, LiveRetainedStep.hasVisibleThinking(in: activity) { thinkingUpdatedAfterNarration = true }
         activityBlocks = activity
     }
 
     private mutating func applyReplaceDelta(_ delta: String, linkEpoch: Int) {
         let previousVisible = projectedLiveText
         let trimmedOld = previousVisible.trimmingCharacters(in: .whitespacesAndNewlines)
-        if delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let isEmptyClear = delta.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        LiveRetainedStep.recordCleared(
+            thinkingFrom: activityBlocks, narration: isEmptyClear ? trimmedOld : nil,
+            thinkingAfterNarration: thinkingUpdatedAfterNarration,
+            to: &liveRetainedSteps, utf8Bytes: &liveRetainedUTF8Bytes)
+        if isEmptyClear {
             confirmedAggregatePrefixUTF8 = nil
             if !trimmedOld.isEmpty { pendingClearedStep = previousVisible }
         } else {
@@ -140,6 +148,7 @@ struct StreamingReply: Equatable {
         sawReplaceInLinkEpoch = linkEpoch
         replaceRevision += 1
         activityBlocks.removeAll()
+        thinkingUpdatedAfterNarration = false
     }
 
     private mutating func graduatePendingClearedStepIfNeeded() {

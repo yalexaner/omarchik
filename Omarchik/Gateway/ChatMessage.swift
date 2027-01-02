@@ -159,6 +159,13 @@ struct ChatMessage: Codable, Equatable, Sendable {
         "update-run-finished:", "media-completion-retained:"
     ]
 
+    var isModelFallbackNotice: Bool {
+        guard role == "assistant" else { return false }
+        if deliveryMirror?.kind == "model-fallback" { return true }
+        guard provider == "openclaw", model == "delivery-mirror", let key = idempotencyKey else { return false }
+        return key.hasPrefix("model-fallback:") || key.hasPrefix("model-fallback-restored:")
+    }
+
     var isOperationalNotice: Bool {
         guard role == "assistant" else { return false }
         if let mirror = deliveryMirror {

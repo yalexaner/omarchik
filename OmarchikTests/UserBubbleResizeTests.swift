@@ -164,7 +164,8 @@ extension TranscriptDeviceLayoutTests {
         let collapsedHeight = try #require(listView.layoutAttributesForItem(at: handle.path)?.frame.height)
         let (bubble, lockedWidth) = (handle.cell.bubbleView, handle.cell.bubbleView.bounds.width)
         #expect(collapsedHeight > 85 && collapsedHeight < 180)
-        #expect(handle.cell.clipsToBounds && handle.cell.contentView.clipsToBounds)
+        #expect(!handle.cell.clipsToBounds && !handle.cell.contentView.clipsToBounds)
+        #expect(bubble.clipsToBounds && bubble.textClipView.clipsToBounds)
         #expect(bubble.layer.cornerRadius == 22 && bubble.layer.cornerCurve == .continuous)
         #expect(bubble.collapsedLabel.alpha == 1 && bubble.expandedLabel.alpha == 0)
         #expect(bubble.collapsedLabel.frame.origin == .zero && bubble.expandedLabel.frame.origin == .zero)
@@ -274,7 +275,8 @@ extension TranscriptDeviceLayoutTests {
             bubble.contextMenuInteraction(
                 interaction, configuration: config, highlightPreviewForItemWithIdentifier: NSString(string: "p"))
         )
-        #expect(preview.parameters.visiblePath != nil)
+        #expect(preview.parameters.visiblePath != nil && preview.parameters.shadowPath != nil)
+        #expect(preview.parameters.backgroundColor?.resolvedColor(with: bubble.traitCollection).cgColor.alpha == 1)
         bubble.onSelectText?(text)
         #expect(selected == [text])
 
@@ -316,9 +318,7 @@ extension TranscriptDeviceLayoutTests {
         let img = try userCell(for: controller.lastItemIDs[2], in: controller)
         let imgBefore = try #require(listView.layoutAttributesForItem(at: img.path)?.frame)
         #expect(imgBefore.height > 220)
-        listView.setContentOffset(
-            CGPoint(x: 0, y: max(-topInset, imgBefore.maxY - usable * 0.78 - topInset)), animated: false
-        )
+        host.drag(to: max(-topInset, imgBefore.maxY - usable * 0.78 - topInset))
         listView.layoutIfNeeded()
         controller.updateReturnButtonVisibility()
         let offsetBeforeExpand = listView.contentOffset.y
@@ -332,7 +332,7 @@ extension TranscriptDeviceLayoutTests {
         img.cell.bubbleView.triggerToggle()
         #expect(abs(listView.contentOffset.y - offsetBeforeCollapse) <= 1.0)
 
-        listView.setContentOffset(CGPoint(x: 0, y: imgBefore.minY + 110 - topInset), animated: false)
+        host.drag(to: imgBefore.minY + 110 - topInset)
         listView.layoutIfNeeded()
         img.cell.bubbleView.triggerToggle()
         let frameAfterOffTop = try #require(listView.layoutAttributesForItem(at: img.path)?.frame)
@@ -340,7 +340,7 @@ extension TranscriptDeviceLayoutTests {
 
         let huge = try userCell(for: controller.lastItemIDs[3], in: controller)
         let hugeBefore = try #require(listView.layoutAttributesForItem(at: huge.path)?.frame)
-        listView.setContentOffset(CGPoint(x: 0, y: hugeBefore.minY - 200 - topInset), animated: false)
+        host.drag(to: hugeBefore.minY - 200 - topInset)
         listView.layoutIfNeeded()
         huge.cell.bubbleView.triggerToggle()
         let hugeAfter = try #require(listView.layoutAttributesForItem(at: huge.path)?.frame)

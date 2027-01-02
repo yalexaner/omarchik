@@ -11,11 +11,13 @@ struct ChatView: View {
     let store: ChatStore
     let diagnostics: any DiagnosticsSink
     private let voiceManager: VoiceDictationManager
+    private let transcriptUIManager: ChatTranscriptUIStateManager?
     private let onOpenSettings: @MainActor () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var presentedImage: PresentedChatImage?
     @State private var selectableText: SelectableTextItem?
-    @State private var uiState = ChatTranscriptUIState()
+    @State private var fallbackUIState = ChatTranscriptUIState()
     @State private var measuredComposerHeight: CGFloat?
 
     init(
@@ -23,6 +25,7 @@ struct ChatView: View {
         store: ChatStore,
         diagnostics: any DiagnosticsSink,
         voiceManager: VoiceDictationManager? = nil,
+        transcriptUIManager: ChatTranscriptUIStateManager? = nil,
         onOpenSettings: @escaping @MainActor () -> Void = {}
     ) {
         self.session = session
@@ -33,10 +36,12 @@ struct ChatView: View {
             ?? VoiceDictationManager.makeInert(
                 initialConnectionVersion: store.connectionVersion
             )
+        self.transcriptUIManager = transcriptUIManager
         self.onOpenSettings = onOpenSettings
     }
 
     var body: some View {
+        let liveSession = store.sessions.first { $0.key == session.key } ?? session
         let chat = store.chat(session.key)
         let scopeKey = "\(store.connectionVersion.uuidString)::\(session.key)"
         let isConnected = store.connectionState == .connected
@@ -44,6 +49,13 @@ struct ChatView: View {
             $0.sessionKey == session.key ? $0 : nil
         }
         let sessionKey = session.key
+        let isIncognito = store.isIncognito(sessionKey)
+        let uiState: ChatTranscriptUIState =
+            if let transcriptUIManager, !isIncognito {
+                transcriptUIManager.uiState(for: sessionKey, connectionVersion: store.connectionVersion)
+            } else {
+                fallbackUIState
+            }
         let voiceController = voiceManager.controller(
             for: sessionKey, connectionVersion: store.connectionVersion
         ) { [weak store] in
@@ -67,6 +79,7 @@ struct ChatView: View {
             refresh: { await store.refreshChat(session.key) },
             onConsumeLocalSendIntent: { store.consumeLocalSendIntent($0) }
         )
+        .id(ObjectIdentifier(uiState))
         .safeAreaInset(edge: .bottom, spacing: 0) {
             ChatComposerView(
                 session: session,
@@ -85,9 +98,17 @@ struct ChatView: View {
                 }
             }
         }
-        .navigationTitle(session.name)
+        .navigationTitle(liveSession.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Text(liveSession.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .contentTransition(reduceMotion ? .identity : .opacity)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: liveSession.name)
+            }
             let showsStatusPill = store.connectionBannerState != .hidden
             ToolbarItem(placement: .topBarTrailing) {
                 if showsStatusPill {
@@ -97,7 +118,17 @@ struct ChatView: View {
             .sharedBackgroundVisibility(showsStatusPill ? .automatic : .hidden)
         }
         .task(id: session.key) { await store.open(session.key) }
-        .onDisappear { store.close(session.key) }
+        .onAppear {
+            transcriptUIManager?.markActive(sessionKey: session.key, connectionVersion: store.connectionVersion)
+        }
+        .onDisappear {
+            let incognito = store.isIncognito(session.key)
+            store.close(session.key)
+            transcriptUIManager?.markInactive(
+                sessionKey: session.key, connectionVersion: store.connectionVersion, isIncognito: incognito
+            )
+            if incognito { fallbackUIState.reset() }
+        }
         .fullScreenCover(item: $presentedImage) { FullScreenChatImage(image: $0) }
         .sheet(item: $selectableText) { SelectTextSheet(text: $0.text) }
     }

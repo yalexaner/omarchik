@@ -7,6 +7,7 @@ struct OmarchikApp: App {
     @State private var voicePreferences: VoicePreferencesStore
     private let diagnostics: DiagnosticsFileWriter
     private let voiceManager: VoiceDictationManager
+    private let transcriptUIManager: ChatTranscriptUIStateManager
 
     init() {
         VoiceAudioRecorder.cleanupOrphanedRecordings()
@@ -20,14 +21,18 @@ struct OmarchikApp: App {
             diagnostics: diagnostics,
             initialConnectionVersion: store.connectionVersion
         )
-        store.onConnectionScopeReset = { [voiceManager] version in
+        let transcriptUIManager = ChatTranscriptUIStateManager(initialConnectionVersion: store.connectionVersion)
+        store.onConnectionScopeReset = { [voiceManager, transcriptUIManager] version in
             voiceManager.resetConnectionScope(to: version)
+            transcriptUIManager.resetConnectionScope(to: version)
         }
-        store.onIncognitoSessionsRecorded = { [voiceManager] keys in
+        store.onIncognitoSessionsRecorded = { [voiceManager, transcriptUIManager] keys in
             voiceManager.recordIncognitoSessions(keys)
+            transcriptUIManager.recordIncognitoSessions(keys)
         }
         self.diagnostics = diagnostics
         self.voiceManager = voiceManager
+        self.transcriptUIManager = transcriptUIManager
         _store = State(initialValue: store)
         _voicePreferences = State(initialValue: voicePreferences)
     }
@@ -38,7 +43,8 @@ struct OmarchikApp: App {
                 store: store,
                 diagnostics: diagnostics,
                 voicePreferences: voicePreferences,
-                voiceManager: voiceManager
+                voiceManager: voiceManager,
+                transcriptUIManager: transcriptUIManager
             )
             .task { await store.start() }
             .onChange(of: phase) { _, phase in

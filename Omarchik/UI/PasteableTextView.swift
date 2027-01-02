@@ -19,6 +19,9 @@ final class VoiceSelectionTokenTracker {
 }
 
 struct PasteableTextView: UIViewRepresentable {
+    static let minHeight: CGFloat = 44
+    static let maxHeight: CGFloat = 240
+
     @Binding var text: String
     let acceptsEdits: Bool
     let maximumImages: Int
@@ -96,11 +99,14 @@ struct PasteableTextView: UIViewRepresentable {
         return NSRange(location: start, length: clampedLength)
     }
 
+    static func fittedHeight(for uiView: ImagePasteTextView, width: CGFloat) -> CGFloat {
+        let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return min(max(minHeight, measured.height), maxHeight)
+    }
+
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: ImagePasteTextView, context: Context) -> CGSize? {
         guard let width = proposal.width, width > 0 else { return nil }
-        let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        let maxHeight = CGFloat(132)
-        return CGSize(width: width, height: min(max(44, measured.height), maxHeight))
+        return CGSize(width: width, height: Self.fittedHeight(for: uiView, width: width))
     }
 
     final class Coordinator: NSObject, UITextViewDelegate {

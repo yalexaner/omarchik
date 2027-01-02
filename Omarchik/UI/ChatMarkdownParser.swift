@@ -48,6 +48,7 @@ struct ChatMarkdownElement: Equatable, Identifiable, Sendable {
         case rule
         case code(String, language: String)
         case table(ChatMarkdownTable)
+        case details(summary: AttributedString, defaultOpen: Bool, isClosed: Bool, blocks: [ChatMarkdownElement])
     }
 
     let id: ElementID
@@ -134,17 +135,19 @@ actor ChatMarkdownParser {
         )
     }
 
+    static func standardBlock(for child: any Markup, lines: [Substring]) -> ChatMarkdownElement? {
+        guard let kind = kind(of: child, lines: lines) else { return nil }
+        let closed: Bool =
+            if let code = child as? CodeBlock {
+                ChatMarkdownFenceClassifier.isClosedFence(codeBlock: code, lines: lines)
+            } else {
+                true
+            }
+        return ChatMarkdownElement(id: .init(child), kind: kind, isClosedFence: closed)
+    }
+
     private static func blocks(in markup: any Markup, lines: [Substring]) -> [ChatMarkdownElement] {
-        markup.children.compactMap { child in
-            guard let kind = kind(of: child, lines: lines) else { return nil }
-            let closed: Bool =
-                if let code = child as? CodeBlock {
-                    ChatMarkdownFenceClassifier.isClosedFence(codeBlock: code, lines: lines)
-                } else {
-                    true
-                }
-            return ChatMarkdownElement(id: .init(child), kind: kind, isClosedFence: closed)
-        }
+        ChatMarkdownDetailsParser.parseBlocks(in: markup, lines: lines)
     }
 
     private static func kind(of markup: any Markup, lines: [Substring]) -> ChatMarkdownElement.Kind? {
@@ -220,17 +223,116 @@ actor ChatMarkdownParser {
         return ChatMarkdownTable(header: row(table.head), rows: table.body.children.map(row))
     }
 
-    private static func inline(_ markup: any Markup) -> AttributedString {
+    private struct InlineAccumulator {
         var output = AttributedString()
-        for child in markup.children {
-            appendInline(child, styles: [], link: nil, to: &output)
+        var inSummary = false
+        var needsSpaceAfterSummary = false
+
+        mutating func append(_ text: String, styles: InlinePresentationIntent, link: URL?) {
+            if needsSpaceAfterSummary {
+                needsSpaceAfterSummary = false
+                if shouldInsertSummarySpace(before: text) {
+                    output.append(AttributedString(" "))
+                }
+            }
+            var effectiveStyles = styles
+            if inSummary { effectiveStyles.insert(.stronglyEmphasized) }
+            var attributes = AttributeContainer()
+            if !effectiveStyles.isEmpty { attributes.inlinePresentationIntent = effectiveStyles }
+            attributes.link = link
+            output.append(AttributedString(text, attributes: attributes))
         }
-        return output
+
+        private func shouldInsertSummarySpace(before text: String) -> Bool {
+            guard let last = output.characters.last, let first = text.first else { return false }
+            return !last.isWhitespace && !last.isNewline && !first.isWhitespace && !first.isNewline
+        }
+    }
+
+    static func inlineAttributedString(from markup: any Markup) -> AttributedString {
+        inline(markup.children)
+    }
+
+    static func inlineAttributedString(from children: [any Markup]) -> AttributedString {
+        inline(children)
+    }
+
+    static func splitParagraphOnCloseDetails(_ paragraph: Paragraph, maxCloses: Int) -> [ChatMarkdownElement?]? {
+        guard maxCloses > 0 else { return nil }
+        var segments: [[any Markup]] = []
+        var current: [any Markup] = []
+        var closes = 0
+        for child in paragraph.children {
+            let isCloseDetails =
+                (child as? InlineHTML).map {
+                    ChatMarkdownDetailsParser.classifyInlineHTML($0.rawHTML) == .closeDetails
+                } == true
+            if closes < maxCloses, isCloseDetails {
+                segments.append(current)
+                current = []
+                closes += 1
+            } else {
+                current.append(child)
+            }
+        }
+        guard closes > 0 else { return nil }
+        segments.append(current)
+        return segments.enumerated().map { index, children in
+            inlineParagraphElement(
+                from: children,
+                leadingIn: index == 0 ? paragraph : nil,
+                fallbackIndex: paragraph.indexInParent
+            )
+        }
+    }
+
+    private static func inlineParagraphElement(
+        from children: [any Markup],
+        leadingIn paragraph: Paragraph?,
+        fallbackIndex: Int
+    ) -> ChatMarkdownElement? {
+        let trimmed = trimWhitespace(inlineAttributedString(from: children))
+        guard !trimmed.characters.isEmpty else { return nil }
+        let elementID: ChatMarkdownElement.ElementID
+        if let paragraph {
+            elementID = .init(paragraph)
+        } else {
+            let anchor = children.first { !($0 is SoftBreak || $0 is LineBreak) } ?? children.first
+            elementID = ChatMarkdownElement.ElementID(
+                start: anchor?.range?.lowerBound,
+                fallback: anchor?.range?.lowerBound == nil ? fallbackIndex : nil
+            )
+        }
+        return ChatMarkdownElement(id: elementID, kind: .paragraph(trimmed))
+    }
+
+    private static func trimWhitespace(_ attributed: AttributedString) -> AttributedString {
+        let chars = attributed.characters
+        guard let first = chars.firstIndex(where: { !$0.isWhitespace && !$0.isNewline }),
+            let last = chars.lastIndex(where: { !$0.isWhitespace && !$0.isNewline })
+        else { return AttributedString() }
+        return AttributedString(attributed[first...last])
+    }
+
+    private static func inline(_ markup: any Markup) -> AttributedString {
+        inline(markup.children)
+    }
+
+    private static func inline<S: Sequence>(_ children: S) -> AttributedString where S.Element == any Markup {
+        var accumulator = InlineAccumulator()
+        for child in children {
+            appendInline(child, styles: [], link: nil, into: &accumulator)
+        }
+        return accumulator.output
     }
 
     private static func appendInline(
-        _ markup: any Markup, styles: InlinePresentationIntent, link: URL?, to output: inout AttributedString
+        _ markup: any Markup, styles: InlinePresentationIntent, link: URL?, into accumulator: inout InlineAccumulator
     ) {
+        if let html = markup as? InlineHTML {
+            applyInlineHTML(html.rawHTML, styles: styles, link: link, into: &accumulator)
+            return
+        }
         var styles = styles
         var link = link
         switch markup {
@@ -242,12 +344,30 @@ actor ChatMarkdownParser {
         default: break
         }
         if let text = inlineText(markup) {
-            var attributes = AttributeContainer()
-            if !styles.isEmpty { attributes.inlinePresentationIntent = styles }
-            attributes.link = link
-            output.append(AttributedString(text, attributes: attributes))
+            if markup is LineBreak || markup is SoftBreak { accumulator.needsSpaceAfterSummary = false }
+            accumulator.append(text, styles: styles, link: link)
         } else {
-            for child in markup.children { appendInline(child, styles: styles, link: link, to: &output) }
+            for child in markup.children { appendInline(child, styles: styles, link: link, into: &accumulator) }
+        }
+    }
+
+    private static func applyInlineHTML(
+        _ rawHTML: String, styles: InlinePresentationIntent, link: URL?, into accumulator: inout InlineAccumulator
+    ) {
+        switch ChatMarkdownDetailsParser.classifyInlineHTML(rawHTML) {
+        case .lineBreak:
+            accumulator.needsSpaceAfterSummary = false
+            accumulator.append("\n", styles: styles, link: link)
+        case .openDetails, .closeDetails:
+            break
+        case .openSummary:
+            accumulator.inSummary = true
+            accumulator.needsSpaceAfterSummary = false
+        case .closeSummary:
+            accumulator.inSummary = false
+            accumulator.needsSpaceAfterSummary = true
+        case .passthrough:
+            accumulator.append(rawHTML, styles: styles, link: link)
         }
     }
 
@@ -255,7 +375,6 @@ actor ChatMarkdownParser {
         switch markup {
         case let literal as Markdown.Text: literal.string
         case let code as InlineCode: code.code
-        case let html as InlineHTML: html.rawHTML
         case is LineBreak, is SoftBreak: "\n"
         default: nil
         }

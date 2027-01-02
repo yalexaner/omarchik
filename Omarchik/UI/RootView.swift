@@ -10,6 +10,7 @@ struct RootView: View {
     let diagnostics: DiagnosticsFileWriter
     let voicePreferences: VoicePreferencesStore
     let voiceManager: VoiceDictationManager
+    var transcriptUIManager = ChatTranscriptUIStateManager()
     @State private var settings = false
     @State private var path: [String] = []
 
@@ -44,6 +45,7 @@ struct RootView: View {
                         store: store,
                         diagnostics: diagnostics,
                         voiceManager: voiceManager,
+                        transcriptUIManager: transcriptUIManager,
                         onOpenSettings: { settings = true }
                     )
                 }
@@ -138,38 +140,33 @@ struct RootView: View {
 
 private struct SessionRow: View {
     let session: ChatSession
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: "bubble.left")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.tint)
-                .frame(width: 38, height: 38)
-                .background(.tint.opacity(0.10), in: .circle)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(session.name)
-                        .font(.headline)
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    if let date = session.date {
-                        TimelineView(.everyMinute) { context in
-                            Text(SessionTimestamp.label(for: date, now: context.date))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                                .lineLimit(1)
-                                .fixedSize()
-                        }
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(session.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .contentTransition(reduceMotion ? .identity : .opacity)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: session.name)
+                Spacer(minLength: 8)
+                if let date = session.date {
+                    TimelineView(.everyMinute) { context in
+                        Text(SessionTimestamp.label(for: date, now: context.date))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .lineLimit(1)
+                            .fixedSize()
                     }
                 }
-                if let preview = session.lastMessagePreview, !preview.isEmpty {
-                    Text(preview)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
+            }
+            if let preview = session.lastMessagePreview, !preview.isEmpty {
+                Text(preview)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
         }
         .padding(.vertical, 4)

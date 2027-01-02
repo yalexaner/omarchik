@@ -70,7 +70,8 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     var bottomReserveInset: CGFloat = 0
     var sendAnchor: SendAnchor?
     var isApplyingComposerInset = false
-    var hasActiveRunOrSend = false
+    var programmaticScrollDepth = 0
+    var lastObservedOffsetY: CGFloat?
     var queuedSendIntent: QueuedSendIntent?
     var lastConsumedSendAttemptID: UUID?
     var sendDispatchTask: Task<Void, Never>?
@@ -103,6 +104,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         listView.backgroundColor = .clear
         listView.keyboardDismissMode = .interactive
         listView.alwaysBounceVertical = true
+        listView.allowsSelection = false
         listView.automaticallyAdjustsScrollIndicatorInsets = false
         listView.selfSizingInvalidation = .enabled
         listView.delegate = self
@@ -168,7 +170,6 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         onConsumeLocalSendIntent = config.onConsumeLocalSendIntent
         hasCompletedInitialLoad = config.chat.hasCompletedInitialLoad
         hasMeasuredComposerInset = config.hasMeasuredComposerInset
-        hasActiveRunOrSend = config.chat.run != nil || config.chat.sending
         reduceMotion = config.reduceMotion
         let itemIDs = uiState.syncTimeline(
             scopeKey: config.scopeKey, chat: config.chat, isConnected: config.isConnected)
@@ -238,6 +239,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     }
 
     func teardown() {
+        saveViewportForReentry()
         isTornDown = true
         stopKeyboardObservation()
         passiveFlush.reset()
@@ -266,8 +268,10 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         attemptInitialOpenIfReady()
         drainPendingJumpIfReady()
         if let listView = collectionView {
+            if lastObservedOffsetY == nil { lastObservedOffsetY = listView.contentOffset.y }
             reconcileBottomReserveIfNeeded(in: listView, alignUntouchedAnchor: true)
             clampOffsetToLegalMaximumIfNeeded(in: listView)
+            followBottomIfNeeded(in: listView)
         }
         schedulePassiveRowFlushIfNeeded()
         updateReturnButtonVisibility()
@@ -289,6 +293,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         recoveryTask?.cancel()
         recoveryTask = nil
         scrollState.resetForSession()
+        lastObservedOffsetY = nil
         setReturnButtonVisible(false, animated: false)
         return true
     }
@@ -302,6 +307,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         if queuedSendIntent != nil { scheduleQueuedSendProcessing() }
         reapplyActiveOperationIfNeeded()
         attemptInitialOpenIfReady()
+        followBottomIfNeeded(in: listView)
         updateReturnButtonVisibility()
     }
 
@@ -319,12 +325,15 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
             nextPendingConfig == nil, pendingJump == nil, !lastItemIDs.isEmpty, let listView = collectionView
         else { return }
         let viewport = currentViewport(listView)
-        guard viewport.isLaidOut, let generation = scrollState.beginInitialOpen() else { return }
+        guard viewport.isLaidOut else { return }
+        if restoreSavedViewportIfNeeded(in: listView) { return }
+        guard let generation = scrollState.beginInitialOpen() else { return }
         prependAnchor = nil
         let targetOffset = viewport.targetOffsetForRealBottom
         if abs(listView.contentOffset.y - targetOffset) > 0.5 {
-            listView.setContentOffset(CGPoint(x: listView.contentOffset.x, y: targetOffset), animated: false)
+            setProgrammaticOffsetY(targetOffset, in: listView)
         }
+        lastObservedOffsetY = listView.contentOffset.y
         activeCorrectionPasses = 3
         scheduleBoundedBottomCorrection(operation: .initialOpen(generation: generation))
     }
@@ -335,9 +344,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         case .initialOpen, .jumpToBottom:
             let viewport = currentViewport(listView)
             if abs(listView.contentOffset.y - viewport.targetOffsetForRealBottom) > 1 {
-                listView.setContentOffset(
-                    CGPoint(x: listView.contentOffset.x, y: viewport.targetOffsetForRealBottom), animated: false
-                )
+                setProgrammaticOffsetY(viewport.targetOffsetForRealBottom, in: listView)
             }
             activeCorrectionPasses -= 1
         case .localSend:

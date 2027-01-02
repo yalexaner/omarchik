@@ -45,7 +45,7 @@ struct TerminalContinuityTests {
             liveHeight = try #require(listView.layoutAttributesForItem(at: path)?.frame.height)
             let inset = listView.adjustedContentInset
             let maxY = listView.contentSize.height - listView.bounds.height + inset.bottom
-            listView.setContentOffset(CGPoint(x: 0, y: max(200, maxY - 24)), animated: false)
+            host.drag(to: max(200, maxY - 24))
             listView.layoutIfNeeded()
             expectedOffset = listView.contentOffset.y
             let frame = listView.layoutAttributesForItem(at: path)?.frame ?? .zero
@@ -233,7 +233,8 @@ struct TerminalContinuityTests {
         let live = try #require(expired.liveState)
         #expect(pres.elements.isEmpty && pres.displayedSource == nil && expired.notices == [notice])
         #expect(live.phase == "still_working" && live.hasPendingClearedStep)
-        #expect(AssistantTurnPresentation.liveSummaryText(live) == "Working…")
+        #expect(AssistantTurnPresentation.liveSummaryText(live) == "Ready answer")
+        #expect(AssistantTurnPresentation.canExpandLive(expired, live: live))
         harness.finish(seq: 12, message: assistantMsg("a-exp", "r-exp", "Checking repo\n\nReady answer!"))
         let finalTurn = try harness.turn(turnID)
         #expect(finalTurn.finalMessage?.content == [.text("Ready answer!")] && finalTurn.workSteps.count == 1)

@@ -33,73 +33,23 @@ final class ChatTranscriptUIState {
         let task: Task<Void, Never>
     }
 
-    private struct MountedCache<Value> {
-        var entries: [String: Value] = [:]
-        var order: [String] = []
-        var mounted: [String: Int] = [:]
-
-        mutating func touch(_ key: String) {
-            if let idx = order.firstIndex(of: key) { order.remove(at: idx) }
-            order.append(key)
-        }
-        mutating func remove(_ key: String) {
-            entries.removeValue(forKey: key)
-            order.removeAll { $0 == key }
-        }
-        mutating func retain(_ key: String) { mounted[key, default: 0] += 1 }
-        mutating func release(
-            _ key: String, limit: Int, onZero: (Value) -> Void = { _ in }, onEvict: (Value) -> Void = { _ in }
-        ) {
-            if let count = mounted[key], count > 1 {
-                mounted[key] = count - 1
-            } else if mounted.removeValue(forKey: key) != nil, let value = entries[key] {
-                onZero(value)
-            }
-            evictIdle(limit: limit, onEvict: onEvict)
-        }
-        mutating func evictIdle(limit: Int, onEvict: (Value) -> Void = { _ in }) {
-            var idle = order.count { (mounted[$0] ?? 0) == 0 }
-            var index = 0
-            while idle > limit, index < order.count {
-                let key = order[index]
-                if (mounted[key] ?? 0) == 0 {
-                    order.remove(at: index)
-                    if let removed = entries.removeValue(forKey: key) { onEvict(removed) }
-                    idle -= 1
-                } else {
-                    index += 1
-                }
-            }
-        }
-        mutating func prune(keeping keep: (String) -> Bool, onRemove: (Value) -> Void = { _ in }) {
-            for (key, value) in entries where !keep(key) {
-                onRemove(value)
-                entries.removeValue(forKey: key)
-            }
-            mounted = mounted.filter { keep($0.key) }
-            order.removeAll { entries[$0] == nil }
-        }
-        mutating func removeAll(onRemove: (Value) -> Void = { _ in }) {
-            entries.values.forEach(onRemove)
-            (entries, order, mounted) = ([:], [], [:])
-        }
-    }
-
     private(set) var scopeKey: String = ""
     private(set) var expandedLiveTurns: Set<String> = []
     private(set) var expandedCompletedTurns: Set<String> = []
     private(set) var expandedTools: Set<String> = []
     private(set) var expandedUserBubbles: Set<String> = []
+    private(set) var detailsExpansion: [String: Bool] = [:]
     private(set) var liveTurnIDs: Set<String> = []
     private(set) var structuralBuildCount = 0
 
+    @ObservationIgnored var savedViewport: TranscriptSavedViewport?
     @ObservationIgnored private var lastStructural: StructuralSnapshot?
     @ObservationIgnored private var lastIsConnected: Bool?
     @ObservationIgnored private var currentItemIDs: [String] = []
     @ObservationIgnored private var activeRunRowID: String?
     @ObservationIgnored private var rowBoxes: [String: ChatTranscriptRowBox] = [:]
-    @ObservationIgnored private var imagePreviewCache = MountedCache<ChatImagePreviews>()
-    @ObservationIgnored private var markdownCache = MountedCache<ChatMarkdownPresentation>()
+    @ObservationIgnored private var imagePreviewCache = TranscriptMountedCache<ChatImagePreviews>()
+    @ObservationIgnored private var markdownCache = TranscriptMountedCache<ChatMarkdownPresentation>()
     @ObservationIgnored private var highlightCache: [ChatCodeHighlightRequest: AttributedString] = [:]
     @ObservationIgnored private var highlightOrder: [ChatCodeHighlightRequest] = []
     @ObservationIgnored private var emptyClearHolds: [String: EmptyClearHold] = [:]
@@ -196,6 +146,10 @@ final class ChatTranscriptUIState {
     func toggleToolExpanded(key: String) { toggle(key, in: &expandedTools) }
     func isUserBubbleExpanded(rowID: String) -> Bool { expandedUserBubbles.contains(rowID) }
     func toggleUserBubbleExpanded(rowID: String) { toggle(rowID, in: &expandedUserBubbles) }
+    func isDetailsExpanded(key: String, defaultExpanded: Bool) -> Bool { detailsExpansion[key] ?? defaultExpanded }
+    func toggleDetailsExpanded(key: String, defaultExpanded: Bool) {
+        detailsExpansion[key] = !isDetailsExpanded(key: key, defaultExpanded: defaultExpanded)
+    }
 
     func imagePreviews(for key: String, images: [ChatImageAttachment]) -> ChatImagePreviews {
         let hasRemote = images.contains { if case .remote = $0.content { true } else { false } }
@@ -269,13 +223,24 @@ final class ChatTranscriptUIState {
         }
     }
 
-    func reset() {
+    var hasWarmCaches: Bool {
+        !rowBoxes.isEmpty || !markdownCache.entries.isEmpty || !imagePreviewCache.entries.isEmpty
+            || !highlightCache.isEmpty
+    }
+
+    func compactInactiveCaches() {
         for hold in emptyClearHolds.values { hold.task.cancel() }
         emptyClearHolds.removeAll()
         markdownCache.removeAll { $0.cancel() }
         imagePreviewCache.removeAll()
         (highlightCache, highlightOrder, rowBoxes) = ([:], [], [:])
         (lastStructural, lastIsConnected, currentItemIDs, activeRunRowID) = (nil, nil, [], nil)
+    }
+
+    func reset() {
+        compactInactiveCaches()
+        savedViewport = nil
+        detailsExpansion = [:]
         (expandedLiveTurns, expandedCompletedTurns, expandedTools, expandedUserBubbles, liveTurnIDs) =
             ([], [], [], [], [])
     }
@@ -379,6 +344,7 @@ final class ChatTranscriptUIState {
         if keptLive != liveTurnIDs { liveTurnIDs = keptLive }
         let keepsKey: (String) -> Bool = { Self.rowIDPrefix(of: $0).map(activeRowIDs.contains) == true }
         expandedTools = expandedTools.filter(keepsKey)
+        detailsExpansion = detailsExpansion.filter { keepsKey($0.key) }
         imagePreviewCache.prune(keeping: keepsKey)
         markdownCache.prune(keeping: keepsKey) { $0.cancel() }
     }

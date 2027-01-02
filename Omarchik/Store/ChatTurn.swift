@@ -28,6 +28,83 @@ enum TurnStep: Identifiable, Equatable, Sendable {
     }
 }
 
+struct LiveRetainedStep: Equatable, Sendable {
+    static let maxSteps = 16
+    static let maxUTF8Bytes = 16_384
+
+    enum Kind: Equatable, Sendable {
+        case thinking
+        case narration
+    }
+
+    let kind: Kind
+    let text: String
+
+    static func append(
+        kind: Kind, rawText: String, to steps: inout [LiveRetainedStep], utf8Bytes: inout Int
+    ) {
+        let bounded = boundedText(rawText, maxUTF8Bytes: maxUTF8Bytes)
+        guard !bounded.isEmpty else { return }
+        let entry = LiveRetainedStep(kind: kind, text: bounded)
+        guard steps.last != entry else { return }
+        let byteCount = bounded.utf8.count
+        while !steps.isEmpty, steps.count >= maxSteps || utf8Bytes + byteCount > maxUTF8Bytes {
+            utf8Bytes -= steps.removeFirst().text.utf8.count
+        }
+        steps.append(entry)
+        utf8Bytes += byteCount
+    }
+
+    static func hasVisibleThinking(in activityBlocks: [ChatBlock]) -> Bool {
+        activityBlocks.contains { block in
+            if case .thinking = block { return block.isVisible }
+            return false
+        }
+    }
+
+    static func recordCleared(
+        thinkingFrom activityBlocks: [ChatBlock], narration: String?, thinkingAfterNarration: Bool = false,
+        to steps: inout [LiveRetainedStep], utf8Bytes: inout Int
+    ) {
+        if thinkingAfterNarration, let narration, !narration.isEmpty {
+            append(kind: .narration, rawText: narration, to: &steps, utf8Bytes: &utf8Bytes)
+        }
+        for case .thinking(let thought) in activityBlocks {
+            append(kind: .thinking, rawText: thought, to: &steps, utf8Bytes: &utf8Bytes)
+        }
+        if !thinkingAfterNarration, let narration, !narration.isEmpty {
+            append(kind: .narration, rawText: narration, to: &steps, utf8Bytes: &utf8Bytes)
+        }
+    }
+
+    static func removeTrailingNarration(
+        matching rawText: String, from steps: inout [LiveRetainedStep], utf8Bytes: inout Int
+    ) {
+        let bounded = boundedText(rawText, maxUTF8Bytes: maxUTF8Bytes)
+        guard !bounded.isEmpty else { return }
+        var index = steps.endIndex - 1
+        while index >= steps.startIndex, steps[index].kind == .thinking {
+            index -= 1
+        }
+        guard index >= steps.startIndex, steps[index].kind == .narration, steps[index].text == bounded else { return }
+        utf8Bytes -= steps.remove(at: index).text.utf8.count
+    }
+
+    private static func boundedText(_ raw: String, maxUTF8Bytes: Int) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.utf8.count > maxUTF8Bytes else { return trimmed }
+        var end = trimmed.startIndex
+        var bytes = 0
+        for character in trimmed {
+            let size = String(character).utf8.count
+            if bytes + size > maxUTF8Bytes { break }
+            bytes += size
+            end = trimmed.index(after: end)
+        }
+        return String(trimmed[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
 struct LiveTurnState: Equatable, Sendable {
     let runId: String
     let logicalID: String
@@ -39,6 +116,7 @@ struct LiveTurnState: Equatable, Sendable {
     let stepRevision: Int
     let clearedPreambles: [String]
     let hasPendingClearedStep: Bool
+    let liveRetainedSteps: [LiveRetainedStep]
 
     init(
         runId: String,
@@ -50,7 +128,8 @@ struct LiveTurnState: Equatable, Sendable {
         replaceRevision: Int = 0,
         stepRevision: Int = 0,
         clearedPreambles: [String] = [],
-        hasPendingClearedStep: Bool = false
+        hasPendingClearedStep: Bool = false,
+        liveRetainedSteps: [LiveRetainedStep] = []
     ) {
         self.runId = runId
         self.logicalID = logicalID ?? runId
@@ -62,6 +141,7 @@ struct LiveTurnState: Equatable, Sendable {
         self.stepRevision = stepRevision
         self.clearedPreambles = clearedPreambles
         self.hasPendingClearedStep = hasPendingClearedStep
+        self.liveRetainedSteps = liveRetainedSteps
     }
 
     var isActive: Bool { endState == nil }

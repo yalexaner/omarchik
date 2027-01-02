@@ -38,7 +38,54 @@ enum AssistantTurnPresentation {
     }
 
     static func canExpandLive(_ turn: AssistantTurn, live: LiveTurnState) -> Bool {
-        !turn.workSteps.isEmpty || !visibleLiveActivity(in: live).isEmpty
+        let visibleActivity = visibleLiveActivity(in: live)
+        if !turn.workSteps.isEmpty || !visibleActivity.isEmpty { return true }
+        return !unmatchedRetainedSteps(
+            from: live.liveRetainedSteps, excluding: turn.workSteps, liveActivity: visibleActivity
+        ).isEmpty
+    }
+
+    static func unmatchedRetainedSteps(
+        from retained: [LiveRetainedStep], excluding steps: [TurnStep], liveActivity: [ChatBlock]
+    ) -> [LiveRetainedStep] {
+        var seenThinking: Set<String> = []
+        var seenNarration: Set<String> = []
+        for step in steps {
+            switch step {
+            case .thinking(_, let text): seenThinking.insert(text)
+            case .narration(_, let text): seenNarration.insert(text)
+            default: break
+            }
+        }
+        for block in liveActivity {
+            if case .thinking(let text) = block {
+                seenThinking.insert(text.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+        return retained.filter { item in
+            let trimmed = item.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return false }
+            switch item.kind {
+            case .thinking: return seenThinking.insert(trimmed).inserted
+            case .narration: return seenNarration.insert(trimmed).inserted
+            }
+        }
+    }
+
+    static func singleLineSummary(from text: String) -> String {
+        let firstLine =
+            text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? ""
+        guard !firstLine.isEmpty else { return "" }
+        let options = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace
+        )
+        if let attributed = try? AttributedString(markdown: firstLine, options: options) {
+            let plain = String(attributed.characters).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !plain.isEmpty { return plain }
+        }
+        return firstLine
     }
 
     static func streamContext(for turn: AssistantTurn) -> ChatMarkdownStreamContext {
@@ -56,15 +103,17 @@ enum AssistantTurnPresentation {
             case .tool(_, _, let name, _):
                 return "Using \(name)…"
             case .thinking(let text):
-                let firstLine =
-                    text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    .split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
-                return firstLine.isEmpty ? "Thinking…" : firstLine
+                let summary = singleLineSummary(from: text)
+                return summary.isEmpty ? "Thinking…" : summary
             default:
                 break
             }
         }
         if !live.text.isEmpty { return "Writing…" }
+        if let retained = live.liveRetainedSteps.last {
+            let summary = singleLineSummary(from: retained.text)
+            if !summary.isEmpty { return summary }
+        }
         if live.stepRevision > 0 || live.hasPendingClearedStep { return "Working…" }
         let trimmedPhase = live.phase.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedPhase.isEmpty {
@@ -78,6 +127,7 @@ struct TurnWorkTrailView: View {
     var rowID = ""
     let steps: [TurnStep]
     let liveActivity: [ChatBlock]
+    var liveRetainedSteps: [LiveRetainedStep] = []
     let isConnected: Bool
     let loadImage: ChatImageFetch?
     let onOpenImage: ((PresentedChatImage) -> Void)?
@@ -86,6 +136,12 @@ struct TurnWorkTrailView: View {
 
     private var visibleLiveActivity: [ChatBlock] {
         ChatTimelineBuilder.unmatchedLiveActivity(from: liveActivity, excluding: steps)
+    }
+
+    private var visibleRetainedSteps: [LiveRetainedStep] {
+        AssistantTurnPresentation.unmatchedRetainedSteps(
+            from: liveRetainedSteps, excluding: steps, liveActivity: visibleLiveActivity
+        )
     }
 
     var body: some View {
@@ -101,15 +157,39 @@ struct TurnWorkTrailView: View {
                         onAnimatedRowResize: onAnimatedRowResize, uiState: uiState
                     )
                 }
+                ForEach(Array(visibleRetainedSteps.enumerated()), id: \.offset) { offset, step in
+                    switch step.kind {
+                    case .thinking:
+                        let key =
+                            rowID.isEmpty
+                            ? nil
+                            : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "live-retained-thinking-\(offset)")
+                        ChatMarkdownView(text: step.text, stateKey: key, uiState: uiState, typography: .workTrail)
+                    case .narration:
+                        let key =
+                            rowID.isEmpty
+                            ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "live-retained-\(offset)")
+                        ChatMarkdownView(text: step.text, stateKey: key, uiState: uiState)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 ForEach(Array(visibleLiveActivity.enumerated()), id: \.offset) { offset, block in
                     switch block {
                     case .thinking(let text):
                         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
-                            Text(trimmed)
-                                .font(.callout.italic())
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
+                            let key =
+                                rowID.isEmpty
+                                ? nil
+                                : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "live-thinking-\(offset)")
+                            let streamContext = ChatMarkdownStreamContext(
+                                turnID: "\(rowID):live-thinking:\(offset)", replaceRevision: 0, isLive: true
+                            )
+                            ChatMarkdownView(
+                                text: trimmed, stateKey: key, uiState: uiState,
+                                streamContext: streamContext, typography: .workTrail, allowsStreamingReveal: false
+                            )
                         }
                     case .tool(let kind, let callID, let name, let detail):
                         let key = ChatTurnWorkKeys.toolKey(
@@ -142,11 +222,9 @@ private struct TurnStepRow: View {
 
     var body: some View {
         switch step {
-        case .thinking(_, let text):
-            Text(text)
-                .font(.callout.italic())
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
+        case .thinking(let id, let text):
+            let key = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "thinking-\(id)")
+            ChatMarkdownView(text: text, stateKey: key, uiState: uiState, typography: .workTrail)
         case .narration(let id, let text):
             let key = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "narration-\(id)")
             ChatMarkdownView(text: text, stateKey: key, uiState: uiState)
@@ -202,7 +280,7 @@ struct ExpandableToolRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 0) {
             if let detail, !detail.isEmpty {
                 Button {
                     onAnimatedRowResize {
@@ -224,7 +302,7 @@ struct ExpandableToolRow: View {
                     .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
-                if expanded {
+                CollapsibleDisclosure(isExpanded: expanded, topSpacing: 4) {
                     ScrollView(.horizontal) {
                         Text(verbatim: detail)
                             .font(.system(.caption, design: .monospaced))
@@ -257,10 +335,7 @@ struct OperationalNoticeBanner: View {
     }
 
     private var iconName: String {
-        let isFallback =
-            message.deliveryMirror?.kind == "model-fallback"
-            || message.idempotencyKey?.hasPrefix("model-fallback") == true
-        return isFallback ? "arrow.trianglehead.2.clockwise" : "info.circle"
+        message.isModelFallbackNotice ? "arrow.trianglehead.2.clockwise" : "info.circle"
     }
 
     var body: some View {

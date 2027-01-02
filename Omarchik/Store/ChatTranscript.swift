@@ -28,6 +28,7 @@ struct Chat {
     var messages: [ChatMessage] = []
     var localTurns: [LocalUserTurn] = []
     var localTurnIdentities: [LocalTurnIdentity] = []
+    var restorableDrafts: [RestorableDraft] = []
     var run: StreamingReply?
     var finishedReplies: [PendingReply] = []
     var completedRunIDs: [String] = []
@@ -262,6 +263,7 @@ struct Chat {
         )
         reconcileLocalTurns(
             authoritativeTail: history.kind != "delta",
+            completeAuthoritativeTail: history.isCompleteAuthoritativeTail,
             inFlightRunID: activeRunID,
             ambiguousAttemptsAtRequest: ambiguousAttemptsAtRequest
         )
@@ -330,6 +332,10 @@ struct Chat {
 }
 
 extension ChatHistory {
+    var isCompleteAuthoritativeTail: Bool {
+        kind != "delta" && messages != nil && hasMore == false && (olderCursor?.isEmpty ?? true)
+    }
+
     func olderPage(after request: HistoryPage = .tail) -> HistoryPage? {
         if let olderCursor, !olderCursor.isEmpty { return .older(olderCursor) }
         guard hasMore == true else { return nil }

@@ -61,6 +61,7 @@ final class ChatStore {
     @ObservationIgnored var suppressedProbingState: Bool?
     @ObservationIgnored var installingCredentials = false
     @ObservationIgnored var hasLoadedServerSessions = false
+    @ObservationIgnored var previewProvenance: [String: ChatPreviewSource] = [:]
     var chats: [String: Chat] = [:]
     private let endpointKey = "gateway.url"
 
@@ -304,6 +305,7 @@ final class ChatStore {
         refreshedNoticeKeys.removeAll()
         incognitoKeys.removeAll()
         hasLoadedServerSessions = false
+        previewProvenance.removeAll()
         endReconnectGrace()
         hasConnectedThisSession = false
         isProbing = false

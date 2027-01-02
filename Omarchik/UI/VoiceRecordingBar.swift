@@ -61,46 +61,66 @@ struct VoiceRecordingBar: View {
     let state: VoiceDictationState
     let samples: [Float]
     let elapsedSeconds: TimeInterval
+    let canTranscribeAndSend: Bool
+    let glassNamespace: Namespace.ID
     let onDiscard: () -> Void
-    let onFinish: () -> Void
+    let onFinish: @MainActor () -> Void
+    let onTranscribeAndSend: @MainActor () -> Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        GlassEffectContainer(spacing: 8) {
-            HStack(alignment: .bottom, spacing: 8) {
-                Button(action: onDiscard) {
-                    Image(systemName: "xmark")
-                        .font(.body.weight(.semibold))
-                        .frame(width: 44, height: 44)
-                        .contentShape(.circle)
-                }
-                .accessibilityLabel("Discard recording")
-                .buttonStyle(.plain)
-                .glassEffect(.regular.interactive(), in: .circle)
-
-                centerPill
-
-                Button(action: onFinish) {
-                    Group {
-                        if isTranscribing {
-                            ProgressView()
-                                .tint(.white)
-                        } else {
-                            Image(systemName: "checkmark")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(canFinish ? .white : .secondary)
-                        }
-                    }
+        HStack(alignment: .bottom, spacing: 8) {
+            Button(action: onDiscard) {
+                Image(systemName: "xmark")
+                    .font(.body.weight(.semibold))
                     .frame(width: 44, height: 44)
                     .contentShape(.circle)
-                }
-                .accessibilityLabel("Transcribe recording")
-                .buttonStyle(.plain)
-                .glassEffect(finishGlass, in: .circle)
-                .disabled(!canFinish)
             }
+            .accessibilityLabel("Discard recording")
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .circle)
+            .glassEffectID("composerLeading", in: glassNamespace)
+
+            centerPill
+                .glassEffectID("composerCenter", in: glassNamespace)
+
+            Group {
+                if isTranscribing {
+                    ProgressView()
+                        .tint(.white)
+                } else {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(canFinish ? .white : .secondary)
+                }
+            }
+            .accessibilityHidden(true)
+            .frame(width: 44, height: 44)
+            .overlay {
+                ComposerActionButton(
+                    label: "Transcribe recording",
+                    isEnabled: canFinish,
+                    menuSpec: finishMenuSpec,
+                    action: onFinish
+                )
+            }
+            .contentShape(.circle)
+            .glassEffect(finishGlass, in: .circle)
+            .glassEffectID("composerAction", in: glassNamespace)
+            .disabled(!canFinish)
         }
+    }
+
+    private var finishMenuSpec: ComposerActionMenuSpec? {
+        guard canFinish else { return nil }
+        return ComposerActionMenuSpec(
+            title: "Transcribe & Send",
+            systemImage: "arrow.up.circle.fill",
+            isEnabled: canTranscribeAndSend,
+            usesCircularPreview: true,
+            action: onTranscribeAndSend
+        )
     }
 
     private var isTranscribing: Bool {
@@ -151,8 +171,6 @@ struct VoiceRecordingBar: View {
                     .lineLimit(1)
                 Spacer(minLength: 0)
             case .transcribing:
-                ProgressView()
-                    .controlSize(.small)
                 Text("Transcribing…")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
@@ -312,58 +330,5 @@ enum VoiceAlertCopy {
         case .discardConfirmation: "You’ve recorded \(VoiceDurationFormat.format(durationSeconds))."
         case nil: ""
         }
-    }
-}
-
-struct ComposerActionButton: UIViewRepresentable {
-    let label: String
-    let isEnabled: Bool
-    let action: @MainActor () -> Void
-
-    final class Coordinator: NSObject {
-        var action: @MainActor () -> Void
-        init(action: @escaping @MainActor () -> Void) { self.action = action }
-        @MainActor @objc func handleTap() { action() }
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator(action: action) }
-
-    func makeUIView(context: Context) -> UIButton {
-        let button = UIButton(type: .system)
-        button.backgroundColor = .clear
-        button.addTarget(context.coordinator, action: #selector(Coordinator.handleTap), for: .primaryActionTriggered)
-        button.accessibilityLabel = label
-        button.isEnabled = isEnabled
-        return button
-    }
-
-    func updateUIView(_ button: UIButton, context: Context) {
-        context.coordinator.action = action
-        button.accessibilityLabel = label
-        button.isEnabled = isEnabled
-    }
-}
-
-struct ChatComposerPresentation: Equatable, Sendable {
-    let connectionState: ConnectionState
-    var isProbing = false
-    var reconnectGraceActive = false
-    var text = ""
-    var imageCount = 0
-    var hasActiveDictation = false
-
-    var shouldShowComposer: Bool {
-        connectionState == .connected || reconnectGraceActive || !text.isEmpty || imageCount > 0 || hasActiveDictation
-    }
-
-    func canSend(sending: Bool = false, importing: Bool = false, pendingPastes: Int = 0) -> Bool {
-        guard connectionState == .connected, !isProbing, !sending, !importing, pendingPastes == 0 else {
-            return false
-        }
-        return !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || imageCount > 0
-    }
-
-    func canStop(stopping: Bool = false) -> Bool {
-        connectionState == .connected && !isProbing && !stopping
     }
 }

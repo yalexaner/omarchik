@@ -161,9 +161,7 @@ extension ChatStore {
     private func refreshActiveSessionsOnReconnect() {
         scheduleRefresh(selectedKey, includeSessions: true)
         for key in chats.keys where key != selectedKey {
-            let hasPending = chats[key]?.finishedReplies.isEmpty == false
-            let hasAmbiguousLocal = chats[key]?.localTurns.contains { $0.state == .ambiguous } == true
-            if chats[key]?.run != nil || hasPending || hasAmbiguousLocal {
+            if chats[key]?.needsReconnectRefresh == true {
                 scheduleRefresh(key, includeSessions: false, reconcileRun: true)
             }
         }
@@ -250,7 +248,10 @@ extension ChatStore {
             chat.run = stream
         }
         chats[key] = chat
-        if stream.isTerminal { scheduleRefresh(key, includeSessions: true, reconcileRun: true) }
+        if stream.isTerminal {
+            syncSessionPreviewFromHistory(for: key)
+            scheduleRefresh(key, includeSessions: true, reconcileRun: true)
+        }
     }
 
     private func handleNoticeOrCompletedEvent(_ event: ChatEvent, in chat: Chat) -> Bool {
@@ -315,6 +316,7 @@ extension ChatStore {
         }
         chat.upgradeFinishedReply(stream)
         chats[key] = chat
+        syncSessionPreviewFromHistory(for: key)
         scheduleRefresh(key, includeSessions: true, reconcileRun: true)
     }
 
