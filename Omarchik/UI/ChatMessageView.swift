@@ -168,8 +168,15 @@ struct StandaloneMessageView: View {
                         case .thinking(let text):
                             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !trimmed.isEmpty {
-                                Text(trimmed).font(.callout.italic()).foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
+                                let mdKey =
+                                    rowID.isEmpty
+                                    ? nil
+                                    : ChatTranscriptUIState.scopedKey(
+                                        rowID: rowID, child: "standalone-thinking-\(offset)"
+                                    )
+                                ChatMarkdownView(
+                                    text: trimmed, stateKey: mdKey, uiState: uiState, typography: .workTrail
+                                )
                             }
                         case .tool(let kind, let callID, let name, let detail):
                             let toolKey = ChatTurnWorkKeys.toolKey(

@@ -160,10 +160,11 @@ struct TurnWorkTrailView: View {
                 ForEach(Array(visibleRetainedSteps.enumerated()), id: \.offset) { offset, step in
                     switch step.kind {
                     case .thinking:
-                        Text(step.text)
-                            .font(.callout.italic())
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
+                        let key =
+                            rowID.isEmpty
+                            ? nil
+                            : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "live-retained-thinking-\(offset)")
+                        ChatMarkdownView(text: step.text, stateKey: key, uiState: uiState, typography: .workTrail)
                     case .narration:
                         let key =
                             rowID.isEmpty
@@ -178,10 +179,17 @@ struct TurnWorkTrailView: View {
                     case .thinking(let text):
                         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !trimmed.isEmpty {
-                            Text(trimmed)
-                                .font(.callout.italic())
-                                .foregroundStyle(.secondary)
-                                .textSelection(.enabled)
+                            let key =
+                                rowID.isEmpty
+                                ? nil
+                                : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "live-thinking-\(offset)")
+                            let streamContext = ChatMarkdownStreamContext(
+                                turnID: "\(rowID):live-thinking:\(offset)", replaceRevision: 0, isLive: true
+                            )
+                            ChatMarkdownView(
+                                text: trimmed, stateKey: key, uiState: uiState,
+                                streamContext: streamContext, typography: .workTrail, allowsStreamingReveal: false
+                            )
                         }
                     case .tool(let kind, let callID, let name, let detail):
                         let key = ChatTurnWorkKeys.toolKey(
@@ -214,11 +222,9 @@ private struct TurnStepRow: View {
 
     var body: some View {
         switch step {
-        case .thinking(_, let text):
-            Text(text)
-                .font(.callout.italic())
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
+        case .thinking(let id, let text):
+            let key = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "thinking-\(id)")
+            ChatMarkdownView(text: text, stateKey: key, uiState: uiState, typography: .workTrail)
         case .narration(let id, let text):
             let key = rowID.isEmpty ? nil : ChatTranscriptUIState.scopedKey(rowID: rowID, child: "narration-\(id)")
             ChatMarkdownView(text: text, stateKey: key, uiState: uiState)

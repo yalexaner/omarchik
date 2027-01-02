@@ -14,6 +14,8 @@ struct ChatMarkdownView: View {
     var uiState: ChatTranscriptUIState?
     var streamContext: ChatMarkdownStreamContext?
     var suppressRawFallback = false
+    var typography: ChatMarkdownTypography = .standard
+    var allowsStreamingReveal = true
     @State private var localPresentation = ChatMarkdownPresentation()
     @State private var mountedKey: String?
     @State private var mountedPresentation: ChatMarkdownPresentation?
@@ -40,13 +42,16 @@ struct ChatMarkdownView: View {
         VStack(alignment: .leading, spacing: 0) {
             if let elements {
                 ChatMarkdownElements(
-                    elements: elements, uiState: uiState, presentation: activePresentation, isLive: isLive,
-                    resetToken: activePresentation.resetToken, isTopLevel: true
+                    elements: elements, uiState: uiState, presentation: activePresentation,
+                    stateKey: stateKey, ancestryPath: "", typography: typography, isLive: isLive,
+                    allowsStreamingReveal: allowsStreamingReveal, resetToken: activePresentation.resetToken,
+                    isTopLevel: true
                 )
             } else if !text.isEmpty, !isLive, !suppressRawFallback {
                 Text(verbatim: text).textSelection(.enabled)
             }
         }
+        .modifier(ChatMarkdownTypographyModifier(typography: typography))
         .onAppear { mount(source: source, context: streamContext) }
         .onChange(of: stateKey) { _, _ in mount(source: source, context: streamContext) }
         .onChange(of: submission) { _, next in
@@ -98,11 +103,15 @@ struct ChatMarkdownView: View {
     }
 }
 
-private struct ChatMarkdownElements: View {
+struct ChatMarkdownElements: View {
     let elements: [ChatMarkdownElement]
     var uiState: ChatTranscriptUIState?
     let presentation: ChatMarkdownPresentation
+    var stateKey: String?
+    var ancestryPath = ""
+    var typography: ChatMarkdownTypography = .standard
     var isLive = false
+    var allowsStreamingReveal = true
     var resetToken = 0
     var isTopLevel = false
 
@@ -110,9 +119,11 @@ private struct ChatMarkdownElements: View {
         let lastIndex = elements.indices.last
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(elements.enumerated()), id: \.element.id) { index, element in
-                let isActiveTrailing = isTopLevel && isLive && index == lastIndex
+                let isActiveTrailing = isTopLevel && isLive && allowsStreamingReveal && index == lastIndex
                 ChatMarkdownElementView(
-                    element: element, uiState: uiState, presentation: presentation, isLive: isLive,
+                    element: element, uiState: uiState, presentation: presentation,
+                    stateKey: stateKey, ancestryPath: ancestryPath, siblingIndex: index,
+                    typography: typography, isLive: isLive, allowsStreamingReveal: allowsStreamingReveal,
                     isActiveTrailing: isActiveTrailing, resetToken: resetToken
                 )
             }
@@ -125,9 +136,18 @@ private struct ChatMarkdownElementView: View {
     let element: ChatMarkdownElement
     var uiState: ChatTranscriptUIState?
     let presentation: ChatMarkdownPresentation
+    var stateKey: String?
+    var ancestryPath = ""
+    var siblingIndex = 0
+    var typography: ChatMarkdownTypography = .standard
     var isLive = false
+    var allowsStreamingReveal = true
     var isActiveTrailing = false
     var resetToken = 0
+
+    private var childPath: String {
+        ancestryPath.isEmpty ? "\(siblingIndex)" : "\(ancestryPath).\(siblingIndex)"
+    }
 
     var body: some View {
         switch element.kind {
@@ -142,13 +162,14 @@ private struct ChatMarkdownElementView: View {
             }
         case .heading(let level, let value):
             Text(value)
-                .font(headingFont(level))
+                .font(typography.headingFont(level))
                 .textSelection(.enabled)
                 .padding(.top, level <= 2 ? 4 : 2)
         case .quote(let elements):
             ChatMarkdownElements(
                 elements: elements, uiState: uiState, presentation: presentation,
-                isLive: isLive, resetToken: resetToken
+                stateKey: stateKey, ancestryPath: childPath, typography: typography,
+                isLive: isLive, allowsStreamingReveal: allowsStreamingReveal, resetToken: resetToken
             )
             .foregroundStyle(.secondary)
             .padding(.leading, 12)
@@ -157,12 +178,14 @@ private struct ChatMarkdownElementView: View {
             }
         case .list(let items):
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(items) { item in
+                ForEach(Array(items.enumerated()), id: \.element.id) { itemIndex, item in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         listMarker(item).foregroundStyle(.secondary)
                         ChatMarkdownElements(
                             elements: item.blocks, uiState: uiState, presentation: presentation,
-                            isLive: isLive, resetToken: resetToken
+                            stateKey: stateKey, ancestryPath: "\(childPath).\(itemIndex)",
+                            typography: typography, isLive: isLive,
+                            allowsStreamingReveal: allowsStreamingReveal, resetToken: resetToken
                         )
                     }
                 }
@@ -172,10 +195,23 @@ private struct ChatMarkdownElementView: View {
         case .code(let code, let language):
             ChatCodeBlock(
                 code: code, language: language, uiState: uiState,
-                isHighlightEligible: !isLive || element.isClosedFence
+                isHighlightEligible: !isLive || element.isClosedFence, typography: typography
             )
         case .table(let table):
-            ChatMarkdownTableView(table: table)
+            ChatMarkdownTableView(table: table, typography: typography)
+        case .details(let summary, let defaultOpen, let isClosed, let blocks):
+            let detailsKey = stateKey.map {
+                ChatMarkdownDetailsKey.make(
+                    presentationKey: $0, elementID: element.id,
+                    ancestryPath: ancestryPath, siblingIndex: siblingIndex
+                )
+            }
+            ChatMarkdownDetailsView(
+                summary: summary, defaultOpen: defaultOpen, isClosed: isClosed, blocks: blocks,
+                detailsKey: detailsKey, uiState: uiState, presentation: presentation,
+                presentationStateKey: stateKey, ancestryPath: childPath, typography: typography,
+                isLive: isLive, allowsStreamingReveal: allowsStreamingReveal, resetToken: resetToken
+            )
         }
     }
 
@@ -186,57 +222,6 @@ private struct ChatMarkdownElementView: View {
                 Image(systemName: checked ? "checkmark.square.fill" : "square")
                     .accessibilityLabel(checked ? "Completed" : "Incomplete")
             }
-        }
-    }
-
-    private func headingFont(_ level: Int) -> Font {
-        switch level {
-        case 1: .title2.bold()
-        case 2: .title3.bold()
-        case 3: .headline
-        default: .subheadline.bold()
-        }
-    }
-}
-
-private struct ChatMarkdownTableView: View {
-    let table: ChatMarkdownTable
-
-    var body: some View {
-        ScrollView(.horizontal) {
-            Grid(horizontalSpacing: 0, verticalSpacing: 0) {
-                row(table.header, header: true)
-                ForEach(table.rows) { entry in
-                    Divider().gridCellUnsizedAxes(.horizontal)
-                    row(entry, header: false)
-                }
-            }
-            .background(.quaternary.opacity(0.35), in: .rect(cornerRadius: 8))
-            .clipShape(.rect(cornerRadius: 8))
-            .padding(.bottom, 4)
-        }
-    }
-
-    private func row(_ row: ChatMarkdownTable.Row, header: Bool) -> some View {
-        GridRow {
-            ForEach(row.cells) { cell in
-                Text(cell.text)
-                    .font(header ? .subheadline.weight(.semibold) : .subheadline)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .gridColumnAlignment(alignment(cell.alignment))
-            }
-        }
-        .background(header ? AnyShapeStyle(.quaternary) : AnyShapeStyle(.clear))
-    }
-
-    private func alignment(_ value: ChatMarkdownTable.Alignment) -> HorizontalAlignment {
-        switch value {
-        case .left: .leading
-        case .center: .center
-        case .right: .trailing
         }
     }
 }
@@ -273,6 +258,7 @@ struct ChatCodeBlock: View {
     let language: String
     var uiState: ChatTranscriptUIState?
     var isHighlightEligible = true
+    var typography: ChatMarkdownTypography = .standard
     @State private var copyState = CodeCopyState()
     @State private var highlighted: (request: ChatCodeHighlightRequest, text: AttributedString)?
     @Environment(\.colorScheme) private var colorScheme
@@ -306,11 +292,12 @@ struct ChatCodeBlock: View {
             .font(.caption)
             ScrollView(.horizontal) {
                 Text(displayed)
-                    .font(.system(.callout, design: .monospaced))
+                    .font(typography.codeFont)
                     .fixedSize(horizontal: true, vertical: false)
                     .textSelection(.enabled)
                     .padding(.bottom, 4)
             }
+            .horizontalOverflowCue()
         }
         .padding(10)
         .background(.quaternary, in: .rect(cornerRadius: 10))

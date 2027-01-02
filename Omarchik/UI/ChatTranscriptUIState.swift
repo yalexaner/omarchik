@@ -38,6 +38,7 @@ final class ChatTranscriptUIState {
     private(set) var expandedCompletedTurns: Set<String> = []
     private(set) var expandedTools: Set<String> = []
     private(set) var expandedUserBubbles: Set<String> = []
+    private(set) var detailsExpansion: [String: Bool] = [:]
     private(set) var liveTurnIDs: Set<String> = []
     private(set) var structuralBuildCount = 0
 
@@ -145,6 +146,10 @@ final class ChatTranscriptUIState {
     func toggleToolExpanded(key: String) { toggle(key, in: &expandedTools) }
     func isUserBubbleExpanded(rowID: String) -> Bool { expandedUserBubbles.contains(rowID) }
     func toggleUserBubbleExpanded(rowID: String) { toggle(rowID, in: &expandedUserBubbles) }
+    func isDetailsExpanded(key: String, defaultExpanded: Bool) -> Bool { detailsExpansion[key] ?? defaultExpanded }
+    func toggleDetailsExpanded(key: String, defaultExpanded: Bool) {
+        detailsExpansion[key] = !isDetailsExpanded(key: key, defaultExpanded: defaultExpanded)
+    }
 
     func imagePreviews(for key: String, images: [ChatImageAttachment]) -> ChatImagePreviews {
         let hasRemote = images.contains { if case .remote = $0.content { true } else { false } }
@@ -235,6 +240,7 @@ final class ChatTranscriptUIState {
     func reset() {
         compactInactiveCaches()
         savedViewport = nil
+        detailsExpansion = [:]
         (expandedLiveTurns, expandedCompletedTurns, expandedTools, expandedUserBubbles, liveTurnIDs) =
             ([], [], [], [], [])
     }
@@ -338,6 +344,7 @@ final class ChatTranscriptUIState {
         if keptLive != liveTurnIDs { liveTurnIDs = keptLive }
         let keepsKey: (String) -> Bool = { Self.rowIDPrefix(of: $0).map(activeRowIDs.contains) == true }
         expandedTools = expandedTools.filter(keepsKey)
+        detailsExpansion = detailsExpansion.filter { keepsKey($0.key) }
         imagePreviewCache.prune(keeping: keepsKey)
         markdownCache.prune(keeping: keepsKey) { $0.cancel() }
     }

@@ -184,7 +184,13 @@ struct TranscriptDisclosuresAndBubblesTests {
         let livePath = try #require(controller.dataSource?.indexPath(for: liveCellID))
         let liveCollapsed = try #require(listView.layoutAttributesForItem(at: livePath)?.frame.height)
 
+        let liveThinkingKey = ChatTranscriptUIState.scopedKey(rowID: liveID, child: "live-thinking-0")
         controller.animateRowResize(rowID: liveCellID) { state.toggleLiveExpanded(turnID: liveID) }
+        try await TranscriptTestHost.waitUntil {
+            listView.layoutIfNeeded()
+            return !state.markdownPresentation(for: liveThinkingKey).elements.isEmpty
+        }
+        try await host.awaitFullySettled()
         let liveExpanded = try #require(listView.layoutAttributesForItem(at: livePath)?.frame.height)
         #expect(liveExpanded > liveCollapsed + 100)
 
