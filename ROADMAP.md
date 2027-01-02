@@ -94,11 +94,24 @@ The implementation checkboxes indicate code present in the checkout. Physical iP
   - [ ] Incoming phone call / screen lock / app background capture finalization (`.pausedCaptured`), force-quit orphan cleanup on next launch, and AirPods Bluetooth HFP capture with background audio handoff/resume.
   - [ ] Dedicated Keychain survival across Gateway **Forget / Re-pair**, incognito session dictation block, and `omarchik-diagnostics.txt` metadata-only redaction verification.
 
-## Phase 9 — Deferred follow-ups
+## Phase 9 — v1.4.1 bugfixes and daily-use polish
+
+- [x] Add explicit sticky bottom-follow (`isFollowingBottom`, armed on bottom open, `"Scroll to bottom"` tap, or genuine downward scroll to real bottom; disarmed on Send or genuine upward drag), smooth animated Turn 2+ Send-to-top (`450 ms` completion watchdog), and live upward-drag downward `bottomReserveInset` ratcheting + immediate past-real-bottom `sendAnchor` retirement during active runs.
+- [x] Fix `"Worked for"` / live / tool disclosure overlap with `VerticalRevealLayout` + lazy `CollapsibleDisclosure` on a synchronized `0.24 s` zero-bounce spring, remove live status header double-dimming, retain the newest chronological live narration/thinking line (`liveRetainedSteps`, FIFO-bounded) after `150 ms`, add user bubble collapse top-reveal and opaque unclipped `UIContextMenuInteraction` preview, and preserve per-chat UI state & viewport/follow intent across back/re-enter via `ChatTranscriptUIStateManager`.
+- [x] Clear the composer and dismiss the keyboard immediately on Send after synchronous `ChatStore.admitSend(...)` staging with typed queued `Chat.restorableDrafts` recovery (`.unsent` vs immutable original-UUID `.inconclusiveAmbiguous` retry), raise composer `maxHeight` to `240 pt`, raise active mic contrast to `.primary`, add long-press `✓` → **Transcribe & Send** with attempt-bound `autoSendAttemptID`, remove duplicate `"Transcribing…"` spinner, and hoist a shared 3-slot `GlassEffectContainer` morph.
+- [x] Render Markdown inside expanded `.thinking` steps (`.workTrail` typography), wrap GFM table cells (`MaxWidthCappedLayout`, `220 pt` max cell width) with trailing horizontal overflow fade/tint cues on wide tables and code blocks, and parse/render HTML `<details>`/`<summary>` blocks with slot-scoped disclosure state and incremental split parity.
+- [x] Refactor full-screen image gallery (`ChatGalleryController` + persistent `ChatGalleryPage` / `ZoomableChatImage`, `SynchronizedImageCache`, concurrent `selection ± 1` previews, active-only `3,072 px` retention, double-tap zoom, `1×` vertical swipe-to-dismiss, `44×44` circular glass close button), remove Chats list `bubble.left` circle icons, filter `model-fallback` session previews via `ChatPreviewResolver`, smooth `New Chat` → derived title opacity cross-fade, add `CHANGELOG.md`, and release `1.4.1`.
+- [ ] Physical iOS 27 iPhone acceptance pass for v1.4.1:
+  - [ ] 120 Hz ProMotion sticky bottom-follow, short-reply visibility above the composer, simultaneous software keyboard hide + tall-composer collapse + animated Send-to-top glide, and active-run upward-drag reserve release.
+  - [ ] User bubble `UIContextMenuInteraction` lift & dimming contrast in Light/Dark mode on short and tall bubbles (evaluate `UIEditMenuInteraction` fallback if needed), `"Worked for"` expand/collapse cadence, and back/re-enter state preservation.
+  - [ ] Long-press `✓` → **Transcribe & Send** circular Liquid Glass menu feel, hoisted 3-slot composer ↔ recording bar morph, and `240 pt` composer ergonomics with software keyboard.
+  - [ ] Horizontal scroll cue contrast in Light/Dark mode, full-screen gallery 120 Hz opening/paging/zoom/vertical-dismiss feel, and live OpenClaw `v2026.12.4` Gateway `sessions.list` fallback notice filtering.
+
+## Phase 10 — Deferred follow-ups
 
 - [ ] Home-first launch into `agent:main:main` with secondary Chats sheet.
 - [ ] Compaction boundary dividers in the transcript.
 - [ ] Inline exec approval UI (`operator.approvals`).
 - [ ] Live reasoning and tools redesign, follow-up steer and queue, chat info and management controls.
 - [ ] QR and Bonjour pairing.
-- [ ] Optional direct-send during recording (`Stop` + `↑ Send`), live realtime voice call (`gemini-transcribe-live-1`), and removal of provisional Voice Settings evaluation controls (`Custom Vocabulary`, optionally `Smart Cleanup`) after owner evaluation.
+- [ ] Live realtime voice call (`gemini-transcribe-live-1`) and removal of provisional Voice Settings evaluation controls (`Custom Vocabulary`, optionally `Smart Cleanup`) after owner evaluation.
