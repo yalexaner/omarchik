@@ -50,8 +50,8 @@ final class TranscriptUserCell: UICollectionViewCell, TranscriptManagedCell {
         super.init(frame: frame)
         backgroundColor = .clear
         contentView.backgroundColor = .clear
-        clipsToBounds = true
-        contentView.clipsToBounds = true
+        clipsToBounds = false
+        contentView.clipsToBounds = false
         isAccessibilityElement = false
         contentView.addSubview(bubbleView)
         bubbleView.onMetricsDidChange = { [weak self] in self?.notifyPassiveHeightChange() }
@@ -76,8 +76,8 @@ final class TranscriptUserCell: UICollectionViewCell, TranscriptManagedCell {
     ) {
         guard case .row(_, let rowID) = cellID else { return }
         (self.cellID, self.rowID, ownerController) = (cellID, rowID, controller)
-        clipsToBounds = true
-        contentView.clipsToBounds = true
+        clipsToBounds = false
+        contentView.clipsToBounds = false
         applyContent(message: message, isConnected: isConnected, isExpanded: isExpanded, in: controller)
     }
 

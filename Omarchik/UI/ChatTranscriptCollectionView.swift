@@ -104,6 +104,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
         listView.backgroundColor = .clear
         listView.keyboardDismissMode = .interactive
         listView.alwaysBounceVertical = true
+        listView.allowsSelection = false
         listView.automaticallyAdjustsScrollIndicatorInsets = false
         listView.selfSizingInvalidation = .enabled
         listView.delegate = self
@@ -238,6 +239,7 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
     }
 
     func teardown() {
+        saveViewportForReentry()
         isTornDown = true
         stopKeyboardObservation()
         passiveFlush.reset()
@@ -323,7 +325,9 @@ final class ChatTranscriptViewController: UIViewController, UICollectionViewDele
             nextPendingConfig == nil, pendingJump == nil, !lastItemIDs.isEmpty, let listView = collectionView
         else { return }
         let viewport = currentViewport(listView)
-        guard viewport.isLaidOut, let generation = scrollState.beginInitialOpen() else { return }
+        guard viewport.isLaidOut else { return }
+        if restoreSavedViewportIfNeeded(in: listView) { return }
+        guard let generation = scrollState.beginInitialOpen() else { return }
         prependAnchor = nil
         let targetOffset = viewport.targetOffsetForRealBottom
         if abs(listView.contentOffset.y - targetOffset) > 0.5 {

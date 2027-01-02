@@ -10,6 +10,7 @@ struct RootView: View {
     let diagnostics: DiagnosticsFileWriter
     let voicePreferences: VoicePreferencesStore
     let voiceManager: VoiceDictationManager
+    var transcriptUIManager = ChatTranscriptUIStateManager()
     @State private var settings = false
     @State private var path: [String] = []
 
@@ -44,6 +45,7 @@ struct RootView: View {
                         store: store,
                         diagnostics: diagnostics,
                         voiceManager: voiceManager,
+                        transcriptUIManager: transcriptUIManager,
                         onOpenSettings: { settings = true }
                     )
                 }

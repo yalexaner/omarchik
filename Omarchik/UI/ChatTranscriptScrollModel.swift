@@ -328,6 +328,16 @@ struct TranscriptScrollState: Equatable, Sendable {
         return operationGeneration
     }
 
+    mutating func restoreInitialPositioning(isFollowingBottom: Bool) -> Bool {
+        guard operation == .idle, !hasCompletedInitialPositioning, !isUserDragging, !isDecelerating,
+            userInteractionGeneration == 0
+        else { return false }
+        hasCompletedInitialPositioning = true
+        self.isFollowingBottom = isFollowingBottom
+        showReturnButton = false
+        return true
+    }
+
     mutating func completeInitialOpen(generation: Int) {
         guard operation == .initialOpen(generation: generation) else { return }
         hasCompletedInitialPositioning = true

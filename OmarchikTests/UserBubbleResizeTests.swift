@@ -164,7 +164,8 @@ extension TranscriptDeviceLayoutTests {
         let collapsedHeight = try #require(listView.layoutAttributesForItem(at: handle.path)?.frame.height)
         let (bubble, lockedWidth) = (handle.cell.bubbleView, handle.cell.bubbleView.bounds.width)
         #expect(collapsedHeight > 85 && collapsedHeight < 180)
-        #expect(handle.cell.clipsToBounds && handle.cell.contentView.clipsToBounds)
+        #expect(!handle.cell.clipsToBounds && !handle.cell.contentView.clipsToBounds)
+        #expect(bubble.clipsToBounds && bubble.textClipView.clipsToBounds)
         #expect(bubble.layer.cornerRadius == 22 && bubble.layer.cornerCurve == .continuous)
         #expect(bubble.collapsedLabel.alpha == 1 && bubble.expandedLabel.alpha == 0)
         #expect(bubble.collapsedLabel.frame.origin == .zero && bubble.expandedLabel.frame.origin == .zero)
@@ -274,7 +275,8 @@ extension TranscriptDeviceLayoutTests {
             bubble.contextMenuInteraction(
                 interaction, configuration: config, highlightPreviewForItemWithIdentifier: NSString(string: "p"))
         )
-        #expect(preview.parameters.visiblePath != nil)
+        #expect(preview.parameters.visiblePath != nil && preview.parameters.shadowPath != nil)
+        #expect(preview.parameters.backgroundColor?.resolvedColor(with: bubble.traitCollection).cgColor.alpha == 1)
         bubble.onSelectText?(text)
         #expect(selected == [text])
 

@@ -79,7 +79,7 @@ struct ChatTurnPresentationTests {
         reply.apply(clearDelta)
         #expect(reply.stepRevision == 0 && reply.pendingClearedStep == "Checking...")
         #expect(reply.liveTurnState(activeOnly: true).hasPendingClearedStep)
-        #expect(AssistantTurnPresentation.liveSummaryText(reply.liveTurnState(activeOnly: true)) == "Working…")
+        #expect(AssistantTurnPresentation.liveSummaryText(reply.liveTurnState(activeOnly: true)) == "Checking...")
         let toolLive = LiveTurnState(
             runId: "r1", phase: "starting_model", text: "Draft",
             activityBlocks: [.tool(kind: .call, callID: "c1", name: "grep", detail: nil)],

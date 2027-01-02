@@ -286,7 +286,7 @@ extension ChatTranscriptViewController {
         let target = UserBubbleRevealTarget(
             rowID: rowID, scopeKey: lastScopeKey, interactionGeneration: scrollState.userInteractionGeneration
         )
-        if isExpanding { prependAnchor = nil }
+        prependAnchor = nil
         let userCell = materializedCell(for: rowID, at: indexPath, in: listView) as? TranscriptUserCell
         uiState.toggleUserBubbleExpanded(rowID: itemID)
         userCell?.prepareForToggle(isExpanded: isExpanding, deferVisualLayout: !reduceMotion)
@@ -325,24 +325,27 @@ extension ChatTranscriptViewController {
             listView.layoutIfNeeded()
             reconcileExplicitResizeReserve(in: listView, alignUntouchedAnchor: !isExpanding)
         }
-        guard isExpanding, !isTornDown, lastScopeKey == target.scopeKey,
+        guard !isTornDown, lastScopeKey == target.scopeKey,
             scrollState.userInteractionGeneration == target.interactionGeneration,
             !scrollState.isUserDragging, !listView.isDragging, !listView.isTracking,
             let resolvedPath = dataSource?.indexPath(for: target.rowID),
             let attrs = listView.layoutAttributesForItem(at: resolvedPath)
         else { return }
+        let postViewport = currentViewport(listView)
+        scrollState.updateVisibility(
+            viewport: postViewport, hasMessages: !lastItemIDs.isEmpty,
+            hasPendingJump: pendingJump != nil, hasQueuedSend: queuedSendIntent != nil)
         let clampedOffset = min(
-            max(0, userCell?.textBubbleTopOffset(forWidth: attrs.frame.width) ?? 0), max(0, attrs.frame.height - 1)
-        )
+            max(0, userCell?.textBubbleTopOffset(forWidth: attrs.frame.width) ?? 0), max(0, attrs.frame.height - 1))
         let pillHeight =
             returnButton.bounds.height > 0 ? returnButton.bounds.height : returnButton.intrinsicContentSize.height
         guard
             let targetY = TranscriptBubbleRevealGeometry.targetOffsetY(
                 bubbleMinY: attrs.frame.minY + clampedOffset, bubbleMaxY: attrs.frame.maxY,
-                viewport: currentViewport(listView), isReturnButtonVisible: scrollState.showReturnButton,
-                returnButtonHeight: pillHeight
-            )
+                viewport: postViewport, isReturnButtonVisible: scrollState.showReturnButton,
+                returnButtonHeight: pillHeight)
         else { return }
+        if targetY < postViewport.targetOffsetForRealBottom - 2.0 { scrollState.disarmBottomFollow() }
         setProgrammaticOffsetY(targetY, in: listView)
     }
     func animateRowResize(rowID: CellID, mutation: @escaping @MainActor () -> Void) {
@@ -356,7 +359,7 @@ extension ChatTranscriptViewController {
         if reduceMotion {
             mutation()
         } else {
-            withAnimation(.snappy(duration: 0.24)) { mutation() }
+            withAnimation(.spring(duration: 0.24, bounce: 0)) { mutation() }
         }
         guard let indexPath = dataSource?.indexPath(for: rowID) else {
             finishExplicitResize(rowID: rowID)
@@ -382,7 +385,7 @@ extension ChatTranscriptViewController {
             return
         }
         UIView.animate(
-            withDuration: 0.24, delay: 0, usingSpringWithDamping: 0.92, initialSpringVelocity: 0,
+            springDuration: 0.24, bounce: 0, initialSpringVelocity: 0,
             options: [.beginFromCurrentState, .allowUserInteraction], animations: applyBatch
         ) { [weak self] _ in
             Task { @MainActor [weak self] in

@@ -41,9 +41,33 @@ final class UserBubbleView: UIView, UIContextMenuInteractionDelegate {
     var onMetricsDidChange: (() -> Void)?
     private lazy var tapGesture = UITapGestureRecognizer(target: self, action: #selector(handleTap))
 
+    static let bubbleFillColor = UIColor { traits in
+        let foreground = UIColor.secondaryLabel.resolvedColor(with: traits)
+        let background = UIColor.systemBackground.resolvedColor(with: traits)
+        var fgRed: CGFloat = 0
+        var fgGreen: CGFloat = 0
+        var fgBlue: CGFloat = 0
+        var fgAlpha: CGFloat = 0
+        var bgRed: CGFloat = 0
+        var bgGreen: CGFloat = 0
+        var bgBlue: CGFloat = 0
+        var bgAlpha: CGFloat = 0
+        guard foreground.getRed(&fgRed, green: &fgGreen, blue: &fgBlue, alpha: &fgAlpha),
+            background.getRed(&bgRed, green: &bgGreen, blue: &bgBlue, alpha: &bgAlpha)
+        else { return background }
+        let alpha = fgAlpha * 0.14
+        let inverse = 1 - alpha
+        return UIColor(
+            red: fgRed * alpha + bgRed * inverse,
+            green: fgGreen * alpha + bgGreen * inverse,
+            blue: fgBlue * alpha + bgBlue * inverse,
+            alpha: 1
+        )
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = UIColor.secondaryLabel.withAlphaComponent(0.14)
+        backgroundColor = Self.bubbleFillColor
         layer.cornerRadius = Self.cornerRadius
         layer.cornerCurve = .continuous
         clipsToBounds = true
@@ -275,10 +299,14 @@ final class UserBubbleView: UIView, UIContextMenuInteractionDelegate {
         dismissalPreviewForItemWithIdentifier identifier: any NSCopying
     ) -> UITargetedPreview? { roundedPreview() }
 
-    private func roundedPreview() -> UITargetedPreview {
+    private func roundedPreview() -> UITargetedPreview? {
+        guard window != nil, !bounds.isEmpty else { return nil }
+        let radius = min(Self.cornerRadius, min(bounds.width, bounds.height) / 2)
+        let path = UIBezierPath(roundedRect: bounds, cornerRadius: radius)
         let params = UIPreviewParameters()
-        params.visiblePath = UIBezierPath(roundedRect: bounds, cornerRadius: Self.cornerRadius)
-        params.backgroundColor = .clear
+        params.visiblePath = path
+        params.shadowPath = path
+        params.backgroundColor = Self.bubbleFillColor
         return UITargetedPreview(view: self, parameters: params)
     }
 }

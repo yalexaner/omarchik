@@ -51,23 +51,29 @@ struct AssistantTurnView: View {
 
     @ViewBuilder private var activityContent: some View {
         if let live = turn.liveState, live.isActive {
-            liveActivityHeader(live)
-            if liveExpanded, AssistantTurnPresentation.canExpandLive(turn, live: live) {
-                TurnWorkTrailView(
-                    rowID: turn.id, steps: turn.workSteps,
-                    liveActivity: AssistantTurnPresentation.visibleLiveActivity(in: live),
-                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage,
-                    onAnimatedRowResize: onAnimatedRowResize, uiState: uiState
-                )
+            let canExpand = AssistantTurnPresentation.canExpandLive(turn, live: live)
+            VStack(alignment: .leading, spacing: 0) {
+                liveActivityHeader(live, canExpand: canExpand)
+                CollapsibleDisclosure(isExpanded: liveExpanded && canExpand, topSpacing: 10) {
+                    TurnWorkTrailView(
+                        rowID: turn.id, steps: turn.workSteps,
+                        liveActivity: AssistantTurnPresentation.visibleLiveActivity(in: live),
+                        liveRetainedSteps: live.liveRetainedSteps,
+                        isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage,
+                        onAnimatedRowResize: onAnimatedRowResize, uiState: uiState
+                    )
+                }
             }
         } else if let summary = turn.summaryLabel {
-            completedDisclosureHeader(summary)
-            if completedExpanded {
-                TurnWorkTrailView(
-                    rowID: turn.id, steps: turn.workSteps, liveActivity: [],
-                    isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage,
-                    onAnimatedRowResize: onAnimatedRowResize, uiState: uiState
-                )
+            VStack(alignment: .leading, spacing: 0) {
+                completedDisclosureHeader(summary)
+                CollapsibleDisclosure(isExpanded: completedExpanded, topSpacing: 10) {
+                    TurnWorkTrailView(
+                        rowID: turn.id, steps: turn.workSteps, liveActivity: [],
+                        isConnected: isConnected, loadImage: loadImage, onOpenImage: onOpenImage,
+                        onAnimatedRowResize: onAnimatedRowResize, uiState: uiState
+                    )
+                }
             }
         }
     }
@@ -77,29 +83,35 @@ struct AssistantTurnView: View {
         return AssistantTurnPresentation.terminalProse(for: turn)
     }
 
-    private func liveActivityHeader(_ live: LiveTurnState) -> some View {
-        let canExpand = AssistantTurnPresentation.canExpandLive(turn, live: live)
-        return Button {
-            guard canExpand else { return }
-            onAnimatedRowResize {
-                uiState.toggleLiveExpanded(turnID: turn.id)
-            }
-        } label: {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(AssistantTurnPresentation.liveSummaryText(live))
-                    .lineLimit(1)
-                if canExpand {
-                    Image(systemName: liveExpanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+    @ViewBuilder
+    private func liveActivityHeader(_ live: LiveTurnState, canExpand: Bool) -> some View {
+        if canExpand {
+            Button {
+                onAnimatedRowResize {
+                    uiState.toggleLiveExpanded(turnID: turn.id)
                 }
+            } label: {
+                liveHeaderLabel(live, canExpand: true)
             }
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .buttonStyle(.plain)
+        } else {
+            liveHeaderLabel(live, canExpand: false)
         }
-        .buttonStyle(.plain)
-        .disabled(!canExpand)
+    }
+
+    private func liveHeaderLabel(_ live: LiveTurnState, canExpand: Bool) -> some View {
+        HStack(spacing: 8) {
+            ProgressView().controlSize(.small)
+            Text(AssistantTurnPresentation.liveSummaryText(live))
+                .lineLimit(1)
+            if canExpand {
+                Image(systemName: liveExpanded ? "chevron.down" : "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
     }
 
     private func completedDisclosureHeader(_ summary: String) -> some View {
