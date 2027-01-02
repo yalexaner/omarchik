@@ -14,6 +14,7 @@ struct ChatView: View {
     private let transcriptUIManager: ChatTranscriptUIStateManager?
     private let onOpenSettings: @MainActor () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var presentedImage: PresentedChatImage?
     @State private var selectableText: SelectableTextItem?
     @State private var fallbackUIState = ChatTranscriptUIState()
@@ -40,6 +41,7 @@ struct ChatView: View {
     }
 
     var body: some View {
+        let liveSession = store.sessions.first { $0.key == session.key } ?? session
         let chat = store.chat(session.key)
         let scopeKey = "\(store.connectionVersion.uuidString)::\(session.key)"
         let isConnected = store.connectionState == .connected
@@ -96,9 +98,17 @@ struct ChatView: View {
                 }
             }
         }
-        .navigationTitle(session.name)
+        .navigationTitle(liveSession.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                Text(liveSession.name)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .contentTransition(reduceMotion ? .identity : .opacity)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: liveSession.name)
+            }
             let showsStatusPill = store.connectionBannerState != .hidden
             ToolbarItem(placement: .topBarTrailing) {
                 if showsStatusPill {

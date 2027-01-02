@@ -235,6 +235,52 @@ struct ChatImageGalleryTests {
         }
     }
 
+    @Test func activatingPrefetchedRemoteNeighborSkipsDuplicateThumbnailAndKeepsPreviewFallback() async {
+        let attachments = (0..<2).map { idx in
+            ChatImageAttachment(id: idx, content: .remote(source: "media://inbound/\(idx).png", messageID: "m\(idx)"))
+        }
+
+        // 1. Successful promotion fetches page 1's .thumbnail once total (during prefetch) and .original once.
+        var counts: [FetchKey: Int] = [:]
+        let gallery = PresentedChatImage(
+            images: attachments, initialIndex: 0, previews: [0: png(width: 12)]
+        ) { _, id, variant in
+            counts[FetchKey(messageID: id, variant: variant), default: 0] += 1
+            return self.png(width: variant == .thumbnail ? 24 : 64)
+        }
+        let controller = ChatGalleryController(gallery: gallery)
+        await controller.activate(selection: 0)
+        #expect(counts[FetchKey(messageID: "m1", variant: .thumbnail)] == 1)
+        #expect(controller.page(for: 1).displayed?.width == 24)
+
+        await controller.activate(selection: 1)
+        #expect(counts[FetchKey(messageID: "m1", variant: .thumbnail)] == 1)
+        #expect(counts[FetchKey(messageID: "m1", variant: .original)] == 1)
+        #expect(controller.page(for: 1).status == .ready && controller.page(for: 1).displayed?.width == 64)
+
+        // 2. Original failure on a prefetched neighbor falls back to .previewOnly without re-fetching .thumbnail.
+        var failCounts: [FetchKey: Int] = [:]
+        let failingGallery = PresentedChatImage(
+            images: attachments, initialIndex: 0, previews: [0: png(width: 12)]
+        ) { _, id, variant in
+            failCounts[FetchKey(messageID: id, variant: variant), default: 0] += 1
+            if id == "m1", variant == .original { throw GatewayError.disconnected }
+            return self.png(width: variant == .thumbnail ? 24 : 64)
+        }
+        let failingController = ChatGalleryController(gallery: failingGallery)
+        await failingController.activate(selection: 0)
+        await failingController.activate(selection: 1)
+        #expect(failCounts[FetchKey(messageID: "m1", variant: .thumbnail)] == 1)
+        #expect(failCounts[FetchKey(messageID: "m1", variant: .original)] == 1)
+        #expect(failingController.page(for: 1).status == .previewOnly)
+        #expect(failingController.page(for: 1).displayed?.width == 24)
+    }
+
+    private struct FetchKey: Hashable {
+        let messageID: String
+        let variant: GatewayImageVariant
+    }
+
     private struct MediaCall: Equatable {
         let source: String
         let messageID: String

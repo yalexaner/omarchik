@@ -101,7 +101,14 @@ struct ChatImageStripView: View {
     let uiState: ChatTranscriptUIState?
     @State private var localPreviews: ChatImagePreviews
     @State private var previewRevision = 0
+    private struct DecodedPreview {
+        let attachment: ChatImageAttachment
+        let image: CGImage
+        let digest: String
+    }
+
     @State private var mountedKey: String?
+    @State private var decodedByID: [Int: DecodedPreview] = [:]
 
     init(
         images: [ChatImageAttachment], isConnected: Bool, loadImage: ChatImageFetch?,
@@ -145,6 +152,8 @@ struct ChatImageStripView: View {
         .onChange(of: stateKey) { _, next in syncMountedKey(next) }
         .onDisappear { releaseMountedKey() }
         .onChange(of: images, initial: true) { _, current in
+            let currentByID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+            decodedByID = decodedByID.filter { currentByID[$0.key] == $0.value.attachment }
             if let stateKey, let uiState {
                 _ = uiState.imagePreviews(for: stateKey, images: current)
             } else {
@@ -172,8 +181,10 @@ struct ChatImageStripView: View {
 
     private func tile(_ image: ChatImageAttachment, inStrip: Bool) -> some View {
         let previews = activePreviews
+        let cached = decodedByID[image.id].flatMap { $0.attachment == image ? $0 : nil }
         return ChatImageTile(
-            attachment: image, preview: previews.preview(for: image), inStrip: inStrip,
+            attachment: image, preview: previews.preview(for: image),
+            initialImage: cached?.image, digest: cached?.digest, inStrip: inStrip,
             isConnected: isConnected, fetch: loadImage,
             onPreview: { data in
                 if let stateKey, let uiState {
@@ -183,14 +194,26 @@ struct ChatImageStripView: View {
                     localPreviews.store(data, for: image)
                 }
             },
+            onDecoded: { cgImage, digest in
+                decodedByID[image.id] = DecodedPreview(attachment: image, image: cgImage, digest: digest)
+            },
             onOpen: {
                 let current = activePreviews
                 var ready: [Int: Data] = [:]
+                var readyDecoded: [Int: CGImage] = [:]
+                var readyDigests: [Int: String] = [:]
                 for attachment in images {
                     ready[attachment.id] = current.preview(for: attachment)
+                    if let entry = decodedByID[attachment.id], entry.attachment == attachment {
+                        readyDecoded[attachment.id] = entry.image
+                        readyDigests[attachment.id] = entry.digest
+                    }
                 }
                 onOpenImage?(
-                    PresentedChatImage(images: images, initialIndex: image.id, previews: ready, fetch: loadImage)
+                    PresentedChatImage(
+                        images: images, initialIndex: image.id, previews: ready,
+                        decodedPreviews: readyDecoded, previewDigests: readyDigests, fetch: loadImage
+                    )
                 )
             }
         )
@@ -217,10 +240,13 @@ struct ChatImageTile: View {
 
     let attachment: ChatImageAttachment
     let preview: Data?
+    var initialImage: CGImage?
+    var digest: String?
     let inStrip: Bool
     let isConnected: Bool
     let fetch: ChatImageFetch?
     let onPreview: (Data) -> Void
+    var onDecoded: ((CGImage, String) -> Void)?
     let onOpen: () -> Void
     @State private var failed: ChatImageAttachment?
     @State private var attempt = 0
@@ -260,12 +286,12 @@ struct ChatImageTile: View {
     @ViewBuilder private var thumbnail: some View {
         if let preview {
             if inStrip {
-                Thumbnail(data: preview, pixels: 512)
+                Thumbnail(data: preview, pixels: 512, initialImage: initialImage, digest: digest, onDecoded: onDecoded)
                     .scaledToFill()
                     .frame(width: 140, height: 140)
                     .clipShape(.rect(cornerRadius: 12))
             } else {
-                Thumbnail(data: preview, pixels: 512)
+                Thumbnail(data: preview, pixels: 512, initialImage: initialImage, digest: digest, onDecoded: onDecoded)
                     .scaledToFit()
                     .frame(maxWidth: 250, maxHeight: 160)
                     .clipShape(.rect(cornerRadius: 12))
@@ -288,11 +314,30 @@ struct ChatImageTile: View {
 struct Thumbnail: View {
     let data: Data
     let pixels: Int
+    var initialImage: CGImage?
+    var digest: String?
+    var onDecoded: ((CGImage, String) -> Void)?
     @State private var preview: CGImage?
+    @State private var loadedKey: Key?
 
     private struct Key: Equatable {
         let data: Data
         let pixels: Int
+    }
+
+    init(
+        data: Data, pixels: Int, initialImage: CGImage? = nil, digest: String? = nil,
+        onDecoded: ((CGImage, String) -> Void)? = nil
+    ) {
+        self.data = data
+        self.pixels = pixels
+        self.initialImage = initialImage
+        self.digest = digest
+        self.onDecoded = onDecoded
+        let seeded =
+            initialImage ?? digest.flatMap { ChatThumbnailCache.shared.cachedImage(digest: $0, pixels: pixels) }
+        _preview = State(initialValue: seeded)
+        _loadedKey = State(initialValue: seeded != nil ? Key(data: data, pixels: pixels) : nil)
     }
 
     var body: some View {
@@ -304,9 +349,22 @@ struct Thumbnail: View {
             }
         }
         .task(id: Key(data: data, pixels: pixels)) {
+            let key = Key(data: data, pixels: pixels)
+            if loadedKey == key, preview != nil { return }
+            let cached =
+                initialImage ?? digest.flatMap { ChatThumbnailCache.shared.cachedImage(digest: $0, pixels: pixels) }
+            if let cached {
+                preview = cached
+                loadedKey = key
+                return
+            }
             preview = nil
-            let image = await ChatThumbnailCache.shared.image(data, pixels: pixels)
-            if !Task.isCancelled { preview = image }
+            let decoded = await ChatThumbnailCache.shared.imageWithDigest(data, pixels: pixels)
+            if !Task.isCancelled {
+                preview = decoded?.image
+                loadedKey = decoded != nil ? key : nil
+                if let decoded { onDecoded?(decoded.image, decoded.digest) }
+            }
         }
     }
 }

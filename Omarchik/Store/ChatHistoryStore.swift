@@ -32,8 +32,9 @@ extension ChatStore {
             await recordIncognitoFlags(result.sessions)
             guard connectionVersion == connVersion, listVersion == version, !Task.isCancelled else { return }
             let visible = result.sessions.filter { $0.archived != true }
-            setSessionList(visible, offset: offset, nextOffset: result.nextOffset)
-            await persistSessions(version: connVersion)
+            await resolveAndApplySessionList(
+                visible, offset: offset, nextOffset: result.nextOffset, connVersion: connVersion, listToken: version
+            )
         } catch {
             if listVersion == version, !Task.isCancelled { setSessionsError(error.localizedDescription) }
         }
@@ -78,12 +79,7 @@ extension ChatStore {
                 await persistSessions(version: version)
             } else if sessions.isEmpty {
                 let restored = await cache.sessions(in: context)
-                let stillActive =
-                    self.endpoint == endpoint && connectionVersion == version
-                    && cacheContext == context && !isCacheBlocked(for: endpoint)
-                if stillActive, !hasLoadedServerSessions, sessions.isEmpty {
-                    setSessions(restored)
-                }
+                await restoreSanitizedCachedSessions(restored, endpoint: endpoint, version: version, context: context)
             }
         } catch {
             if self.endpoint == endpoint, connectionVersion == version { cacheContext = nil }
@@ -224,8 +220,10 @@ extension ChatStore {
                 finishedIDsAtRequest: finishedIDsAtRequest, ctx: ctx
             )
             chats[key] = current
+            let previewChanged = syncSessionPreviewFromHistory(for: key)
             if connectionVersion == version, linkEpoch == requestEpoch {
                 await persist(current, for: key)
+                if previewChanged { await persistSessions(version: version) }
                 if connectionVersion == version, linkEpoch == requestEpoch, scheduleFollowUp {
                     scheduleRefresh(key, reconcileRun: true)
                 }

@@ -44,6 +44,7 @@ extension ChatStore {
         var current = chats[key] ?? Chat()
         current.applyCachedBaseline(cached)
         chats[key] = current
+        syncSessionPreviewFromHistory(for: key)
     }
 
     func persist(_ chat: Chat, for key: String) async {

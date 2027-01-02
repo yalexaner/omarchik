@@ -248,7 +248,10 @@ extension ChatStore {
             chat.run = stream
         }
         chats[key] = chat
-        if stream.isTerminal { scheduleRefresh(key, includeSessions: true, reconcileRun: true) }
+        if stream.isTerminal {
+            syncSessionPreviewFromHistory(for: key)
+            scheduleRefresh(key, includeSessions: true, reconcileRun: true)
+        }
     }
 
     private func handleNoticeOrCompletedEvent(_ event: ChatEvent, in chat: Chat) -> Bool {
@@ -313,6 +316,7 @@ extension ChatStore {
         }
         chat.upgradeFinishedReply(stream)
         chats[key] = chat
+        syncSessionPreviewFromHistory(for: key)
         scheduleRefresh(key, includeSessions: true, reconcileRun: true)
     }
 

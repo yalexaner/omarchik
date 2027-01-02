@@ -335,10 +335,7 @@ struct OperationalNoticeBanner: View {
     }
 
     private var iconName: String {
-        let isFallback =
-            message.deliveryMirror?.kind == "model-fallback"
-            || message.idempotencyKey?.hasPrefix("model-fallback") == true
-        return isFallback ? "arrow.trianglehead.2.clockwise" : "info.circle"
+        message.isModelFallbackNotice ? "arrow.trianglehead.2.clockwise" : "info.circle"
     }
 
     var body: some View {
